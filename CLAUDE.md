@@ -20,9 +20,7 @@ Keep repository guidance synchronized with the code:
   the remaining OCP-specific implementation in `scripts/` as the current source of truth. Shared
   DAML tooling lives in `@fairmint/canton-dev-tools`. Do not copy versions or dependency lists into
   prose.
-- Run `npm run build` and `npm test` for contract changes. Also run `npm run lint:daml`,
-  `npm run check-upgrade-compat`, `npm run codegen`, and `npm run verify-package` when DAML source,
-  upgrade compatibility, generated bindings, or the npm surface may change.
+- Run `npm run verify` before leaving draft; it runs what required CI runs.
 - For DAR backup or release metadata changes, run the applicable policy checks from `package.json`,
   including `npm run check:dar-version-policy` and `npm run verify-dars`.
 - `Fairmint/OpenCapTable/OcfRecords.daml` is generated and gitignored; `CapTable.daml` (the anchor)
