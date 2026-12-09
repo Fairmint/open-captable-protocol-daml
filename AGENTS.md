@@ -28,8 +28,7 @@ npm test        # generate-captable -> prepare-build -> dpm build --all -> (cd T
 ```
 
 `npm run build` compiles into `generated/build/<pkg>/.daml/dist/*.dar`. Nothing in v36 depends on
-Splice; `npm run sync-splice-dars` is needed only for the participant admin protos that
-`remove-participant-dar` needs.
+Splice, so no Splice DARs are synced.
 
 After changing a package, back up the DAR of every package whose bytes changed before CI's DAR
 policy and upgrade-compat pass. OpenCapTable-v36 embeds OpenCapTableApi-v01, so a change to it also

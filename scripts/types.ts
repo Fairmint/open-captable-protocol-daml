@@ -39,6 +39,3 @@ export interface ContractIdJson {
   mainnet?: NetworkContractData;
   devnet?: NetworkContractData;
 }
-
-/** Canton networks the ledger scripts address. */
-export type ContractNetwork = 'mainnet' | 'devnet';
