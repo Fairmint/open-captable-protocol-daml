@@ -24,11 +24,6 @@ export interface PackageConfig {
   buildDir: string;
   /** Generated JS package metadata, if this package produces a generated package. */
   generated?: GeneratedPackageMetadata;
-  /**
-   * Keys of this repository's packages that this package data-depends on, in upload order. A participant must hold them
-   * before it can vet this package.
-   */
-  dependencies: string[];
 }
 
 export interface GeneratedPackageMetadata {
@@ -64,7 +59,6 @@ function readMetadataFromDamlYaml(sourceDir: string): DamlPackageMetadata {
 interface PackageDef {
   sourceDir: string;
   generated?: GeneratedPackageMetadata;
-  dependencies?: readonly string[];
 }
 
 /**
@@ -80,7 +74,6 @@ const PACKAGE_DEFS = {
   ocp: {
     sourceDir: 'OpenCapTable-v36',
     generated: { createIndex: true, publishNameSuffix: null },
-    dependencies: ['api'],
   },
 } as const satisfies Record<string, PackageDef>;
 
@@ -96,7 +89,6 @@ function buildPackageConfig(def: PackageDef): PackageConfig {
     sourceDir: def.sourceDir,
     buildDir: path.join('generated', 'build', metadata.name),
     generated: def.generated ? { ...def.generated } : undefined,
-    dependencies: [...(def.dependencies ?? [])],
   };
 }
 
@@ -150,28 +142,6 @@ export function requirePackageConfig(packageKey: string): PackageConfig {
     throw new Error(`Unknown package key: ${packageKey}`);
   }
   return pkg;
-}
-
-/**
- * The packages to upload for `keyOrName`, dependencies first (each once), ending with the package itself. A participant
- * must hold a package's dependencies before it can vet the package.
- */
-export function getUploadOrder(keyOrName: string): PackageConfig[] {
-  const order: PackageConfig[] = [];
-  const visit = (key: string, chain: string[]): void => {
-    const pkg = requirePackageConfig(key);
-    if (chain.includes(pkg.name)) {
-      throw new Error(`Package dependency cycle: ${[...chain, pkg.name].join(' -> ')}`);
-    }
-    for (const dependency of pkg.dependencies) {
-      visit(dependency, [...chain, pkg.name]);
-    }
-    if (!order.some((existing) => existing.name === pkg.name)) {
-      order.push(pkg);
-    }
-  };
-  visit(keyOrName, []);
-  return order;
 }
 
 export interface GeneratedPackageConfig {

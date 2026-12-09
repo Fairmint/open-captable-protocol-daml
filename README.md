@@ -92,6 +92,9 @@ Those tags are the deployment evidence the DAR version policy reads. `record_onl
 DARs that are already deployed. Record a factory identity the workflow reports in
 [`generated/ocp-factory-contract-id.json`](generated/ocp-factory-contract-id.json).
 
+No script in this repository writes to a ledger or participant. The participant-admin DAR removal
+and force-vet scripts were removed; their last versions are in git history.
+
 ## Public documentation
 
 The public [GitHub wiki](https://github.com/Fairmint/open-captable-protocol-daml/wiki) is the
