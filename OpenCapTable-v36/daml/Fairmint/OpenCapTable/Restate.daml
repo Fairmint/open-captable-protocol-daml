@@ -85,10 +85,13 @@ data Progress = Progress
     -- the data of every record deleted
     deleted : Map Text OcfRecordData
     pending : [Pending]
+    -- securities whose state the write recreated: kept for the whole write, since a recreated
+    -- state's hold history is the writer's word in every later run too
+    recreated : Set.Set Text
 
 -- | The progress of a write that has run no operation yet on the loaded book.
 startProgress : Book -> Progress
-startProgress b = Progress with loaded = b; book = b; touched = Set.empty; deleted = Map.empty; pending = []
+startProgress b = Progress with loaded = b; book = b; touched = Set.empty; deleted = Map.empty; pending = []; recreated = Set.empty
 
 -- Marks a record edited or deleted. Each is corrected at most once per write, and never one the
 -- write created: a create carries the record's final data.
@@ -153,12 +156,12 @@ restateOne p op = case op of
     -- A hold is placed only on an outstanding security, so an issuance moved later could postdate
     -- its holds. Only the latest hold date is kept, so once a security has hold history its
     -- issuance may move earlier but not later, and a later move needs an active state from the
-    -- ledger that shows none: a state recreated in this write states the writer's history, not
-    -- the ledger's, and an ended security has no state to show it, so its issuance never moves later.
+    -- ledger that shows none: a state recreated anywhere in this write states the writer's history,
+    -- not the ledger's, and an ended security has no state to show it, so its issuance never moves later.
     case (old.ocf_data, d, newSec) of
       (OcfRecordDataStockIssuance o, OcfRecordDataStockIssuance n, Some sec) | n.date > o.date ->
         case lookupState sec p1.book of
-          _ | recreates sec p1.pending ->
+          _ | Set.member sec p1.recreated ->
             abort ("security " <> sec <> "'s state is recreated in this write, so stock issuance " <> objectId <> "'s date may not move later")
           Some st | isNone st.hold_events_through -> pure ()
           Some _ -> abort ("security " <> sec <> " has hold events, so stock issuance " <> objectId <> "'s date may not move later")
@@ -236,6 +239,8 @@ restateOne p op = case op of
           (abort ("a successor of security " <> r.security_id <> " keeps its hold event date; give one only to recreate a state"))
         when (isSome old.hold_events_through && r.issue_date > old.issue_date)
           (abort ("security " <> r.security_id <> " has hold events, so its issue date may not move later"))
+        when (Set.member r.security_id p.recreated && r.issue_date > old.issue_date)
+          (abort ("security " <> r.security_id <> "'s state is recreated in this write, so its issue date may not move later"))
         -- The last event date may move back (a correction of a misdated event) when no split of
         -- the class lies between the two dates, so the stated quantity's units do not change.
         when (r.last_event_date < old.last_event_date
@@ -286,7 +291,10 @@ restateOne p op = case op of
           unless (issuanceId == r.origin_transaction_id)
             (abort ("security " <> r.security_id <> "'s origin is issuance " <> issuanceId <> ", not " <> r.origin_transaction_id))
         b' <- addState (base with seq = n) b
-        pure p with book = b'; pending = (PendingRecreate with security_id = r.security_id) :: p.pending
+        pure p with
+          book = b'
+          pending = (PendingRecreate with security_id = r.security_id) :: p.pending
+          recreated = Set.insert r.security_id p.recreated
       (None, None) -> abort ("no active state for security " <> r.security_id <> "; give a seq to recreate one")
   RestateEndState sec -> do
     s <- requireState sec p.book
@@ -320,7 +328,7 @@ resolvePending p book pending = case pending of
         | otherwise -> pure book
       [] -> case filter (consumes security_id . (.ocf_data)) (Map.values book.records) of
         -- A consumer this restatement deletes shows it too, unless the state is recreated here.
-        [] | any (consumes security_id) (Map.values p.deleted) && not (recreates security_id p.pending) -> pure book
+        [] | any (consumes security_id) (Map.values p.deleted) && not (Set.member security_id p.recreated) -> pure book
            | otherwise -> abort ("a restatement deletes stock issuance " <> object_id <> " only with the end of security "
               <> security_id <> "'s state, or with the record that consumed it among its inputs or deleted with it")
         consumer :: _ -> do
@@ -329,12 +337,6 @@ resolvePending p book pending = case pending of
             (abort ("security " <> security_id <> " was consumed by " <> consumerId
               <> ", which a register choice wrote, so its issuance " <> object_id <> " is never deleted"))
           pure book
-
--- Whether this restatement recreates the security's state.
-recreates : Text -> [Pending] -> Bool
-recreates sec = any (\pending -> case pending of
-  PendingRecreate with security_id -> security_id == sec
-  _ -> False)
 
 -- Whether the state this restatement ended for the security had derived IDs, if it ended one.
 endedAt : Text -> Pending -> [Bool]
