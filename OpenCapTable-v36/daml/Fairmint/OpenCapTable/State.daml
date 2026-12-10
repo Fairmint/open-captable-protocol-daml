@@ -2,6 +2,7 @@
 module Fairmint.OpenCapTable.State where
 
 import DA.List (isPrefixOf, sort, unique)
+import DA.Optional (listToOptional)
 import qualified DA.Set as Set
 import qualified DA.Text as T
 import Fairmint.OpenCapTableApi.RegisterContract (RegisterContract, RegisterContractView(..))
@@ -17,6 +18,10 @@ import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
 -- | Open holds per security, voided settlement holds included.
 maxHoldsPerSecurity : Int
 maxHoldsPerSecurity = 32
+
+-- | Stop windows per security, open and lifted.
+maxStopWindowsPerSecurity : Int
+maxStopWindowsPerSecurity = 64
 
 -- | Explicit vesting tranches per stock security: a size bound on the state contract, not OCF
 -- validity (OCF sets no maxItems); a longer schedule stays on vesting terms plus a snapshot.
@@ -50,6 +55,17 @@ data OpenHold = OpenHold
     split_epoch : Int
     -- Some (> 0) iff REGISTER_SETTLEMENT
     quantity : Optional Decimal
+  deriving (Eq, Show)
+
+-- | A STOP_TRANSFER hold's span on the security. No terminal event may be dated on or after
+-- `placed` and before `lifted`; one dated on the lift date follows the lift.
+data StopWindow = StopWindow
+  with
+    -- The stop's TX_STOCK_HOLD
+    hold_id : Text
+    placed : Date
+    -- None while the stop is open
+    lifted : Optional Date
   deriving (Eq, Show)
 
 -- | Set only on the buyer's state that `CapTable_Settle` creates; every successor clears it.
@@ -108,6 +124,8 @@ template StockSecurity
     -- Whether an event derived an ID from this security (a hold, a hold cancellation or an event
     -- record under the derived form), which a reissue under the same security ID would derive again
     derived_ids : Bool
+    -- Every stop placed on this security, open or lifted; None before the first
+    stop_windows : Optional [StopWindow]
   where
     signatory context.issuer, context.system_operator, context.transfer_agent
 
@@ -131,6 +149,7 @@ validateStockSecurity s =
   s.split_epoch >= 0 &&
   s.issue_date <= s.last_event_date &&
   validateHolds s &&
+  validateStopWindows s &&
   validateStockVesting s.quantity s.vesting &&
   validateSnapshot s &&
   optional True validateDelivery s.delivery
@@ -157,6 +176,13 @@ validateHolds s =
         (OcfHoldTypeRegisterSettlement, Some q) -> q > 0.0
         (OcfHoldTypeStopTransfer, None) -> True
         _ -> False
+
+validateStopWindows : StockSecurity -> Bool
+validateStopWindows s =
+  length ws <= maxStopWindowsPerSecurity &&
+  unique (map (.hold_id) ws) &&
+  all (\w -> w.hold_id /= "" && optional True (w.placed <=) w.lifted) ws
+  where ws = stopWindows s
 
 validateStockVesting : Decimal -> StockVesting -> Bool
 validateStockVesting quantity v = case v of
@@ -224,6 +250,14 @@ isStopped s = not (null (stopHolds s))
 -- | A settlement hold is current unless a split the state has applied voided it.
 isCurrentHold : StockSecurity -> OpenHold -> Bool
 isCurrentHold s h = h.split_epoch == s.split_epoch
+
+stopWindows : StockSecurity -> [StopWindow]
+stopWindows s = optional [] identity s.stop_windows
+
+-- | The lifted stop whose window contains a date, if any. An open stop blocks every terminal
+-- event through `requireNoHolds`.
+liftedStopAt : StockSecurity -> Date -> Optional StopWindow
+liftedStopAt s d = listToOptional (filter (\w -> w.placed <= d && optional False (d <) w.lifted) (stopWindows s))
 
 findHold : Text -> StockSecurity -> Optional OpenHold
 findHold holdId s = case filter (\h -> h.hold_id == holdId) s.holds of
