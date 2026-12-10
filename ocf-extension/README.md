@@ -1,7 +1,10 @@
 # Fairmint OCF extension: the `ocf.stock-hold` profile
 
-OpenCapTable-v36 records holds as the coalition profile `ocf.stock-hold` 1.0.0 (draft, per
-OCIP-0001), never as OCF transactions. An export is a strict OCF package plus one profile file:
+OpenCapTable-v36 records holds as the coalition profile `ocf.stock-hold` (draft, per OCIP-0001),
+never as OCF transactions. The schemas here follow the revision of the profile Fairmint proposed,
+not the published 1.0.0 schema: their records compose OCF's `Transaction` and `SecurityTransaction`,
+so they allow `comments`, which 1.0.0 forbids. Until the profile is revised, a 1.0.0 export omits
+`comments`. An export is a strict OCF package plus one profile file:
 
 - the manifest declares `"profiles": [{ "id": "ocf.stock-hold", "version": "1.0.0" }]` and lists
   `profiles/ocf.stock-hold/stock-holds.json` in `profile_files`;
@@ -27,13 +30,15 @@ Each record composes OCF's `Transaction` and `SecurityTransaction` with its hold
 `id` and `comments` from OCF's `Object`. It cannot take `Object` whole, because `Object` pins
 `object_type` to OCF's `ObjectType` enum.
 
-Reading rules: a hold is placed only on an outstanding security and is open until a
-`TX_STOCK_HOLD_CANCELLATION` names it (the shares did not move) or a terminal transaction consumes
-its security (a settled trade ends this way, through its transfer). Holds do not carry to a
-`balance_security_id`; a trade still pending is re-placed on the new security. While a stop is open,
-no terminal transaction on the security is valid, and none may ever be dated inside a stop's window,
-even one recorded after its lift; a cancellation applies before a terminal on the same day. A
-`REGISTER_SETTLEMENT` hold counts for zero shares from the date of a later split of its class; it
-stays open until cancelled or consumed. The records say "on hold", never "held shares", because OCF
-uses "holds" for ownership. Only the register's hold choices (`CapTable_PlaceHolds`,
-`CapTable_CancelHolds`, `CapTable_Settle`) write them, always under derived IDs.
+Reading rules (also proposed for the revision): a hold is placed only on a security outstanding on
+the hold's date and is open until a `TX_STOCK_HOLD_CANCELLATION` names it (the shares did not move)
+or a terminal transaction consumes its security (a settled trade ends this way, through its
+transfer). Holds do not carry to a `balance_security_id`; a trade still pending is re-placed on the
+new security. While a stop is open, no terminal transaction on the security is valid. A terminal
+transaction closes only holds dated on or before it, so none may be dated before a hold or hold
+cancellation on its security, even one recorded later; holds and their cancellations apply before a
+terminal on the same day. A `REGISTER_SETTLEMENT` hold counts for zero shares from the date of a
+later split of its class; it stays open until cancelled or consumed. The records say "on hold",
+never "held shares", because OCF uses "holds" for ownership. Only the register's hold choices
+(`CapTable_PlaceHolds`, `CapTable_CancelHolds`, `CapTable_Settle`) write them, always under derived
+IDs.
