@@ -16,7 +16,8 @@ import qualified DA.Map as Map
 import qualified DA.Set as Set
 import Fairmint.OpenCapTable.Types.ObjectType (OcfObjectType(..))
 import Fairmint.OpenCapTable.Book
-import Fairmint.OpenCapTable.Events (checkRequirementIn)
+import Fairmint.OpenCapTable.Events (assertNotAfterLedgerDate, checkRequirementIn)
+import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
 import Fairmint.OpenCapTable.Ids
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.References
@@ -150,6 +151,16 @@ restateOne p op = case op of
         newSec = issuanceSecurityId d
     when (recordObjectType d == OcfObjectTypeTxStockIssuance && oldSec /= newSec)
       (abort ("an edit cannot change stock issuance " <> objectId <> "'s security ID; delete it and write a new one"))
+    -- A hold is placed only on an outstanding security, so an issuance moved later could postdate
+    -- its holds. Only the latest hold date is kept, so once a security has hold history its
+    -- issuance may move earlier but not later, and a later move needs the state to show none.
+    case (old.ocf_data, d, newSec) of
+      (OcfRecordDataStockIssuance o, OcfRecordDataStockIssuance n, Some sec) | n.date > o.date ->
+        case lookupState sec p1.book of
+          Some st | isNone st.hold_events_through -> pure ()
+          Some _ -> abort ("security " <> sec <> " has hold events, so stock issuance " <> objectId <> "'s date may not move later")
+          None -> abort ("an edit moves stock issuance " <> objectId <> " later only with security " <> sec <> "'s state among the inputs")
+      _ -> pure ()
     b1 <- removeRecord objectId p1.book
     b2 <- if oldSec /= newSec
       then do
@@ -219,6 +230,8 @@ restateOne p op = case op of
       (Some old, None) -> do
         unless (isNone r.hold_events_through || r.hold_events_through == old.hold_events_through)
           (abort ("a successor of security " <> r.security_id <> " keeps its hold event date; give one only to recreate a state"))
+        when (isSome old.hold_events_through && r.issue_date > old.issue_date)
+          (abort ("security " <> r.security_id <> " has hold events, so its issue date may not move later"))
         -- The last event date may move back (a correction of a misdated event) when no split of
         -- the class lies between the two dates, so the stated quantity's units do not change.
         when (r.last_event_date < old.last_event_date
@@ -248,10 +261,14 @@ restateOne p op = case op of
           (abort ("security " <> r.security_id <> " already has a state in this write"))
         when (n < 0) (abort "a state's seq is not negative")
         -- The ended state is not on the ledger to read, so its hold event date is the writer's; it
-        -- may not precede a hold record on the security that the write was given.
-        forA_ (Map.values b.records) \entry -> forA_ (holdEventOn r.security_id entry.ocf_data) \d ->
+        -- may not precede a hold record on the security that the write was given, nor follow the
+        -- ledger date, and those records may not predate its issue date.
+        forA_ r.hold_events_through assertNotAfterLedgerDate
+        forA_ (Map.values b.records) \entry -> forA_ (holdEventOn r.security_id entry.ocf_data) \d -> do
           unless (optional False (d <=) r.hold_events_through)
             (abort ("recreated security " <> r.security_id <> " needs a hold event date on or after its hold record dated " <> show d))
+          when (d < r.issue_date)
+            (abort ("recreated security " <> r.security_id <> "'s issue date follows its hold record dated " <> show d))
         -- A state is recreated only on an origin issuance the write still holds, and an origin the
         -- write holds is the stock issuance of this security: an ID deleted and written again in
         -- the update names another record.
