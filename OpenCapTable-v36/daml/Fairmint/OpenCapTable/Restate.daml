@@ -11,7 +11,7 @@ module Fairmint.OpenCapTable.Restate
 import DA.Action (unless, when)
 import DA.Foldable (forA_)
 import DA.Map (Map)
-import DA.Optional (isSome)
+import DA.Optional (isNone, isSome)
 import qualified DA.Map as Map
 import qualified DA.Set as Set
 import Fairmint.OpenCapTable.Types.ObjectType (OcfObjectType(..))
@@ -31,6 +31,9 @@ import Fairmint.OpenCapTable.Types.Core (Context)
 -- derived IDs are not claimed, and snapshots and restatements advance a state's seq with no OCF
 -- record, so the writer reads that seq from the ended state on the ledger, not from the replayed
 -- OCF. Without keys the ledger cannot see the ended state, so it cannot check this.
+-- `stop_windows` is given only with a seq too, read from the same ended state and carried the same
+-- way: a recreated state given none forgets its lifted stops, and a terminal written on it later
+-- could be dated inside one. A successor without a seq keeps its state's windows.
 data StateRestatement = StateRestatement
   with
     security_id : Text
@@ -44,6 +47,7 @@ data StateRestatement = StateRestatement
     snapshot : Optional VestedSnapshot
     accelerated_since_snapshot : Optional Decimal
     seq : Optional Int
+    stop_windows : Optional [StopWindow]
   deriving (Eq, Show)
 
 data RestateOperation
@@ -128,6 +132,10 @@ restateOne p op = case op of
     -- vesting record or acceptance was checked against its security only when written.
     unless (consumedSecurities d == consumedSecurities old.ocf_data)
       (abort ("an edit cannot change the securities record " <> objectId <> " consumed; delete it and write a new one"))
+    -- A terminal event's date was checked against its securities' stops when written, on states
+    -- this edit cannot read.
+    unless (consumedOn d == consumedOn old.ocf_data)
+      (abort ("an edit cannot change the date of record " <> objectId <> ", which ended a security; delete it and write a new one"))
     -- A vesting record on a grant or a warrant, which has no state, may move between two of them;
     -- a record on a stock lot changed that lot's state and stays on it. Where it was is a fact about
     -- the book as loaded, so a grant the restatement also renames or deletes may be its source.
@@ -205,9 +213,11 @@ restateOne p op = case op of
           snapshot = r.snapshot
           accelerated_since_snapshot = r.accelerated_since_snapshot
           derived_ids = True
-          stop_windows = None
+          stop_windows = r.stop_windows
     case (lookupState r.security_id b, r.seq) of
       (Some old, None) -> do
+        unless (isNone r.stop_windows || r.stop_windows == old.stop_windows)
+          (abort ("a successor of security " <> r.security_id <> " keeps its stop windows; give them only to recreate a state"))
         -- The last event date may move back (a correction of a misdated event) when no split of
         -- the class lies between the two dates, so the stated quantity's units do not change.
         when (r.last_event_date < old.last_event_date
@@ -236,6 +246,9 @@ restateOne p op = case op of
         when (Map.member r.security_id b.states)
           (abort ("security " <> r.security_id <> " already has a state in this write"))
         when (n < 0) (abort "a state's seq is not negative")
+        -- A recreated state carries no hold, so each of its stops was lifted.
+        forA_ (stopWindows base) \w -> when (isNone w.lifted)
+          (abort ("stop " <> w.hold_id <> " on recreated security " <> r.security_id <> " has no lift date"))
         -- A state is recreated only on an origin issuance the write still holds, and an origin the
         -- write holds is the stock issuance of this security: an ID deleted and written again in
         -- the update names another record.

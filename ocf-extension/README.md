@@ -33,7 +33,7 @@ its security (a settled trade ends this way, through its transfer). Holds do not
 `balance_security_id`; a trade still pending is re-placed on the new security. While a stop is open,
 no terminal transaction on the security is valid, and none may ever be dated inside a stop's window,
 even one recorded after its lift; a cancellation applies before a terminal on the same day. A
-`REGISTER_SETTLEMENT` hold is void from the date of a later split of its class. The records say "on
-hold", never "held shares", because OCF uses "holds" for ownership. Only the register's hold choices
-(`CapTable_PlaceHolds`, `CapTable_CancelHolds`, `CapTable_Settle`) write them, always under derived
-IDs.
+`REGISTER_SETTLEMENT` hold counts for zero shares from the date of a later split of its class; it
+stays open until cancelled or consumed. The records say "on hold", never "held shares", because OCF
+uses "holds" for ownership. Only the register's hold choices (`CapTable_PlaceHolds`,
+`CapTable_CancelHolds`, `CapTable_Settle`) write them, always under derived IDs.

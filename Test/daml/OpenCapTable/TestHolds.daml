@@ -3,6 +3,7 @@ module OpenCapTable.TestHolds where
 
 import DA.Assert ((===))
 import DA.Foldable (mapA_)
+import DA.List (head, last)
 import qualified DA.Date as D
 import DA.Optional (isSome)
 import Daml.Script
@@ -12,6 +13,8 @@ import Fairmint.OpenCapTable.CapTable
 import Fairmint.OpenCapTable.Holds hiding (placeHolds, cancelHolds, settle)
 import Fairmint.OpenCapTable.Ids
 import Fairmint.OpenCapTable.OcfRecords
+import Fairmint.OpenCapTable.Restate (RestateOperation(..), StateRestatement(..))
+import Fairmint.OpenCapTable.Update (UpdateOperation(..))
 import Fairmint.OpenCapTable.State
 import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
 import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
@@ -217,6 +220,60 @@ test_holds_no_terminal_backdated_into_a_lifted_stop = do
   _ <- applyRecords env [OcfRecordDataStockRetraction (retraction env "S-A2" liftDay)]
   pure ()
 
+-- The windows outlive the lift: later non-terminal events and restatements carry them, an edit
+-- cannot move a terminal into one, and a state recreated with its windows refuses one too.
+test_holds_lifted_stop_survives_successors_and_restatements : Script ()
+test_holds_lifted_stop_survives_successors_and_restatements = do
+  env <- heldBook
+  let liftDay = D.addDays holdDay 10
+      inWindow = D.addDays holdDay 1
+  [a1, a2] <- placeHolds env OcfHoldTypeStopTransfer "CASE-1" holdDay [stopLot "S-A1", stopLot "S-A2"]
+  onDate liftDay
+  _ <- cancelHolds env liftDay
+    [ CancelHold with security_id = "S-A1"; hold_id = a1.hold_id; reason_text = "lifted"
+    , CancelHold with security_id = "S-A2"; hold_id = a2.hold_id; reason_text = "lifted" ]
+  lifted <- (.stop_windows) <$> stateOf env "S-A1"
+  _ <- applyRecords env [OcfRecordDataStockAcceptance (acceptance env "S-A1" liftDay)]
+  s <- stateOf env "S-A1"
+  _ <- restateOps env [RestateSetState (restatementOf s)]
+  s' <- stateOf env "S-A1"
+  s'.stop_windows === lifted
+  restateOpsFails env "keeps its stop windows" [RestateSetState (restatementOf s') with stop_windows = Some []]
+  applyRecordsFails env "falls inside stop" [OcfRecordDataStockRetraction (retraction env "S-A1" inWindow)]
+  let cxl = StockCancellationOcfData with
+        id = "CXL-1"; date = inWindow; quantity = s'.quantity; reason_text = "x"; security_id = "S-A1"
+        comments = []; balance_security_id = None
+  applyOpsFails env "falls inside stop" [ApplyStockCancellation with cancellation = cxl; balance = None]
+  -- An edit cannot move a written terminal into the window.
+  ended <- stateOf env "S-A2"
+  let ret = retraction env "S-A2" liftDay
+  _ <- applyRecords env [OcfRecordDataStockRetraction ret]
+  restateOpsFails env "cannot change the date"
+    [RestateEdit (OcfRecordDataStockRetraction ret with date = inWindow)]
+  -- Recreated from the ended state with its windows, the state refuses a terminal inside one.
+  let restored = (restatementOf ended) with seq = Some (ended.seq + 1); stop_windows = ended.stop_windows
+  updateOpsFails env "falls inside stop"
+    [ UpdateCorrect (RestateDelete ret.id), UpdateCorrect (RestateSetState restored)
+    , UpdateCreate (ApplyRecord (OcfRecordDataStockRetraction ret with date = inWindow)) ]
+  restateOpsFails env "has no lift date"
+    [ RestateDelete ret.id
+    , RestateSetState restored with stop_windows = Some [StopWindow with hold_id = a2.hold_id; placed = holdDay; lifted = None] ]
+  _ <- restateOps env [RestateDelete ret.id, RestateSetState restored]
+  (.stop_windows) <$> stateOf env "S-A2" >>= (=== ended.stop_windows)
+
+-- Past the bound, the two earliest lifted windows merge into one span, so a stop is never refused.
+test_holds_stop_windows_merge_at_the_bound : Script ()
+test_holds_stop_windows_merge_at_the_bound = do
+  let day n = D.addDays holdDay n
+      lifted n = StopWindow with hold_id = "H-" <> show n; placed = day (2 * n); lifted = Some (day (2 * n + 1))
+      full = map lifted [0 .. maxStopWindowsPerSecurity - 1]
+      new = StopWindow with hold_id = "H-NEW"; placed = day 1000; lifted = None
+      ws = addStopWindow new full
+  length ws === maxStopWindowsPerSecurity
+  head ws === StopWindow with hold_id = "H-0"; placed = day 0; lifted = Some (day 3)
+  last ws === new
+  addStopWindow new [] === [new]
+
 test_holds_only_ta_places : Script ()
 test_holds_only_ta_places = do
   env <- heldBook
@@ -243,6 +300,21 @@ test_holds_conflicting_placements = do
       inputs; hold_type = OcfHoldTypeStopTransfer; reference = "CASE-1"; date = holdDay; reason_text = "x"; lots = [stopLot "S-A1"]
 
 -- Helpers
+
+restatementOf : StockSecurity -> StateRestatement
+restatementOf s = StateRestatement with
+  security_id = s.security_id
+  issue_date = s.issue_date
+  last_event_date = s.last_event_date
+  origin_transaction_id = s.origin_transaction_id
+  quantity = s.quantity
+  stakeholder_id = s.stakeholder_id
+  stock_class_id = s.stock_class_id
+  vesting = s.vesting
+  snapshot = s.snapshot
+  accelerated_since_snapshot = s.accelerated_since_snapshot
+  seq = None
+  stop_windows = None
 
 acceptance : Env -> Text -> Date -> StockAcceptanceOcfData
 acceptance env sec d = StockAcceptanceOcfData with id = "ACC-" <> sec <> "-" <> show d; date = d; security_id = sec; comments = []
