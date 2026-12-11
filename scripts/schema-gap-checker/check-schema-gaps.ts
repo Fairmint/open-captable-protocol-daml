@@ -39,7 +39,7 @@ const OCF_URL_MARKER = '/schema/';
 
 export const DECLARED_EXTENSION = {
   /** The coalition profile the extension implements; its records live in the profile file, never in OCF's files. */
-  profile: { id: 'ocf.stock-hold', version: '1.0.0', file: 'files/StockHoldProfileFile.schema.json' },
+  profile: { id: 'ocf.stock-hold', version: '1.1.0', file: 'files/StockHoldProfileFile.schema.json' },
   /** The profile file's arrays and the record schema each one takes. */
   profileArrays: {
     stock_holds: 'objects/transactions/hold/StockHold.schema.json',
@@ -72,6 +72,8 @@ const GLOBAL_ALLOWLIST = new Set(['object_type']);
 const PER_TYPE_ALLOWLIST: Record<string, Set<string>> = {
   StakeholderOcfData: new Set(['current_relationship']),
   StockPlanOcfData: new Set(['stock_class_id']),
+  // The register never re-places a hold, so it never writes the profile's optional link to an earlier one.
+  StockHoldOcfData: new Set(['previous_hold_id']),
 };
 
 /** Enum values a DAML enum deliberately omits (writers normalize them), and the values it appends after OCF's. */
@@ -605,6 +607,12 @@ const holdCancellation = {
 export const EXTENSION_SAMPLES: ExtensionSample[] = [
   { schema: STOCK_HOLD, label: 'a settlement hold', valid: true, record: settlementHold },
   { schema: STOCK_HOLD, label: 'a stop with comments', valid: true, record: stopHold },
+  {
+    schema: STOCK_HOLD,
+    label: 'a settlement hold re-placed from an earlier one',
+    valid: true,
+    record: { ...settlementHold, id: 'hold-3', previous_hold_id: 'hold-1' },
+  },
   {
     schema: STOCK_HOLD,
     label: 'a settlement hold without a quantity',
