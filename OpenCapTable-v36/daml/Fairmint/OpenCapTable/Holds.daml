@@ -107,6 +107,9 @@ placeHolds ctx inputs holdType reference date reasonText lots = do
 placeOne : OcfHoldType -> Text -> Date -> Text -> (Book, [(Text, ContractId StockSecurity -> PlaceHoldResult)]) -> PlaceHoldLot -> Update (Book, [(Text, ContractId StockSecurity -> PlaceHoldResult)])
 placeOne holdType reference date reasonText (b0, acc) lot = do
   (s, _) <- beginEvent b0 lot.security_id date False
+  -- Hold events on a security never go back in date, so a terminal dated on or after the last one
+  -- closes every hold placed before it.
+  requireAfterHoldEvents s date
   when (any (\h -> h.reference == reference) s.holds)
     (abort ("reference " <> reference <> " is already open on security " <> s.security_id))
   let holdId = deriveId b0.context s.security_id s.seq DerivedRoleHold 0
@@ -165,7 +168,7 @@ placeOne holdType reference date reasonText (b0, acc) lot = do
         quantity = lot.quantity
   when (length s1.holds >= maxHoldsPerSecurity)
     (abort ("security " <> s.security_id <> " already carries " <> show maxHoldsPerSecurity <> " holds"))
-  b3 <- replaceState ((successor s1) with holds = s1.holds <> [hold]; derived_ids = True) b2
+  b3 <- replaceState (afterHoldEvent date ((successor s1) with holds = s1.holds <> [hold]; derived_ids = True)) b2
   let r stateCid = PlaceHoldResult with
         hold_id = holdId
         security_id = s.security_id
@@ -200,6 +203,7 @@ data CancelHoldResult = CancelHoldResult
 -- lot's state that writes a TX_STOCK_HOLD_CANCELLATION.
 cancelHolds : Context -> BookInputs -> Date -> [CancelHold] -> Update ([CancelHoldResult], Map.Map Text (ContractId StockSecurity))
 cancelHolds ctx inputs date holds = do
+  assertNotAfterLedgerDate date
   when (null holds) (abort "CapTable_CancelHolds needs at least one hold")
   when (length holds > maxHoldCancellationsPerTransaction)
     (abort ("CapTable_CancelHolds takes at most " <> show maxHoldCancellationsPerTransaction <> " holds"))
@@ -215,6 +219,7 @@ cancelOne : Optional Text -> Date -> CancelHold -> Book -> Update (Book, CancelH
 cancelOne underReference date c b0 = do
   when (c.reason_text == "") (abort "a hold cancellation needs a reason")
   (s, _) <- beginEvent b0 c.security_id date False
+  requireAfterHoldEvents s date
   h <- case findHold c.hold_id s of
     Some h -> pure h
     None -> abort ("hold " <> c.hold_id <> " is not open on security " <> c.security_id)
@@ -230,7 +235,9 @@ cancelOne underReference date c b0 = do
     reason_text = c.reason_text
     security_id = s.security_id
     comments = []) b0
-  b2 <- replaceState ((successor s) with holds = filter (\x -> x.hold_id /= c.hold_id) s.holds; derived_ids = True) b1
+  b2 <- replaceState (afterHoldEvent date ((successor s) with
+    holds = filter (\x -> x.hold_id /= c.hold_id) s.holds
+    derived_ids = True)) b1
   pure (b2, CancelHoldResult with security_id = s.security_id; hold_id = c.hold_id; hold_cancellation_id = cancellationId)
 
 -- =============================================================================
@@ -394,6 +401,9 @@ settle ctx inputs settlementId date buyer lots = do
 drawOne : Text -> Date -> Text -> DrawLot -> Book -> Update (Book, PendingDraw)
 drawOne settlementId date buyerId d b0 = do
   (s, e) <- beginEvent b0 d.security_id date False
+  -- The draw is a terminal event: on the ledger date, after the state's last event, and never
+  -- before a hold event.
+  requireAfterHoldEvents s date
   when (isStopped s) (abort ("security " <> s.security_id <> " is stopped"))
   h <- case findHold d.hold_id s of
     Some h -> pure h

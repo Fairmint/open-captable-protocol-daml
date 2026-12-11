@@ -24,8 +24,9 @@ history.
 
 Two more directories belong to v36:
 
-- [`ocf-extension/`](ocf-extension) holds the JSON schemas of the one Fairmint OCF extension, the
-  hold pair `TX_STOCK_HOLD` / `TX_STOCK_HOLD_CANCELLATION`.
+- [`ocf-extension/`](ocf-extension) holds the JSON schemas of the one Fairmint OCF extension: the
+  `ocf.stock-hold` profile file (`TX_STOCK_HOLD` / `TX_STOCK_HOLD_CANCELLATION`), exported beside a
+  strict OCF package, never in its Transactions file.
 - [`test-vectors/v35.json`](test-vectors/v35.json) holds the derived-ID, claim-hash and
   floor-function vectors that the Daml tests, the SDK and apiv2 must all reproduce. v36 keeps the ID
   scheme v35 introduced, so the shared file keeps its name. `npm run test:vectors` recomputes them
@@ -127,7 +128,7 @@ npm run verify-package
 
 `npm run check:schema-gaps` compares the DAML types with the pinned OCF schemas (pass
 `--ocf-schema-dir` unless `../ocp-canton-sdk/libs/Open-Cap-Format-OCF` is checked out) and with the
-extension in `ocf-extension/`.
+extension in `ocf-extension/`, whose schemas must amend no OCF schema.
 
 The LocalNet OCF replay and cross-participant traffic scripts drove the ledger through
 `ocp-canton-sdk`, which does not support v36 yet. They were removed and return with SDK support; the

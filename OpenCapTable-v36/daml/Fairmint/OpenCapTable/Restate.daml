@@ -11,12 +11,12 @@ module Fairmint.OpenCapTable.Restate
 import DA.Action (unless, when)
 import DA.Foldable (forA_)
 import DA.Map (Map)
-import DA.Optional (isSome)
+import DA.Optional (isNone, isSome)
 import qualified DA.Map as Map
 import qualified DA.Set as Set
 import Fairmint.OpenCapTable.Types.ObjectType (OcfObjectType(..))
 import Fairmint.OpenCapTable.Book
-import Fairmint.OpenCapTable.Events (checkRequirementIn)
+import Fairmint.OpenCapTable.Events (assertNotAfterLedgerDate, checkRequirementIn)
 import Fairmint.OpenCapTable.Ids
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.References
@@ -31,6 +31,10 @@ import Fairmint.OpenCapTable.Types.Core (Context)
 -- derived IDs are not claimed, and snapshots and restatements advance a state's seq with no OCF
 -- record, so the writer reads that seq from the ended state on the ledger, not from the replayed
 -- OCF. Without keys the ledger cannot see the ended state, so it cannot check this.
+-- `hold_events_through` is given only with a seq too, read from the same ended state for the same
+-- reason: a recreated state given an earlier date would accept a terminal event dated before one of
+-- its hold events. The ledger checks it only against the security's hold records among the inputs.
+-- A successor without a seq keeps its state's date.
 data StateRestatement = StateRestatement
   with
     security_id : Text
@@ -44,6 +48,7 @@ data StateRestatement = StateRestatement
     snapshot : Optional VestedSnapshot
     accelerated_since_snapshot : Optional Decimal
     seq : Optional Int
+    hold_events_through : Optional Date
   deriving (Eq, Show)
 
 data RestateOperation
@@ -80,10 +85,13 @@ data Progress = Progress
     -- the data of every record deleted
     deleted : Map Text OcfRecordData
     pending : [Pending]
+    -- securities whose state the write recreated: kept for the whole write, since a recreated
+    -- state's hold history is the writer's word in every later run too
+    recreated : Set.Set Text
 
 -- | The progress of a write that has run no operation yet on the loaded book.
 startProgress : Book -> Progress
-startProgress b = Progress with loaded = b; book = b; touched = Set.empty; deleted = Map.empty; pending = []
+startProgress b = Progress with loaded = b; book = b; touched = Set.empty; deleted = Map.empty; pending = []; recreated = Set.empty
 
 -- Marks a record edited or deleted. Each is corrected at most once per write, and never one the
 -- write created: a create carries the record's final data.
@@ -128,6 +136,10 @@ restateOne p op = case op of
     -- vesting record or acceptance was checked against its security only when written.
     unless (consumedSecurities d == consumedSecurities old.ocf_data)
       (abort ("an edit cannot change the securities record " <> objectId <> " consumed; delete it and write a new one"))
+    -- A terminal event's date was checked against its securities' hold events when written, on
+    -- states this edit cannot read.
+    unless (consumedOn d == consumedOn old.ocf_data)
+      (abort ("an edit cannot change the date of record " <> objectId <> ", which ended a security; delete it and write a new one"))
     -- A vesting record on a grant or a warrant, which has no state, may move between two of them;
     -- a record on a stock lot changed that lot's state and stays on it. Where it was is a fact about
     -- the book as loaded, so a grant the restatement also renames or deletes may be its source.
@@ -141,6 +153,21 @@ restateOne p op = case op of
         newSec = issuanceSecurityId d
     when (recordObjectType d == OcfObjectTypeTxStockIssuance && oldSec /= newSec)
       (abort ("an edit cannot change stock issuance " <> objectId <> "'s security ID; delete it and write a new one"))
+    -- A hold is placed only on an outstanding security, so an issuance moved later could postdate
+    -- its holds. Only the latest hold date is kept, so once a security has hold history its
+    -- issuance may move earlier but not later, and a later move needs an active state from the
+    -- ledger that shows none: a state recreated anywhere in this write states the writer's history,
+    -- not the ledger's, and an ended security has no state to show it, so its issuance never moves later.
+    case (old.ocf_data, d, newSec) of
+      (OcfRecordDataStockIssuance o, OcfRecordDataStockIssuance n, Some sec) | n.date > o.date ->
+        case lookupState sec p1.book of
+          _ | Set.member sec p1.recreated ->
+            abort ("security " <> sec <> "'s state is recreated in this write, so stock issuance " <> objectId <> "'s date may not move later")
+          Some st | isNone st.hold_events_through -> pure ()
+          Some _ -> abort ("security " <> sec <> " has hold events, so stock issuance " <> objectId <> "'s date may not move later")
+          None -> abort ("an edit moves stock issuance " <> objectId <> " later only with security " <> sec
+            <> "'s active state among the inputs; an ended security's issuance never moves later")
+      _ -> pure ()
     b1 <- removeRecord objectId p1.book
     b2 <- if oldSec /= newSec
       then do
@@ -205,8 +232,15 @@ restateOne p op = case op of
           snapshot = r.snapshot
           accelerated_since_snapshot = r.accelerated_since_snapshot
           derived_ids = True
+          hold_events_through = r.hold_events_through
     case (lookupState r.security_id b, r.seq) of
       (Some old, None) -> do
+        unless (isNone r.hold_events_through || r.hold_events_through == old.hold_events_through)
+          (abort ("a successor of security " <> r.security_id <> " keeps its hold event date; give one only to recreate a state"))
+        when (isSome old.hold_events_through && r.issue_date > old.issue_date)
+          (abort ("security " <> r.security_id <> " has hold events, so its issue date may not move later"))
+        when (Set.member r.security_id p.recreated && r.issue_date > old.issue_date)
+          (abort ("security " <> r.security_id <> "'s state is recreated in this write, so its issue date may not move later"))
         -- The last event date may move back (a correction of a misdated event) when no split of
         -- the class lies between the two dates, so the stated quantity's units do not change.
         when (r.last_event_date < old.last_event_date
@@ -219,21 +253,31 @@ restateOne p op = case op of
         when (old.stock_class_id /= r.stock_class_id) do
           from <- requireEpoch old.stock_class_id b
           when from.frozen (abort ("stock class " <> old.stock_class_id <> " is frozen for a split"))
-        -- A successor under the same security ID carries every hold forward under its hold ID. With
-        -- the last event date kept, the split epoch differs only when a split was recorded on or
-        -- before it, which left the state stale: the restatement brings it current, and its
-        -- settlement hold is then void, as any split voids one, so the TA can cancel it.
+        -- A successor under the same security ID carries every hold forward under its hold ID, and
+        -- its hold event date. With the last event date kept, the split epoch differs only when a
+        -- split was recorded on or before it, which left the state stale: the restatement brings it
+        -- current, and its settlement hold is then void, as any split voids one, so the TA can
+        -- cancel it.
         unless (null old.holds) do
           unless (r.stakeholder_id == old.stakeholder_id && r.stock_class_id == old.stock_class_id
                   && r.last_event_date == old.last_event_date)
             (abort ("security " <> r.security_id <> " carries an open hold, so a restatement keeps its stakeholder, class and last event date"))
-        b' <- replaceState (base with seq = old.seq + 1; holds = old.holds; derived_ids = old.derived_ids) b
+        b' <- replaceState (base with seq = old.seq + 1; holds = old.holds; derived_ids = old.derived_ids; hold_events_through = old.hold_events_through) b
         pure p with book = b'
       (Some _, Some _) -> abort ("security " <> r.security_id <> " has an active state; replace it without a seq")
       (None, Some n) -> do
         when (Map.member r.security_id b.states)
           (abort ("security " <> r.security_id <> " already has a state in this write"))
         when (n < 0) (abort "a state's seq is not negative")
+        -- The ended state is not on the ledger to read, so its hold event date is the writer's; it
+        -- may not precede a hold record on the security that the write was given, nor follow the
+        -- ledger date, and those records may not predate its issue date.
+        forA_ r.hold_events_through assertNotAfterLedgerDate
+        forA_ (Map.values b.records) \entry -> forA_ (holdEventOn r.security_id entry.ocf_data) \d -> do
+          unless (optional False (d <=) r.hold_events_through)
+            (abort ("recreated security " <> r.security_id <> " needs a hold event date on or after its hold record dated " <> show d))
+          when (d < r.issue_date)
+            (abort ("recreated security " <> r.security_id <> "'s issue date follows its hold record dated " <> show d))
         -- A state is recreated only on an origin issuance the write still holds, and an origin the
         -- write holds is the stock issuance of this security: an ID deleted and written again in
         -- the update names another record.
@@ -247,7 +291,10 @@ restateOne p op = case op of
           unless (issuanceId == r.origin_transaction_id)
             (abort ("security " <> r.security_id <> "'s origin is issuance " <> issuanceId <> ", not " <> r.origin_transaction_id))
         b' <- addState (base with seq = n) b
-        pure p with book = b'; pending = (PendingRecreate with security_id = r.security_id) :: p.pending
+        pure p with
+          book = b'
+          pending = (PendingRecreate with security_id = r.security_id) :: p.pending
+          recreated = Set.insert r.security_id p.recreated
       (None, None) -> abort ("no active state for security " <> r.security_id <> "; give a seq to recreate one")
   RestateEndState sec -> do
     s <- requireState sec p.book
@@ -281,7 +328,7 @@ resolvePending p book pending = case pending of
         | otherwise -> pure book
       [] -> case filter (consumes security_id . (.ocf_data)) (Map.values book.records) of
         -- A consumer this restatement deletes shows it too, unless the state is recreated here.
-        [] | any (consumes security_id) (Map.values p.deleted) && not (recreates security_id p.pending) -> pure book
+        [] | any (consumes security_id) (Map.values p.deleted) && not (Set.member security_id p.recreated) -> pure book
            | otherwise -> abort ("a restatement deletes stock issuance " <> object_id <> " only with the end of security "
               <> security_id <> "'s state, or with the record that consumed it among its inputs or deleted with it")
         consumer :: _ -> do
@@ -290,12 +337,6 @@ resolvePending p book pending = case pending of
             (abort ("security " <> security_id <> " was consumed by " <> consumerId
               <> ", which a register choice wrote, so its issuance " <> object_id <> " is never deleted"))
           pure book
-
--- Whether this restatement recreates the security's state.
-recreates : Text -> [Pending] -> Bool
-recreates sec = any (\pending -> case pending of
-  PendingRecreate with security_id -> security_id == sec
-  _ -> False)
 
 -- Whether the state this restatement ended for the security had derived IDs, if it ended one.
 endedAt : Text -> Pending -> [Bool]
@@ -322,6 +363,13 @@ isVestingRecord d = case d of
 
 statelessVestingTargets : [OcfObjectType]
 statelessVestingTargets = [OcfObjectTypeTxWarrantIssuance, OcfObjectTypeTxEquityCompensationIssuance]
+
+-- The date of a hold record on the security.
+holdEventOn : Text -> OcfRecordData -> Optional Date
+holdEventOn sec d = case d of
+  OcfRecordDataStockHold x | x.security_id == sec -> Some x.date
+  OcfRecordDataStockHoldCancellation x | x.security_id == sec -> Some x.date
+  _ -> None
 
 -- Whether a stock record consumed (ended) the security.
 consumes : Text -> OcfRecordData -> Bool
