@@ -21,9 +21,9 @@ payloads are valid:
 - `$ref`s to OCF are pinned to OCF
   [`6d8c932`](https://github.com/Open-Cap-Table-Coalition/Open-Cap-Format-OCF/tree/6d8c93227de64fc014fe0a215af208f4a5432542/schema),
   not OCF `main`;
-- `PositiveQuantity` uses a pattern without lookahead (outside JSON Schema's interoperable regex
-  subset; Go's RE2 rejects it). It accepts exactly the strings upstream's does: the OCF Numerics
-  greater than zero.
+- `PositiveQuantity` uses a pattern without lookahead. Upstream's `(?=` lookahead is outside JSON
+  Schema's interoperable regex subset, and Go's RE2 rejects it. Ours accepts exactly the strings
+  upstream's does: the OCF Numerics greater than zero.
 
 | File                                                                 | What it is                                                                            |
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
@@ -31,6 +31,11 @@ payloads are valid:
 | `schema/objects/transactions/hold/StockHold.schema.json`             | `TX_STOCK_HOLD`: `quantity` > 0 for `REGISTER_SETTLEMENT`, absent for `STOP_TRANSFER` |
 | `schema/objects/transactions/hold/StockHoldCancellation.schema.json` | `TX_STOCK_HOLD_CANCELLATION`: `hold_id`; no quantity, because a hold ends whole       |
 | `schema/enums/HoldType.schema.json`                                  | `REGISTER_SETTLEMENT`, `STOP_TRANSFER`                                                |
+
+The doc comments on `StockHold.daml` and `StockHoldCancellation.daml` still describe the earlier
+composition (OCF `Object` plus our own `Hold` and `HoldCancellation` primitives). These schemas are
+the source of truth; the comments change at the next v36 source change, since editing them changes
+the DAR.
 
 The register is stricter than the profile, which allows it: a settlement hold's `quantity` is at
 most the security's vested shares.

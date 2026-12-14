@@ -99,6 +99,7 @@ void test('the extension layout refuses an amended OCF copy, an extension primit
     'primitives/objects/transactions/SecurityTransaction.schema.json': ['security_id'],
   };
   const record = (objectType: string) => ({
+    required: Object.values(DECLARED_EXTENSION.records).find((r) => r.objectType === objectType)?.required ?? [],
     allOf: [
       { $ref: `${OCF}/primitives/objects/transactions/Transaction.schema.json` },
       { $ref: `${OCF}/primitives/objects/transactions/SecurityTransaction.schema.json` },
@@ -132,7 +133,9 @@ void test('the extension layout refuses an amended OCF copy, an extension primit
           ? override
           : relativePath === DECLARED_EXTENSION.profile.file
             ? profileFile
-            : record(DECLARED_EXTENSION.records[relativePath] ?? ''),
+            : record(
+                relativePath in DECLARED_EXTENSION.records ? DECLARED_EXTENSION.records[relativePath].objectType : ''
+              ),
       (relativePath) => ocfFields[relativePath] ?? []
     ).join('\n');
 
@@ -164,6 +167,10 @@ void test('the extension layout refuses an amended OCF copy, an extension primit
   assert.match(check({ ...valid, properties: leftToOcf }), /missing security_id/);
   assert.match(check(record('TX_STOCK_HOLD_CANCELLATION')), /"object_type" must be the const TX_STOCK_HOLD/);
   assert.match(check({ ...valid, additionalProperties: undefined }), /must forbid additional properties/);
+  assert.match(
+    check({ ...valid, required: valid.required.filter((field) => field !== 'reason_text') }),
+    /must require exactly/
+  );
 });
 
 void test('the hold quantity pattern accepts exactly the OCF Numerics greater than zero', () => {
@@ -182,9 +189,20 @@ void test('the hold quantity pattern accepts exactly the OCF Numerics greater th
       ),
       'utf8'
     )
-  ) as { definitions: { PositiveQuantity: { pattern: string } } };
-  const pattern = new RegExp(schema.definitions.PositiveQuantity.pattern, 'u');
-  assert.ok(!schema.definitions.PositiveQuantity.pattern.includes('(?'), 'no lookaround or other extended groups');
+  ) as {
+    properties: { quantity: Record<string, unknown> };
+    definitions: Record<string, { type?: string; pattern?: string } | undefined>;
+  };
+  // Test the pattern `quantity` actually uses: a reference to a local definition, nothing inline beside it.
+  const { quantity } = schema.properties;
+  assert.deepEqual(Object.keys(quantity).sort(), ['$ref', 'description']);
+  const ref = String(quantity.$ref);
+  assert.match(ref, /^#\/definitions\/[A-Za-z]+$/u);
+  const definition = schema.definitions[ref.slice('#/definitions/'.length)];
+  assert.ok(definition?.type === 'string' && typeof definition.pattern === 'string');
+  const source = definition.pattern;
+  const pattern = new RegExp(source, 'u');
+  assert.ok(!source.includes('(?'), 'no lookaround or other extended groups');
   const numeric = /^[+-]?[0-9]+(\.[0-9]{1,10})?$/u;
   const positive = (s: string): boolean => numeric.test(s) && !s.startsWith('-') && /[1-9]/u.test(s);
 

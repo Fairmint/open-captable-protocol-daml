@@ -46,11 +46,20 @@ export const DECLARED_EXTENSION = {
     stock_holds: 'objects/transactions/hold/StockHold.schema.json',
     stock_hold_cancellations: 'objects/transactions/hold/StockHoldCancellation.schema.json',
   } as Record<string, string>,
-  /** Each record schema and its `object_type`. A record composes only OCF's primitives and lists its own fields. */
+  /**
+   * Each record schema, its `object_type` and its `required` list (the profile's). A record composes only OCF's
+   * primitives and lists its own fields.
+   */
   records: {
-    'objects/transactions/hold/StockHold.schema.json': 'TX_STOCK_HOLD',
-    'objects/transactions/hold/StockHoldCancellation.schema.json': 'TX_STOCK_HOLD_CANCELLATION',
-  } as Record<string, string>,
+    'objects/transactions/hold/StockHold.schema.json': {
+      objectType: 'TX_STOCK_HOLD',
+      required: ['object_type', 'id', 'hold_type', 'reference', 'reason_text'],
+    },
+    'objects/transactions/hold/StockHoldCancellation.schema.json': {
+      objectType: 'TX_STOCK_HOLD_CANCELLATION',
+      required: ['object_type', 'id', 'hold_id', 'reason_text'],
+    },
+  } as Record<string, { objectType: string; required: string[] }>,
   /** DAML types annotated with `-- Fairmint OCF extension:`, and the extension schema each one implements. */
   types: {
     StockHoldOcfData: 'objects/transactions/hold/StockHold.schema.json',
@@ -533,7 +542,7 @@ export function checkExtensionLayout(
     problems.push(`${file} shadows an OCF schema; the extension never amends OCF`);
   }
 
-  for (const [record, objectType] of Object.entries(DECLARED_EXTENSION.records)) {
+  for (const [record, { objectType, required }] of Object.entries(DECLARED_EXTENSION.records)) {
     if (!actual.includes(record)) continue;
     const schema = read(record);
     const allOf = Array.isArray(schema.allOf) ? schema.allOf.map(refKey) : [];
@@ -569,6 +578,10 @@ export function checkExtensionLayout(
       problems.push(`${record} must list the fields of the primitives it composes: missing ${unlisted.join(', ')}`);
     }
     if (schema.additionalProperties !== false) problems.push(`${record} must forbid additional properties`);
+    const actualRequired = Array.isArray(schema.required) ? schema.required.map(String) : [];
+    if (JSON.stringify([...actualRequired].sort()) !== JSON.stringify([...required].sort())) {
+      problems.push(`${record} must require exactly ${required.join(', ')}`);
+    }
   }
 
   if (actual.includes(DECLARED_EXTENSION.profile.file)) {
