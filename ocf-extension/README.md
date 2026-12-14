@@ -32,11 +32,6 @@ payloads are valid:
 | `schema/objects/transactions/hold/StockHoldCancellation.schema.json` | `TX_STOCK_HOLD_CANCELLATION`: `hold_id`; no quantity, because a hold ends whole       |
 | `schema/enums/HoldType.schema.json`                                  | `REGISTER_SETTLEMENT`, `STOP_TRANSFER`                                                |
 
-The doc comments on `StockHold.daml` and `StockHoldCancellation.daml` still describe the earlier
-composition (OCF `Object` plus our own `Hold` and `HoldCancellation` primitives). These schemas are
-the source of truth; the comments change at the next v36 source change, since editing them changes
-the DAR.
-
 The register is stricter than the profile, which allows it: a settlement hold's `quantity` is at
 most the security's vested shares.
 
