@@ -11,22 +11,29 @@ strict OCF package plus one profile file:
 - the Transactions file never contains a hold, so a reader that ignores the profile computes the
   same cap table.
 
-The schemas are pinned to OCF
-[`6d8c932`](https://github.com/Open-Cap-Table-Coalition/Open-Cap-Format-OCF/tree/6d8c93227de64fc014fe0a215af208f4a5432542/schema)
-and amend none of OCF's.
+The record schemas mirror the profile's 1.1.0 definitions field for field, in OCF's approved
+patterns: an extension has no primitives of its own, so each record lists its own fields (its
+`object_type` const, `id` and `comments` declared directly, `date` and `security_id` re-listed) and
+composes only OCF's `Transaction` and `SecurityTransaction`; a `oneOf` on `hold_type` carries the
+quantity rule. They amend none of OCF's schemas. Two deliberate differences, neither changing which
+payloads are valid:
 
-| File                                                                       | What it is                                                                                       |
-| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `schema/files/StockHoldProfileFile.schema.json`                            | The profile file: exactly `stock_holds` and `stock_hold_cancellations`                           |
-| `schema/primitives/objects/transactions/hold/Hold.schema.json`             | Abstract: `hold_type`, `reference`, `reason_text`, optional `previous_hold_id`; no `object_type` |
-| `schema/primitives/objects/transactions/hold/HoldCancellation.schema.json` | Abstract: `hold_id`, `reason_text`; no quantity, because a hold ends whole                       |
-| `schema/enums/HoldType.schema.json`                                        | `REGISTER_SETTLEMENT`, `STOP_TRANSFER`                                                           |
-| `schema/objects/transactions/hold/StockHold.schema.json`                   | `TX_STOCK_HOLD`: `quantity` > 0 for `REGISTER_SETTLEMENT`, absent for `STOP_TRANSFER`            |
-| `schema/objects/transactions/hold/StockHoldCancellation.schema.json`       | `TX_STOCK_HOLD_CANCELLATION`                                                                     |
+- `$ref`s to OCF are pinned to OCF
+  [`6d8c932`](https://github.com/Open-Cap-Table-Coalition/Open-Cap-Format-OCF/tree/6d8c93227de64fc014fe0a215af208f4a5432542/schema),
+  not OCF `main`;
+- `PositiveQuantity` uses a pattern without lookahead (outside JSON Schema's interoperable regex
+  subset; Go's RE2 rejects it). It accepts exactly the strings upstream's does: the OCF Numerics
+  greater than zero.
 
-Each record composes OCF's `Transaction` and `SecurityTransaction` with its hold primitive and takes
-`id` and `comments` from OCF's `Object`. It cannot take `Object` whole, because `Object` pins
-`object_type` to OCF's `ObjectType` enum.
+| File                                                                 | What it is                                                                            |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `schema/files/StockHoldProfileFile.schema.json`                      | The profile file: exactly `stock_holds` and `stock_hold_cancellations`                |
+| `schema/objects/transactions/hold/StockHold.schema.json`             | `TX_STOCK_HOLD`: `quantity` > 0 for `REGISTER_SETTLEMENT`, absent for `STOP_TRANSFER` |
+| `schema/objects/transactions/hold/StockHoldCancellation.schema.json` | `TX_STOCK_HOLD_CANCELLATION`: `hold_id`; no quantity, because a hold ends whole       |
+| `schema/enums/HoldType.schema.json`                                  | `REGISTER_SETTLEMENT`, `STOP_TRANSFER`                                                |
+
+The register is stricter than the profile, which allows it: a settlement hold's `quantity` is at
+most the security's vested shares.
 
 Reading rules (from 1.1.0): a hold is placed only on a security outstanding on the hold's date and
 is open until a `TX_STOCK_HOLD_CANCELLATION` names it (the shares did not move) or a terminal

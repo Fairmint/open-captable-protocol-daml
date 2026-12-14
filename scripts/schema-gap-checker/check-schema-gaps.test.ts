@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import test from 'node:test';
 import {
   DECLARED_EXTENSION,
   checkDateTypes,
   checkExtensionLayout,
-  checkExtensionSamples,
   declaredExtensionSchemas,
-  localizeSchemaUrls,
   parseDataBody,
   pascalCase,
   resolveSchemaUrl,
@@ -92,90 +92,118 @@ void test('forbids Time and nested optional dates outside comments and module na
   assert.equal(checkDateTypes('    expiry : Optional (Optional Date)\n').length, 1);
 });
 
-void test("a hold record composes OCF's Object fields, not its object_type enum", () => {
-  const objectSchema = {
-    $id: `${OCF}/primitives/objects/Object.schema.json`,
-    type: 'object',
-    properties: {
-      id: { type: 'string' },
-      comments: { type: 'array', items: { type: 'string' } },
-      object_type: { enum: ['ISSUER'] },
-    },
-    required: ['id', 'object_type'],
-  };
-  const holdSchema = (composition: Record<string, unknown>) => ({
-    $id: `${EXT}/objects/Hold.schema.json`,
-    ...composition,
-    properties: { ...((composition.properties as object | undefined) ?? {}), object_type: { const: 'TX_STOCK_HOLD' } },
-  });
-  const samples = [
-    {
-      schema: 'objects/Hold.schema.json',
-      label: 'a hold',
-      valid: true,
-      record: { object_type: 'TX_STOCK_HOLD', id: 'h', comments: ['c'] },
-    },
-  ];
-  const check = (composition: Record<string, unknown>) =>
-    checkExtensionSamples([objectSchema, holdSchema(composition)].map(localizeSchemaUrls), samples);
-
-  assert.match(
-    check({ allOf: [{ $ref: `${OCF}/primitives/objects/Object.schema.json` }] }).join('\n'),
-    /a hold is rejected/
-  );
-  assert.deepEqual(
-    check({
-      properties: {
-        id: { $ref: `${OCF}/primitives/objects/Object.schema.json#/properties/id` },
-        comments: { $ref: `${OCF}/primitives/objects/Object.schema.json#/properties/comments` },
-      },
-    }),
-    []
-  );
-});
-
-void test('the extension layout refuses an amended OCF copy and records that skip OCF primitives', () => {
+void test('the extension layout refuses an amended OCF copy, an extension primitive and fields left to OCF', () => {
   const declared = declaredExtensionSchemas();
-  const ocfRecord = (primitive: string) => ({
+  const ocfFields: Record<string, string[]> = {
+    'primitives/objects/transactions/Transaction.schema.json': ['date'],
+    'primitives/objects/transactions/SecurityTransaction.schema.json': ['security_id'],
+  };
+  const record = (objectType: string) => ({
     allOf: [
       { $ref: `${OCF}/primitives/objects/transactions/Transaction.schema.json` },
       { $ref: `${OCF}/primitives/objects/transactions/SecurityTransaction.schema.json` },
-      { $ref: `${EXT}/${primitive}` },
     ],
     properties: {
-      id: { $ref: `${OCF}/primitives/objects/Object.schema.json#/properties/id` },
-      comments: { $ref: `${OCF}/primitives/objects/Object.schema.json#/properties/comments` },
+      object_type: { const: objectType },
+      id: { type: 'string' },
+      comments: { type: 'array', items: { type: 'string' } },
+      date: {},
+      security_id: {},
     },
     additionalProperties: false,
   });
   const profileFile = {
     properties: Object.fromEntries(
-      Object.entries(DECLARED_EXTENSION.profileArrays).map(([name, record]) => [
+      Object.entries(DECLARED_EXTENSION.profileArrays).map(([name, file]) => [
         name,
-        { type: 'array', items: { $ref: `${EXT}/${record}` } },
+        { type: 'array', items: { $ref: `${EXT}/${file}` } },
       ])
     ),
     required: Object.keys(DECLARED_EXTENSION.profileArrays),
     additionalProperties: false,
   };
-  const schemas = (overrides: Record<string, Record<string, unknown>>) => (relativePath: string) =>
-    overrides[relativePath] ??
-    (relativePath === DECLARED_EXTENSION.profile.file
-      ? profileFile
-      : ocfRecord(DECLARED_EXTENSION.records[relativePath] ?? ''));
-
-  assert.deepEqual(checkExtensionLayout(declared, new Set(), schemas({})), []);
-  assert.equal(
-    checkExtensionLayout(
-      [...declared, 'enums/ObjectType.schema.json'],
-      new Set(['enums/ObjectType.schema.json']),
-      schemas({})
-    ).length,
-    2
-  );
   const stockHold = 'objects/transactions/hold/StockHold.schema.json';
+  const check = (override?: Record<string, unknown>, files = declared, ocfFiles = new Set<string>()) =>
+    checkExtensionLayout(
+      files,
+      ocfFiles,
+      (relativePath) =>
+        relativePath === stockHold && override
+          ? override
+          : relativePath === DECLARED_EXTENSION.profile.file
+            ? profileFile
+            : record(DECLARED_EXTENSION.records[relativePath] ?? ''),
+      (relativePath) => ocfFields[relativePath] ?? []
+    ).join('\n');
+
+  assert.equal(check(), '');
+  const shadow = 'enums/ObjectType.schema.json';
   assert.match(
-    checkExtensionLayout(declared, new Set(), schemas({ [stockHold]: { ...ocfRecord(''), allOf: [] } })).join('\n'),
-    /must compose exactly/
+    check(undefined, [...declared, shadow], new Set([shadow])),
+    /unexpected enums\/ObjectType.*shadows an OCF/s
   );
+
+  const valid = record('TX_STOCK_HOLD');
+  const primitive = `${EXT}/primitives/objects/transactions/hold/Hold.schema.json`;
+  assert.match(check({ ...valid, allOf: [...valid.allOf, { $ref: primitive }] }), /must compose exactly/);
+  assert.match(
+    check({
+      ...valid,
+      properties: { ...valid.properties, extra: { $ref: `${OCF}/primitives/objects/Object.schema.json` } },
+    }),
+    /refers to .*Object\.schema\.json/
+  );
+  assert.match(
+    check({
+      ...valid,
+      properties: { ...valid.properties, id: { $ref: `${OCF}/primitives/objects/Object.schema.json#/properties/id` } },
+    }),
+    /"id" must be declared/
+  );
+  const { security_id: _securityId, ...leftToOcf } = valid.properties;
+  assert.match(check({ ...valid, properties: leftToOcf }), /missing security_id/);
+  assert.match(check(record('TX_STOCK_HOLD_CANCELLATION')), /"object_type" must be the const TX_STOCK_HOLD/);
+  assert.match(check({ ...valid, additionalProperties: undefined }), /must forbid additional properties/);
+});
+
+void test('the hold quantity pattern accepts exactly the OCF Numerics greater than zero', () => {
+  const schema = JSON.parse(
+    fs.readFileSync(
+      path.join(
+        __dirname,
+        '..',
+        '..',
+        'ocf-extension',
+        'schema',
+        'objects',
+        'transactions',
+        'hold',
+        'StockHold.schema.json'
+      ),
+      'utf8'
+    )
+  ) as { definitions: { PositiveQuantity: { pattern: string } } };
+  const pattern = new RegExp(schema.definitions.PositiveQuantity.pattern, 'u');
+  assert.ok(!schema.definitions.PositiveQuantity.pattern.includes('(?'), 'no lookaround or other extended groups');
+  const numeric = /^[+-]?[0-9]+(\.[0-9]{1,10})?$/u;
+  const positive = (s: string): boolean => numeric.test(s) && !s.startsWith('-') && /[1-9]/u.test(s);
+
+  const candidates: string[] = [];
+  const alphabet = ['0', '1', '9', '.', '+', '-'];
+  const extend = (prefix: string, depth: number): void => {
+    candidates.push(prefix);
+    if (depth > 0) for (const c of alphabet) extend(prefix + c, depth - 1);
+  };
+  extend('', 7);
+  for (const integer of ['', '0', '00', '1', '10']) {
+    for (let digits = 8; digits <= 12; digits++) {
+      for (let one = 0; one <= digits; one++) {
+        const fraction = Array.from({ length: digits }, (_, i) => (i === one ? '1' : '0')).join('');
+        candidates.push(`${integer}.${fraction}`, `+${integer}.${fraction}`);
+      }
+    }
+  }
+
+  const wrong = candidates.filter((s) => pattern.test(s) !== positive(s));
+  assert.deepEqual(wrong.slice(0, 10), []);
 });

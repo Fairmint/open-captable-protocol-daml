@@ -14,8 +14,9 @@
  * `Optional Date` or `[Date]`. It also requires an annotation on every `*OcfData` type in `OCF/`, forbids `Time` and
  * nested optional dates in the OCF and Types modules, and checks the extension against its registry below: exactly the
  * declared types carry extension annotations, the extension holds exactly the declared schemas (no amended copy of an
- * OCF schema), each record composes OCF's primitives with its hold primitive, the profile file takes exactly the
- * declared arrays, and sample records and profile files validate against the complete schemas, OCF's included.
+ * OCF schema), each record composes exactly OCF's Transaction and SecurityTransaction and lists every field itself (no
+ * extension primitive), the profile file takes exactly the declared arrays, and sample records and profile files
+ * validate against the complete schemas, OCF's included.
  *
  * Usage: npx tsx scripts/schema-gap-checker/check-schema-gaps.ts [--package OpenCapTable-v36] [--api-package
  * OpenCapTableApi-v01] [--ocf-schema-dir /path/to/schema] [--extension-schema-dir /path/to/ocf-extension/schema]
@@ -45,11 +46,10 @@ export const DECLARED_EXTENSION = {
     stock_holds: 'objects/transactions/hold/StockHold.schema.json',
     stock_hold_cancellations: 'objects/transactions/hold/StockHoldCancellation.schema.json',
   } as Record<string, string>,
-  /** Each record schema and the abstract hold primitive it composes with OCF's Transaction and SecurityTransaction. */
+  /** Each record schema and its `object_type`. A record composes only OCF's primitives and lists its own fields. */
   records: {
-    'objects/transactions/hold/StockHold.schema.json': 'primitives/objects/transactions/hold/Hold.schema.json',
-    'objects/transactions/hold/StockHoldCancellation.schema.json':
-      'primitives/objects/transactions/hold/HoldCancellation.schema.json',
+    'objects/transactions/hold/StockHold.schema.json': 'TX_STOCK_HOLD',
+    'objects/transactions/hold/StockHoldCancellation.schema.json': 'TX_STOCK_HOLD_CANCELLATION',
   } as Record<string, string>,
   /** DAML types annotated with `-- Fairmint OCF extension:`, and the extension schema each one implements. */
   types: {
@@ -480,25 +480,45 @@ function refKey(value: unknown): string {
   return resolved ? `${resolved.root}:${resolved.relativePath}` : '?';
 }
 
-const OCF_OBJECT = 'primitives/objects/Object.schema.json';
+/** The OCF primitives every record composes, in order, and nothing else. */
+const RECORD_PRIMITIVES = [
+  'primitives/objects/transactions/Transaction.schema.json',
+  'primitives/objects/transactions/SecurityTransaction.schema.json',
+];
+
+/** Every `$ref` in a schema, at any depth. */
+function refsIn(value: unknown): string[] {
+  if (Array.isArray(value)) return value.flatMap(refsIn);
+  if (!isRecord(value)) return [];
+  return Object.entries(value).flatMap(([key, entry]) =>
+    key === '$ref' && typeof entry === 'string' ? [entry] : refsIn(entry)
+  );
+}
 
 /** Every schema file of the extension, relative to its root. */
 export function declaredExtensionSchemas(): string[] {
   return [
     ...new Set([
       DECLARED_EXTENSION.profile.file,
-      ...Object.entries(DECLARED_EXTENSION.records).flat(),
+      ...Object.keys(DECLARED_EXTENSION.records),
       ...Object.values(DECLARED_EXTENSION.types),
     ]),
   ].sort();
 }
 
 /**
- * The extension holds exactly the declared schemas, none an amended copy of an OCF schema; each record composes OCF's
- * Transaction and SecurityTransaction with its hold primitive and takes `id` and `comments` from OCF's Object (whose
- * `object_type` enum excludes the hold records); the profile file takes exactly the declared arrays.
+ * The extension holds exactly the declared schemas, none an amended copy of an OCF schema; each record composes exactly
+ * OCF's Transaction and SecurityTransaction, refers to no OCF Object or extension primitive, declares its own
+ * `object_type` const, `id` and `comments` (OCF's Object would pin `object_type` to OCF's enum) and lists every field
+ * of the primitives it composes, and forbids any other; the profile file takes exactly the declared arrays. `ocfFields`
+ * gives the property names of an OCF schema.
  */
-export function checkExtensionLayout(extensionFiles: string[], ocfFiles: Set<string>, read: SchemaReader): string[] {
+export function checkExtensionLayout(
+  extensionFiles: string[],
+  ocfFiles: Set<string>,
+  read: SchemaReader,
+  ocfFields: (relativePath: string) => string[]
+): string[] {
   const problems: string[] = [];
   const declared = declaredExtensionSchemas();
   const actual = [...extensionFiles].sort();
@@ -513,23 +533,40 @@ export function checkExtensionLayout(extensionFiles: string[], ocfFiles: Set<str
     problems.push(`${file} shadows an OCF schema; the extension never amends OCF`);
   }
 
-  for (const [record, primitive] of Object.entries(DECLARED_EXTENSION.records)) {
+  for (const [record, objectType] of Object.entries(DECLARED_EXTENSION.records)) {
     if (!actual.includes(record)) continue;
     const schema = read(record);
     const allOf = Array.isArray(schema.allOf) ? schema.allOf.map(refKey) : [];
-    const expectedAllOf = [
-      'ocf:primitives/objects/transactions/Transaction.schema.json',
-      'ocf:primitives/objects/transactions/SecurityTransaction.schema.json',
-      `extension:${primitive}`,
-    ];
+    const expectedAllOf = RECORD_PRIMITIVES.map((primitive) => `ocf:${primitive}`);
     if (JSON.stringify(allOf) !== JSON.stringify(expectedAllOf)) {
       problems.push(`${record} must compose exactly ${expectedAllOf.join(', ')}`);
     }
-    const properties = isRecord(schema.properties) ? schema.properties : {};
-    for (const field of ['id', 'comments']) {
-      if (refKey(properties[field]) !== `ocf:${OCF_OBJECT}#/properties/${field}`) {
-        problems.push(`${record}: "${field}" must take OCF's Object ${field}`);
+    for (const ref of refsIn(schema)) {
+      const resolved = resolveSchemaUrl(ref);
+      if (resolved?.relativePath.startsWith('primitives/') && !RECORD_PRIMITIVES.includes(resolved.relativePath)) {
+        problems.push(`${record} refers to ${ref}; a record composes only OCF's Transaction and SecurityTransaction`);
       }
+    }
+    const properties = isRecord(schema.properties) ? schema.properties : {};
+    const own = (field: string): Record<string, unknown> | null =>
+      isRecord(properties[field]) ? properties[field] : null;
+    if (own('object_type')?.const !== objectType) {
+      problems.push(`${record}: "object_type" must be the const ${objectType}`);
+    }
+    const id = own('id');
+    if (id?.type !== 'string' || '$ref' in id) problems.push(`${record}: "id" must be declared as a string`);
+    const comments = own('comments');
+    if (
+      comments?.type !== 'array' ||
+      '$ref' in comments ||
+      !isRecord(comments.items) ||
+      comments.items.type !== 'string'
+    ) {
+      problems.push(`${record}: "comments" must be declared as an array of strings`);
+    }
+    const unlisted = RECORD_PRIMITIVES.flatMap(ocfFields).filter((field) => !(field in properties));
+    if (unlisted.length > 0) {
+      problems.push(`${record} must list the fields of the primitives it composes: missing ${unlisted.join(', ')}`);
     }
     if (schema.additionalProperties !== false) problems.push(`${record} must forbid additional properties`);
   }
@@ -630,6 +667,18 @@ export const EXTENSION_SAMPLES: ExtensionSample[] = [
     label: 'a negative settlement hold',
     valid: false,
     record: { ...settlementHold, quantity: '-5' },
+  },
+  {
+    schema: STOCK_HOLD,
+    label: 'a settlement hold of the smallest positive Numeric, signed',
+    valid: true,
+    record: { ...settlementHold, quantity: '+0.0000000001' },
+  },
+  {
+    schema: STOCK_HOLD,
+    label: 'a settlement hold with 11 decimal places',
+    valid: false,
+    record: { ...settlementHold, quantity: '1.00000000001' },
   },
   { schema: STOCK_HOLD, label: 'a stop with a quantity', valid: false, record: { ...stopHold, quantity: '1' } },
   {
@@ -845,7 +894,10 @@ function main(): void {
   const extensionFiles = schemaFiles(roots.extension).map((file) => path.relative(roots.extension, file));
   const readExtension: SchemaReader = (relativePath) => readSchema(path.join(roots.extension, relativePath));
   for (const message of [
-    ...checkExtensionLayout(extensionFiles, ocfFiles, readExtension),
+    ...checkExtensionLayout(extensionFiles, ocfFiles, readExtension, (relativePath) => {
+      const ocf = readSchema(path.join(roots.ocf, relativePath));
+      return Object.keys(isRecord(ocf.properties) ? ocf.properties : {});
+    }),
     ...checkExtensionRecords(roots),
   ]) {
     problems.push({ typeName: 'ocf-extension', message });
