@@ -224,4 +224,15 @@ void test('the hold quantity pattern accepts exactly the OCF Numerics greater th
 
   const wrong = candidates.filter((s) => pattern.test(s) !== positive(s));
   assert.deepEqual(wrong.slice(0, 10), []);
+
+  // Overlapping repeats such as `[0-9]*[1-9][0-9]*` backtrack quadratically on a long run of digits that ends badly
+  // (about 45 s here); an unambiguous pattern rejects it in well under a millisecond.
+  for (const hostile of [`${'1'.repeat(200_000)}x`, `${'0'.repeat(200_000)}x`, `0.${'0'.repeat(200_000)}x`]) {
+    const started = process.hrtime.bigint();
+    assert.equal(pattern.test(hostile), false);
+    assert.ok(
+      process.hrtime.bigint() - started < 500_000_000n,
+      'the pattern rejects a long malformed quantity quickly'
+    );
+  }
 });
