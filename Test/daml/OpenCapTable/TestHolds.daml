@@ -373,9 +373,10 @@ test_holds_issuance_not_moved_later_after_a_hold = do
   _ <- restateOps env [RestateEdit (OcfRecordDataStockIssuance (iss2 (D.addDays d2024 1)))]
   pure ()
 
--- A recreated state's hold history is the writer's word: with the hold records left out of the
--- inputs and no hold event date, it shows none, so its issuance still may not move later in that
--- write. Given the hold records, the recreated issue date may not follow them.
+-- A recreated state's hold event date is the writer's word, but the terminal that ended a state
+-- with hold history left a mark, so the state is not recreated without one, even with the hold
+-- records left out of the inputs; with one, its issuance may not move later, in that write or a
+-- later one. Given the hold records, the recreated issue date may not follow them.
 test_holds_recreated_state_does_not_clear_hold_history : Script ()
 test_holds_recreated_state_does_not_clear_hold_history = do
   env <- heldBook
@@ -394,12 +395,17 @@ test_holds_recreated_state_does_not_clear_hold_history = do
   records <- recordsOf env
   let holdRecords = [ cid | (cid, v) <- records, v.object_type `elem` ["TX_STOCK_HOLD", "TX_STOCK_HOLD_CANCELLATION"] ]
   length holdRecords === 2
-  expectSubmitFailure "is recreated in this write" env.transfer_agent (
-    exerciseCmd env.cap_table CapTable_Update with
-      batch_id = None
-      inputs = inputs with records = filter (`notElem` holdRecords) inputs.records
-      operations = map UpdateCorrect
-        [RestateDelete ret.id, RestateSetState (restored with hold_events_through = None), RestateEdit moved])
+  let withoutHolds ops = exerciseCmd env.cap_table CapTable_Update with
+        batch_id = None
+        inputs = inputs with records = filter (`notElem` holdRecords) inputs.records
+        operations = map UpdateCorrect ops
+  expectSubmitFailure "has hold history and needs a hold event date" env.transfer_agent
+    (withoutHolds [RestateDelete ret.id, RestateSetState (restored with hold_events_through = None)])
+  expectSubmitFailure "is recreated in this write" env.transfer_agent
+    (withoutHolds [RestateDelete ret.id, RestateSetState restored, RestateEdit moved])
+  -- Recreated in one write, its issuance still does not move later in the next.
+  _ <- submit env.transfer_agent (withoutHolds [RestateDelete ret.id, RestateSetState restored])
+  restateOpsFails env "has hold events" [RestateEdit moved]
 
 -- A create ends a run of corrections, not the write: a state recreated earlier in the write still
 -- states the writer's hold history, so neither an issuance edit nor a successor moves it later.
@@ -412,7 +418,7 @@ test_holds_recreated_state_stays_recreated_for_the_write = do
   _ <- cancelHolds env liftDay [CancelHold with security_id = "S-A2"; hold_id = stop.hold_id; reason_text = "lifted"]
   ended <- stateOf env "S-A2"
   let ret = retraction env "S-A2" liftDay
-      restored = (restatementOf ended) with seq = Some (ended.seq + 1)
+      restored = (restatementOf ended) with seq = Some (ended.seq + 1); hold_events_through = ended.hold_events_through
       later = D.addDays holdDay 3
       moved = OcfRecordDataStockIssuance (issuance "S-A2" "SH-A" "CLS-A" 400.0 later)
       create = UpdateCreate (ApplyRecord (OcfRecordDataStakeholder (stakeholderData "SH-NEW")))
@@ -427,10 +433,10 @@ test_holds_recreated_state_stays_recreated_for_the_write = do
       recreate = map UpdateCorrect [RestateDelete ret.id, RestateSetState restored]
   expectSubmitFailure "is recreated in this write" env.transfer_agent
     (withoutHolds (recreate <> [create, UpdateCorrect (RestateEdit moved)]))
-  expectSubmitFailure "is recreated in this write" env.transfer_agent
+  -- A successor carries the recreated hold event date, which keeps its issue date from moving later.
+  expectSubmitFailure "has hold events" env.transfer_agent
     (withoutHolds (recreate <> [create, UpdateCorrect (RestateSetState (restatementOf ended) with issue_date = later)]))
-  -- In the same run too: a successor of the recreated state keeps its issue date from moving later.
-  expectSubmitFailure "is recreated in this write" env.transfer_agent
+  expectSubmitFailure "has hold events" env.transfer_agent
     (withoutHolds (recreate <> [UpdateCorrect (RestateSetState (restatementOf ended) with issue_date = later)]))
 
 -- Hold records are never restated, and each names its security, so the issuance that created a
@@ -495,6 +501,36 @@ test_holds_issuance_without_hold_history_deleted = do
       operations = map UpdateCorrect [RestateDelete ret.id, RestateDelete "ISS-S-B1"])
   _ <- restateOps env [RestateDelete ret.id, RestateDelete "ISS-S-B1"]
   hasRecord env "ISS-S-B1" >>= (=== False)
+
+-- A hold is checked against its state's dates, which an issuance edit leaves as they were, so an
+-- issuance moves later only up to the ledger date: every later hold is dated on or after it.
+test_holds_issuance_not_moved_past_the_ledger_date : Script ()
+test_holds_issuance_not_moved_past_the_ledger_date = do
+  env <- heldBook
+  let iss1 = issuance "S-A1" "SH-A" "CLS-A" 600.0
+  restateOpsFails env "is after the ledger date" [RestateEdit (OcfRecordDataStockIssuance (iss1 (D.date 2025 D.Dec 1)))]
+  _ <- restateOps env [RestateEdit (OcfRecordDataStockIssuance (iss1 holdDay))]
+  [stop] <- placeHolds env OcfHoldTypeStopTransfer "CASE-1" holdDay [stopLot "S-A1"]
+  hasRecord env stop.hold_id >>= (=== True)
+
+-- A terminal under its derived ID is never restated, so it marks nothing and needs no mark shard.
+test_holds_derived_terminal_leaves_no_mark : Script ()
+test_holds_derived_terminal_leaves_no_mark = do
+  env <- heldBook
+  [stop] <- placeHolds env OcfHoldTypeStopTransfer "CASE-1" holdDay [stopLot "S-A2"]
+  _ <- cancelHolds env holdDay [CancelHold with security_id = "S-A2"; hold_id = stop.hold_id; reason_text = "lifted"]
+  s <- stateOf env "S-A2"
+  inputs <- allInputs env
+  shards <- shardsOf env
+  let markBits = hashBits (claimHash IdNamespaceHoldHistory "S-A2")
+      markShard = [ cid | (cid, sh) <- shards, sh.prefix `T.isPrefixOf` markBits ]
+      ret = (retraction env "S-A2" holdDay) with id = derived env "S-A2" s.seq DerivedRoleEvent 0
+  _ <- submit env.transfer_agent (exerciseCmd env.cap_table CapTable_Update with
+    batch_id = None
+    inputs = inputs with shards = filter (`notElem` markShard) inputs.shards
+    operations = [UpdateCreate (ApplyRecord (OcfRecordDataStockRetraction ret))])
+  hasState env "S-A2" >>= (=== False)
+  restateOpsFails env "which a register choice wrote" [RestateDelete "ISS-S-A2"]
 
 -- Helpers
 
