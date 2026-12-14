@@ -5,6 +5,7 @@ import DA.Assert ((===))
 import DA.Foldable (forA_, mapA_)
 import qualified DA.Date as D
 import DA.Optional (isSome)
+import qualified DA.Text as T
 import Daml.Script
 
 import Fairmint.OpenCapTable.Apply hiding (applyOperation)
@@ -431,6 +432,69 @@ test_holds_recreated_state_stays_recreated_for_the_write = do
   -- In the same run too: a successor of the recreated state keeps its issue date from moving later.
   expectSubmitFailure "is recreated in this write" env.transfer_agent
     (withoutHolds (recreate <> [UpdateCorrect (RestateSetState (restatementOf ended) with issue_date = later)]))
+
+-- Hold records are never restated, and each names its security, so the issuance that created a
+-- security with hold history is never deleted: the export would hold records on a security it no
+-- longer issues. Every route to the delete is refused, whatever the write leaves out of its inputs.
+test_holds_issuance_with_hold_history_never_deleted : Script ()
+test_holds_issuance_with_hold_history_never_deleted = do
+  env <- heldBook
+  let liftDay = D.addDays holdDay 8
+  [stop] <- placeHolds env OcfHoldTypeStopTransfer "CASE-1" holdDay [stopLot "S-A2"]
+  onDate liftDay
+  _ <- cancelHolds env liftDay [CancelHold with security_id = "S-A2"; hold_id = stop.hold_id; reason_text = "lifted"]
+  -- The active state shows its history: a restatement does not end it.
+  restateOpsFails env "has hold history" [RestateEndState "S-A2", RestateDelete "ISS-S-A2"]
+  ended <- stateOf env "S-A2"
+  let ret = retraction env "S-A2" liftDay
+      restored = (restatementOf ended) with seq = Some (ended.seq + 1); hold_events_through = ended.hold_events_through
+  _ <- applyRecords env [OcfRecordDataStockRetraction ret]
+  inputs <- allInputs env
+  records <- recordsOf env
+  let holdRecords = [ cid | (cid, v) <- records, v.object_type `elem` ["TX_STOCK_HOLD", "TX_STOCK_HOLD_CANCELLATION"] ]
+      withoutHolds ops = expectSubmitFailure "has hold history" env.transfer_agent (
+        exerciseCmd env.cap_table CapTable_Update with
+          batch_id = None
+          inputs = inputs with records = filter (`notElem` holdRecords) inputs.records
+          operations = map UpdateCorrect ops)
+  -- Ended by a terminal the write deletes, or keeps among its inputs: the state is archived, so
+  -- the terminal's record of the history decides.
+  withoutHolds [RestateDelete ret.id, RestateDelete "ISS-S-A2"]
+  withoutHolds [RestateDelete "ISS-S-A2"]
+  -- Recreated without its history (the hold records left out), then ended: refused too.
+  withoutHolds [RestateDelete ret.id, RestateSetState (restored with hold_events_through = None), RestateEndState "S-A2", RestateDelete "ISS-S-A2"]
+  withoutHolds [RestateDelete ret.id, RestateSetState restored, RestateEndState "S-A2", RestateDelete "ISS-S-A2"]
+  -- The terminal itself may still be corrected: deleted with its state recreated. Ended again, the
+  -- security keeps its mark.
+  _ <- restateOps env [RestateDelete ret.id, RestateSetState restored]
+  hasState env "S-A2" >>= (=== True)
+  _ <- applyRecords env [OcfRecordDataStockRetraction ret]
+  restateOpsFails env "has hold history" [RestateDelete ret.id, RestateDelete "ISS-S-A2"]
+
+-- A security with no hold history still loses its issuance to a correction, by either route.
+test_holds_issuance_without_hold_history_deleted : Script ()
+test_holds_issuance_without_hold_history_deleted = do
+  env <- heldBook
+  [stop] <- placeHolds env OcfHoldTypeStopTransfer "CASE-1" holdDay [stopLot "S-A1"]
+  _ <- cancelHolds env holdDay [CancelHold with security_id = "S-A1"; hold_id = stop.hold_id; reason_text = "lifted"]
+  _ <- restateOps env [RestateEndState "S-A2", RestateDelete "ISS-S-A2"]
+  hasRecord env "ISS-S-A2" >>= (=== False)
+  _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-B1" "SH-B" "CLS-A" 50.0 d2024)]
+  let ret = retraction env "S-B1" holdDay
+  _ <- applyRecords env [OcfRecordDataStockRetraction ret]
+  -- The write shows there is no mark with the shard that covers it.
+  inputs <- allInputs env
+  shards <- shardsOf env
+  let markBits = hashBits (claimHash IdNamespaceHoldHistory "S-B1")
+      markShard = [ cid | (cid, sh) <- shards, sh.prefix `T.isPrefixOf` markBits ]
+  length markShard === 1
+  expectSubmitFailure "no shard in this write covers the hold history mark of security S-B1" env.transfer_agent (
+    exerciseCmd env.cap_table CapTable_Update with
+      batch_id = None
+      inputs = inputs with shards = filter (`notElem` markShard) inputs.shards
+      operations = map UpdateCorrect [RestateDelete ret.id, RestateDelete "ISS-S-B1"])
+  _ <- restateOps env [RestateDelete ret.id, RestateDelete "ISS-S-B1"]
+  hasRecord env "ISS-S-B1" >>= (=== False)
 
 -- Helpers
 
