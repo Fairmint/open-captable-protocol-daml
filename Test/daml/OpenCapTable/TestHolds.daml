@@ -4,6 +4,7 @@ module OpenCapTable.TestHolds where
 import DA.Assert ((===))
 import DA.Foldable (forA_, mapA_)
 import qualified DA.Date as D
+import qualified DA.Set as Set
 import DA.Optional (isSome)
 import qualified DA.Text as T
 import Daml.Script
@@ -20,6 +21,7 @@ import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
 import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
 import Fairmint.OpenCapTable.OCF.StockAcceptance (StockAcceptanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockCancellation (StockCancellationOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockConsolidation (StockConsolidationOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockRetraction (StockRetractionOcfData(..))
 import OpenCapTable.Harness
 
@@ -532,7 +534,54 @@ test_holds_derived_terminal_leaves_no_mark = do
   hasState env "S-A2" >>= (=== False)
   restateOpsFails env "which a register choice wrote" [RestateDelete "ISS-S-A2"]
 
+-- A consolidation checks and marks each source on its own, wherever it stands in the list.
+test_holds_consolidation_marks_each_held_source : Script ()
+test_holds_consolidation_marks_each_held_source = do
+  env <- heldBook
+  let liftDay = D.addDays holdDay 8
+  [stop] <- placeHolds env OcfHoldTypeStopTransfer "CASE-1" holdDay [stopLot "S-A2"]
+  onDate liftDay
+  _ <- cancelHolds env liftDay [CancelHold with security_id = "S-A2"; hold_id = stop.hold_id; reason_text = "lifted"]
+  let cons d = ApplyStockConsolidation with
+        consolidation = StockConsolidationOcfData with
+          id = "CONS-1"; date = d; security_ids = ["S-A1", "S-A2"]; resulting_security_id = "S-ALL"
+          comments = []; reason_text = None
+        resulting_issuance = (issuance "S-ALL" "SH-A" "CLS-A" 1000.0 d) with id = "ISS-S-ALL"
+  applyOpsFails env "precedes a hold event on security S-A2" [cons (D.addDays liftDay (-1))]
+  _ <- applyOps env [cons liftDay]
+  marked env "S-A2" >>= (=== True)
+  marked env "S-A1" >>= (=== False)
+  restateOpsFails env "has hold history" [RestateDelete "ISS-S-A2"]
+  _ <- restateOps env [RestateDelete "ISS-S-A1"]
+  hasRecord env "ISS-S-A1" >>= (=== False)
+
+-- A consolidation under its derived ID is never restated, so no source leaves a mark.
+test_holds_derived_consolidation_leaves_no_mark : Script ()
+test_holds_derived_consolidation_leaves_no_mark = do
+  env <- heldBook
+  [stop] <- placeHolds env OcfHoldTypeStopTransfer "CASE-1" holdDay [stopLot "S-A2"]
+  _ <- cancelHolds env holdDay [CancelHold with security_id = "S-A2"; hold_id = stop.hold_id; reason_text = "lifted"]
+  s <- stateOf env "S-A1"
+  inputs <- allInputs env
+  shards <- shardsOf env
+  let markShards = [ cid | (cid, sh) <- shards, sec <- ["S-A1", "S-A2"]
+                         , sh.prefix `T.isPrefixOf` hashBits (claimHash IdNamespaceHoldHistory sec) ]
+      rsec = derived env "S-A1" s.seq DerivedRoleResultingSecurity 0
+      c = StockConsolidationOcfData with
+        id = derived env "S-A1" s.seq DerivedRoleEvent 0; date = holdDay; security_ids = ["S-A1", "S-A2"]
+        resulting_security_id = rsec; comments = []; reason_text = None
+      r = (issuance rsec "SH-A" "CLS-A" 1000.0 holdDay) with id = derived env "S-A1" s.seq DerivedRoleResultingIssuance 0
+  assert (not (null markShards))
+  _ <- applyWith env (inputs with shards = filter (`notElem` markShards) inputs.shards)
+    [ApplyStockConsolidation with consolidation = c; resulting_issuance = r]
+  hasState env "S-A2" >>= (=== False)
+  marked env "S-A2" >>= (=== False)
+
 -- Helpers
+
+-- Whether the security's hold history mark is in the book's shards.
+marked : Env -> Text -> Script Bool
+marked env sec = any (\(_, sh) -> Set.member (claimHash IdNamespaceHoldHistory sec) sh.claimed) <$> shardsOf env
 
 restatementOf : StockSecurity -> StateRestatement
 restatementOf s = StateRestatement with
