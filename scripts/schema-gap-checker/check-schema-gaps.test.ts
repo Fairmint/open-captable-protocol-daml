@@ -99,6 +99,7 @@ void test('the extension layout refuses an amended OCF copy, an extension primit
     'primitives/objects/transactions/SecurityTransaction.schema.json': ['security_id'],
   };
   const record = (objectType: string) => ({
+    type: 'object',
     required: Object.values(DECLARED_EXTENSION.records).find((r) => r.objectType === objectType)?.required ?? [],
     allOf: [
       { $ref: `${OCF}/primitives/objects/transactions/Transaction.schema.json` },
@@ -113,7 +114,8 @@ void test('the extension layout refuses an amended OCF copy, an extension primit
     },
     additionalProperties: false,
   });
-  const profileFile = {
+  const profileFile: Record<string, unknown> = {
+    type: 'object',
     properties: Object.fromEntries(
       Object.entries(DECLARED_EXTENSION.profileArrays).map(([name, file]) => [
         name,
@@ -124,7 +126,12 @@ void test('the extension layout refuses an amended OCF copy, an extension primit
     additionalProperties: false,
   };
   const stockHold = 'objects/transactions/hold/StockHold.schema.json';
-  const check = (override?: Record<string, unknown>, files = declared, ocfFiles = new Set<string>()) =>
+  const check = (
+    override?: Record<string, unknown>,
+    files = declared,
+    ocfFiles = new Set<string>(),
+    profile = profileFile
+  ) =>
     checkExtensionLayout(
       files,
       ocfFiles,
@@ -132,7 +139,7 @@ void test('the extension layout refuses an amended OCF copy, an extension primit
         relativePath === stockHold && override
           ? override
           : relativePath === DECLARED_EXTENSION.profile.file
-            ? profileFile
+            ? profile
             : record(
                 relativePath in DECLARED_EXTENSION.records ? DECLARED_EXTENSION.records[relativePath].objectType : ''
               ),
@@ -171,6 +178,20 @@ void test('the extension layout refuses an amended OCF copy, an extension primit
     check({ ...valid, required: valid.required.filter((field) => field !== 'reason_text') }),
     /must require exactly/
   );
+  assert.match(check({ ...valid, type: undefined }), /must be of type object/);
+  assert.match(
+    check(undefined, declared, new Set(), { ...profileFile, type: undefined }),
+    /each an array of its record/
+  );
+  const [firstArray] = Object.keys(DECLARED_EXTENSION.profileArrays);
+  const untypedArray = {
+    ...profileFile,
+    properties: {
+      ...(profileFile.properties as Record<string, Record<string, unknown>>),
+      [firstArray]: { items: { $ref: `${EXT}/${Object.values(DECLARED_EXTENSION.profileArrays)[0]}` } },
+    },
+  };
+  assert.match(check(undefined, declared, new Set(), untypedArray), /each an array of its record/);
 });
 
 void test('the hold quantity pattern accepts exactly the OCF Numerics greater than zero', () => {

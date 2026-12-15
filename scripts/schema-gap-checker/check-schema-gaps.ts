@@ -556,6 +556,7 @@ export function checkExtensionLayout(
         problems.push(`${record} refers to ${ref}; a record composes only OCF's Transaction and SecurityTransaction`);
       }
     }
+    if (schema.type !== 'object') problems.push(`${record} must be of type object`);
     const properties = isRecord(schema.properties) ? schema.properties : {};
     const own = (field: string): Record<string, unknown> | null =>
       isRecord(properties[field]) ? properties[field] : null;
@@ -588,19 +589,20 @@ export function checkExtensionLayout(
     const file = read(DECLARED_EXTENSION.profile.file);
     const properties = isRecord(file.properties) ? file.properties : {};
     const arrays = Object.entries(properties).map(
-      ([name, def]) => `${name}:${isRecord(def) ? refKey(def.items) : '?'}`
+      ([name, def]) => `${name}:${isRecord(def) && def.type === 'array' ? refKey(def.items) : '?'}`
     );
     const expected = Object.entries(DECLARED_EXTENSION.profileArrays).map(
       ([name, record]) => `${name}:extension:${record}`
     );
     const required = Array.isArray(file.required) ? [...file.required].map(String).sort() : [];
     if (
+      file.type !== 'object' ||
       JSON.stringify(arrays.sort()) !== JSON.stringify(expected.sort()) ||
       JSON.stringify(required) !== JSON.stringify(Object.keys(DECLARED_EXTENSION.profileArrays).sort()) ||
       file.additionalProperties !== false
     ) {
       problems.push(
-        `${DECLARED_EXTENSION.profile.file} must require exactly ${Object.keys(DECLARED_EXTENSION.profileArrays).join(' and ')}, each of its record, and nothing else`
+        `${DECLARED_EXTENSION.profile.file} must require exactly ${Object.keys(DECLARED_EXTENSION.profileArrays).join(' and ')}, each an array of its record, and nothing else`
       );
     }
   }
