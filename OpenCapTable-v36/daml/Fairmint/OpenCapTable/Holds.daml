@@ -20,18 +20,19 @@ import DA.Action (foldlA, unless, when)
 import DA.Foldable (forA_)
 import DA.List (dedup, head)
 import qualified DA.Map as Map
-import DA.Optional (fromSomeNote, isSome)
+import DA.Optional (fromSomeNote, isNone, isSome)
 import Fairmint.OpenCapTable.Apply (maxLotsPerOperation)
 import Fairmint.OpenCapTable.Book
 import Fairmint.OpenCapTable.Events
 import Fairmint.OpenCapTable.Ids
-import Fairmint.OpenCapTable.Numeric (floorMulDiv, mulHalfEven)
+import Fairmint.OpenCapTable.Numeric (floorMulDiv, mulHalfEven, scaleByRatio)
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.OCF.Stakeholder (Stakeholder(..), StakeholderOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockHold (StockHoldOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockHoldCancellation (StockHoldCancellationOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuance(..), StockIssuanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..))
+import Fairmint.OpenCapTable.Splits (splitsDatedIn)
 import Fairmint.OpenCapTable.State
 import Fairmint.OpenCapTable.Types.Core (Context(..))
 import Fairmint.OpenCapTable.Types.Monetary (OcfMonetary(..))
@@ -52,8 +53,9 @@ data PlaceHoldLot = PlaceHoldLot
     security_id : Text
     -- Some (> 0, at most vested) for REGISTER_SETTLEMENT; None for STOP_TRANSFER
     quantity : Optional Decimal
-    -- REGISTER_SETTLEMENT: the security's origin TX_STOCK_ISSUANCE, whose legends and exemptions
-    -- the result returns for the desk's restriction-bucket check
+    -- The security's origin TX_STOCK_ISSUANCE, required for either hold type: the hold is checked
+    -- against its date and, for REGISTER_SETTLEMENT, its quantity, and a settlement hold's result
+    -- returns its legends and exemptions for the desk's restriction-bucket check
     origin_issuance : Optional (ContractId StockIssuance)
   deriving (Eq, Show)
 
@@ -106,9 +108,23 @@ placeHolds ctx inputs holdType reference date reasonText lots = do
 
 placeOne : OcfHoldType -> Text -> Date -> Text -> (Book, [(Text, ContractId StockSecurity -> PlaceHoldResult)]) -> PlaceHoldLot -> Update (Book, [(Text, ContractId StockSecurity -> PlaceHoldResult)])
 placeOne holdType reference date reasonText (b0, acc) lot = do
-  (s, _) <- beginEvent b0 lot.security_id date False
+  (s, e) <- beginEvent b0 lot.security_id date False
+  -- Hold events on a security never go back in date, so a terminal dated on or after the last one
+  -- closes every hold placed before it.
+  requireAfterHoldEvents s date
   when (any (\h -> h.reference == reference) s.holds)
     (abort ("reference " <> reference <> " is already open on security " <> s.security_id))
+  originCid <- case lot.origin_issuance of
+    Some cid -> pure cid
+    None -> abort "a hold needs the security's origin issuance"
+  origin <- fetchChecked b0.context "an origin issuance" originCid
+  let iss = origin.ocf_data
+  unless (iss.id == s.origin_transaction_id)
+    (abort ("issuance " <> iss.id <> " is not the origin of security " <> s.security_id))
+  -- The export shows a hold on the security its issuance created, which must be outstanding on
+  -- the hold's date; a restatement may move the state's dates, never the record's past a hold.
+  when (iss.date > date)
+    (abort ("stock issuance " <> iss.id <> " is dated " <> show iss.date <> ", after the hold on security " <> s.security_id))
   let holdId = deriveId b0.context s.security_id s.seq DerivedRoleHold 0
   (s1, b1, legends, exemptions, canceled) <- case holdType of
     OcfHoldTypeRegisterSettlement -> do
@@ -124,16 +140,20 @@ placeOne holdType reference date reasonText (b0, acc) lot = do
       unless (q > 0.0 && q <= vested)
         (abort ("settlement hold of " <> show q <> " on security " <> s.security_id
           <> " must be positive and at most its vested " <> show vested))
-      originCid <- case lot.origin_issuance of
-        Some cid -> pure cid
-        None -> abort "a settlement hold needs the security's origin issuance"
-      origin <- fetchChecked b0.context "an origin issuance" originCid
-      unless (origin.ocf_data.id == s.origin_transaction_id)
-        (abort ("issuance " <> origin.ocf_data.id <> " is not the origin of security " <> s.security_id))
-      checkOriginAgrees s origin.ocf_data
-      pure (s, b0, origin.ocf_data.stock_legend_ids, origin.ocf_data.security_law_exemptions, None)
+      checkOriginAgrees s iss
+      -- The profile caps the hold at the issuance's quantity in the units of its class's splits
+      -- dated after the issuance and on or before the hold, whatever a restatement made the state.
+      -- Floored at each split, as the state is, so never more than the profile's.
+      let outstanding = foldl (\x sp -> scaleByRatio sp.ratio x) iss.quantity (splitsDatedIn iss.date date e.splits)
+      unless (q <= outstanding)
+        (abort ("settlement hold of " <> show q <> " on security " <> s.security_id <> " exceeds the "
+          <> show outstanding <> " shares its origin issuance has outstanding on " <> show date))
+      b' <- raiseSettlementHoldsThrough e date b0
+      pure (s, b', iss.stock_legend_ids, iss.security_law_exemptions, None)
     OcfHoldTypeStopTransfer -> do
       when (isSome lot.quantity) (abort "a stop holds the whole security and takes no quantity")
+      unless (iss.security_id == s.security_id)
+        (abort ("origin issuance " <> iss.id <> " disagrees with security " <> s.security_id))
       case settlementHolds s of
         [h] -> do
           let cancellationId = deriveId b0.context s.security_id s.seq DerivedRoleHoldCancellation 0
@@ -165,7 +185,14 @@ placeOne holdType reference date reasonText (b0, acc) lot = do
         quantity = lot.quantity
   when (length s1.holds >= maxHoldsPerSecurity)
     (abort ("security " <> s.security_id <> " already carries " <> show maxHoldsPerSecurity <> " holds"))
-  b3 <- replaceState ((successor s1) with holds = s1.holds <> [hold]; derived_ids = True) b2
+  -- A state's hold event date and settlement history show its history to writes given the state;
+  -- the first hold, and the first settlement hold, also mark the security for writes that are
+  -- not, or that outlive the state.
+  let settles = holdType == OcfHoldTypeRegisterSettlement
+  b2' <- if isNone s.hold_events_through then markHoldHistory s.security_id b2 else pure b2
+  b2'' <- if settles && not s.settlement_history then markSettlementHistory s.security_id b2' else pure b2'
+  b3 <- replaceState (afterHoldEvent date ((successor s1) with
+    holds = s1.holds <> [hold]; derived_ids = True; settlement_history = s1.settlement_history || settles)) b2''
   let r stateCid = PlaceHoldResult with
         hold_id = holdId
         security_id = s.security_id
@@ -200,6 +227,7 @@ data CancelHoldResult = CancelHoldResult
 -- lot's state that writes a TX_STOCK_HOLD_CANCELLATION.
 cancelHolds : Context -> BookInputs -> Date -> [CancelHold] -> Update ([CancelHoldResult], Map.Map Text (ContractId StockSecurity))
 cancelHolds ctx inputs date holds = do
+  assertNotAfterLedgerDate date
   when (null holds) (abort "CapTable_CancelHolds needs at least one hold")
   when (length holds > maxHoldCancellationsPerTransaction)
     (abort ("CapTable_CancelHolds takes at most " <> show maxHoldCancellationsPerTransaction <> " holds"))
@@ -215,6 +243,7 @@ cancelOne : Optional Text -> Date -> CancelHold -> Book -> Update (Book, CancelH
 cancelOne underReference date c b0 = do
   when (c.reason_text == "") (abort "a hold cancellation needs a reason")
   (s, _) <- beginEvent b0 c.security_id date False
+  requireAfterHoldEvents s date
   h <- case findHold c.hold_id s of
     Some h -> pure h
     None -> abort ("hold " <> c.hold_id <> " is not open on security " <> c.security_id)
@@ -230,7 +259,9 @@ cancelOne underReference date c b0 = do
     reason_text = c.reason_text
     security_id = s.security_id
     comments = []) b0
-  b2 <- replaceState ((successor s) with holds = filter (\x -> x.hold_id /= c.hold_id) s.holds; derived_ids = True) b1
+  b2 <- replaceState (afterHoldEvent date ((successor s) with
+    holds = filter (\x -> x.hold_id /= c.hold_id) s.holds
+    derived_ids = True)) b1
   pure (b2, CancelHoldResult with security_id = s.security_id; hold_id = c.hold_id; hold_cancellation_id = cancellationId)
 
 -- =============================================================================
@@ -394,6 +425,9 @@ settle ctx inputs settlementId date buyer lots = do
 drawOne : Text -> Date -> Text -> DrawLot -> Book -> Update (Book, PendingDraw)
 drawOne settlementId date buyerId d b0 = do
   (s, e) <- beginEvent b0 d.security_id date False
+  -- The draw is a terminal event: on the ledger date, after the state's last event, and never
+  -- before a hold event.
+  requireAfterHoldEvents s date
   when (isStopped s) (abort ("security " <> s.security_id <> " is stopped"))
   h <- case findHold d.hold_id s of
     Some h -> pure h
@@ -500,7 +534,8 @@ drawOne settlementId date buyerId d b0 = do
       (b', _) <- addRecord (OcfRecordDataStockIssuance balance) b4
       addState (stateForIssuance b' e date balance) b'
     _ -> pure b4
-  pure (b5, PendingDraw with
+  b6 <- raiseSettlementHoldsThrough e date b5
+  pure (b6, PendingDraw with
     lot = d
     transfer_id = transferId
     buyer_issuance_id = buyerIssuanceId
@@ -509,6 +544,14 @@ drawOne settlementId date buyerId d b0 = do
     balance_security_id = balanceSecurityId
     legends = src.stock_legend_ids
     exemptions = src.security_law_exemptions)
+
+-- Raises the class's settlement hold date to a placement's or a draw's (both on the ledger date),
+-- which no split may then predate or share: the epoch is consumed once per class and day.
+raiseSettlementHoldsThrough : StockClassEpoch -> Date -> Book -> Update Book
+raiseSettlementHoldsThrough e d b =
+  if optional True (< d) e.settlement_holds_through
+    then replaceEpoch (e with settlement_holds_through = Some d) b
+    else pure b
 
 -- A restatement can edit a lot's origin issuance without its state, so a hold or draw that copies
 -- the origin first checks it still names the lot's security, stakeholder and class.

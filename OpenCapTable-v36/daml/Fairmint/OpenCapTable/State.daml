@@ -1,7 +1,8 @@
--- The register's state contracts: one StockSecurity per outstanding stock security, one StockClassEpoch per class and the OcfIdShard partition of claimed IDs.
+-- The register's state contracts: one StockSecurity per outstanding stock security, one StockClassEpoch per class and the OcfIdShard partition of claimed IDs and hold-history marks.
 module Fairmint.OpenCapTable.State where
 
 import DA.List (isPrefixOf, sort, unique)
+import DA.Optional (isSome)
 import qualified DA.Set as Set
 import qualified DA.Text as T
 import Fairmint.OpenCapTableApi.RegisterContract (RegisterContract, RegisterContractView(..))
@@ -108,6 +109,12 @@ template StockSecurity
     -- Whether an event derived an ID from this security (a hold, a hold cancellation or an event
     -- record under the derived form), which a reissue under the same security ID would derive again
     derived_ids : Bool
+    -- The date of the latest hold placement or hold cancellation on this security, stop or
+    -- settlement; None before the first. No terminal event may be dated before it.
+    hold_events_through : Optional Date
+    -- Whether a settlement hold was ever placed on this security (`markSettlementHistory`). Rule 7
+    -- reads its issuance's quantity, class and date only then: stops carry no quantity.
+    settlement_history : Bool
   where
     signatory context.issuer, context.system_operator, context.transfer_agent
 
@@ -130,7 +137,9 @@ validateStockSecurity s =
   s.seq >= 0 &&
   s.split_epoch >= 0 &&
   s.issue_date <= s.last_event_date &&
+  (not s.settlement_history || isSome s.hold_events_through) &&
   validateHolds s &&
+  optional True (s.issue_date <=) s.hold_events_through &&
   validateStockVesting s.quantity s.vesting &&
   validateSnapshot s &&
   optional True validateDelivery s.delivery
@@ -225,6 +234,11 @@ isStopped s = not (null (stopHolds s))
 isCurrentHold : StockSecurity -> OpenHold -> Bool
 isCurrentHold s h = h.split_epoch == s.split_epoch
 
+-- | The state after a hold event dated `d`, which `requireAfterHoldEvents` has checked is not
+-- before the security's last hold event, though a restatement may have moved its last event date back.
+afterHoldEvent : Date -> StockSecurity -> StockSecurity
+afterHoldEvent d s = s with hold_events_through = Some d
+
 findHold : Text -> StockSecurity -> Optional OpenHold
 findHold holdId s = case filter (\h -> h.hold_id == holdId) s.holds of
   [h] -> Some h
@@ -247,7 +261,9 @@ data RecordedSplit = RecordedSplit
 -- | The class's split list and freeze flag, kept apart from its `StockClass` so that a class edit
 -- does not fail trades in flight. Every write that creates or changes a stock state in the class
 -- fetches it; a freeze, a split, an unfreeze and the class's deletion consume it, so exactly one
--- is active per class.
+-- is active per class. The first settlement hold placement or draw in the class on a new date
+-- consumes it too, to raise `settlement_holds_through`: on a traded class, once a trading day, so
+-- a write in flight that fetched the old epoch then fails and is rebuilt (`BookInputs.epochs`).
 template StockClassEpoch
   with
     context : Context
@@ -256,6 +272,10 @@ template StockClassEpoch
     -- Dates strictly increase (two splits on one date are recorded as one; see `applySplitRecord`);
     -- at most 64
     splits : [RecordedSplit]
+    -- The date of the class's latest settlement hold placement or draw, if any. Hold records are
+    -- never restated, and a split dated on or before one would change the units its quantity is
+    -- read in or void a trade that settled, so no split is dated on or before it.
+    settlement_holds_through : Optional Date
   where
     signatory context.issuer, context.system_operator, context.transfer_agent
 
@@ -287,8 +307,10 @@ splitsOnOrBefore splits d = length (takeWhile (\s -> s.date <= d) splits)
 -- =============================================================================
 
 -- | One cell of the partition of the claim-hash space by bit prefix. A claim of a writer-chosen ID
--- consumes the shard that covers its hash, so two claims of one ID conflict. The first 256 shards
--- have 8-bit prefixes; a full shard splits by the next bit.
+-- consumes the shard that covers its hash, so two claims of one ID conflict; `claimed` also holds
+-- hold-history marks (`markHoldHistory`), which are never released, and the end marks of states
+-- with hold history (`markHoldHistoryEnd`), each released by its recreate. The first 256 shards have
+-- 8-bit prefixes; a full shard splits by the next bit.
 template OcfIdShard
   with
     context : Context

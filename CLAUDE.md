@@ -36,7 +36,8 @@ Keep repository guidance synchronized with the code:
   points are `OCP_TEMPLATES` and `OCP_INTERFACES` (`daml-js-bundle.json`).
 - Validate protocol behavior against the official OCF schema, `scripts/schema-gap-checker/`, and
   `Test/daml/OpenCapTable/`. Do not add Fairmint-specific requirements to OCF data validity. The one
-  Fairmint OCF extension, the hold pair, lives in `ocf-extension/` and the checker's registry.
+  Fairmint OCF extension, the hold pair, is the `ocf.stock-hold` profile file in `ocf-extension/`
+  and the checker's registry; holds never go in OCF's Transactions file.
 - `test-vectors/v35.json` (derived IDs, claim hashes, floor function) is shared with the SDK and
   apiv2. `Test/daml/OpenCapTable/TestVectors.daml` is generated from it: edit the JSON, then run
   `npm run generate:test-vectors`. `npm run test:vectors` recomputes every vector in TypeScript and

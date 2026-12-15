@@ -59,7 +59,13 @@ const ROLES: Record<string, { constructor: string; namespace: 'object' | 'securi
   balance_security: { constructor: 'DerivedRoleBalanceSecurity', namespace: 'security' },
 };
 
-const NAMESPACES: Record<string, string> = { object: 'IdNamespaceObject', security: 'IdNamespaceSecurity' };
+const NAMESPACES: Record<string, string> = {
+  object: 'IdNamespaceObject',
+  security: 'IdNamespaceSecurity',
+  hold_history: 'IdNamespaceHoldHistory',
+  hold_history_end: 'IdNamespaceHoldHistoryEnd',
+  settlement_history: 'IdNamespaceSettlementHistory',
+};
 
 /** Per field: its UTF-8 byte length in decimal, ":", then the field. */
 export function encodeFields(fields: string[]): string {
