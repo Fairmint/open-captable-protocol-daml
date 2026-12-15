@@ -44,9 +44,15 @@ never writes that link. While a stop is open, no terminal transaction on the sec
 terminal transaction closes only holds dated on or before it, so none may be dated before a hold or
 hold cancellation on its security, even one recorded later; holds and their cancellations apply
 before a terminal on the same day. The register also never dates a hold or hold cancellation before
-an earlier one on its security. A `REGISTER_SETTLEMENT` hold is void from the date of a later split
-of its class: readers treat it as ended, not as an open hold of zero shares. The register keeps a
-void hold on its security, still blocking terminals there, until the TA cancels it. The records say
-"on hold", never "held shares", because OCF uses "holds" for ownership. Only the register's hold
-choices (`CapTable_PlaceHolds`, `CapTable_CancelHolds`, `CapTable_Settle`) write them, always under
-derived IDs.
+an earlier one on its security, and checks each hold against its security's `TX_STOCK_ISSUANCE`:
+dated on or after it, and for a settlement hold at most its quantity in the units of the class's
+splits since. Hold records are never restated, so once a security has hold history a later
+correction changes what these rules read only in a direction that keeps every hold valid: its
+issuance's quantity may grow but not shrink, its class stays, and its date moves earlier only within
+its class's split epoch, never later. A class takes no split dated on or before its latest
+settlement hold placement or draw. A `REGISTER_SETTLEMENT` hold is void from the date of a later
+split of its class: readers treat it as ended, not as an open hold of zero shares. The register
+keeps a void hold on its security, still blocking terminals there, until the TA cancels it. The
+records say "on hold", never "held shares", because OCF uses "holds" for ownership. Only the
+register's hold choices (`CapTable_PlaceHolds`, `CapTable_CancelHolds`, `CapTable_Settle`) write
+them, always under derived IDs.

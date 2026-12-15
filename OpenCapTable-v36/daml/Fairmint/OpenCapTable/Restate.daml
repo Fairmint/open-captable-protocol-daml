@@ -33,8 +33,10 @@ import Fairmint.OpenCapTable.Types.Core (Context)
 -- OCF. Without keys the ledger cannot see the ended state, so it cannot check this.
 -- `hold_events_through` is given only with a seq too, read from the same ended state for the same
 -- reason: a recreated state given an earlier date would accept a terminal event dated before one of
--- its hold events. The ledger checks it only against the security's hold records among the inputs.
--- A successor without a seq keeps its state's date.
+-- its hold events. For a security with hold history the terminal left an end mark of both, which
+-- the recreate must match and spends (`releaseHoldHistoryEnd`): its seq is then exactly one past
+-- the ended state's. A security never held takes no hold event date. A successor without a seq
+-- keeps its state's date.
 data StateRestatement = StateRestatement
   with
     security_id : Text
@@ -52,7 +54,12 @@ data StateRestatement = StateRestatement
   deriving (Eq, Show)
 
 data RestateOperation
-  = -- | Replaces a record (in the inputs) with new data under the same type and OCF ID.
+  = -- | Replaces a record (in the inputs) with new data under the same type and OCF ID. Hold
+    -- records are never restated, so once a security has hold history its stock issuance changes
+    -- only in ways that keep every hold valid: its quantity may grow but not shrink, its class
+    -- stays, and its date may move earlier within its class's split epoch but never later. The
+    -- security's state among the inputs shows its history; without it, the write gives the shard
+    -- that covers its hold history mark.
     RestateEdit OcfRecordData
   | -- | Deletes a record (in the inputs) by object ID and releases its object ID. A stock
     -- issuance's lot must end in the same restatement, or the record that consumed it must be among
@@ -63,7 +70,8 @@ data RestateOperation
     RestateDelete Text
   | -- | Replaces a security's state with its successor, or recreates the state of a security whose
     -- consuming record this restatement deletes. A recreate reads the security's hold history
-    -- mark, so the write gives the shard that covers it even for a security never held.
+    -- mark, so the write gives the shard that covers it even for a security never held, and for a
+    -- held one also the shard that covers the end mark it spends.
     RestateSetState StateRestatement
   | -- | Ends a security's state, with the deletion of its origin issuance in this restatement; never
     -- one with hold history.
@@ -89,8 +97,8 @@ data Progress = Progress
     -- the data of every record deleted
     deleted : Map Text OcfRecordData
     pending : [Pending]
-    -- securities whose state the write recreated: kept for the whole write, since a recreated
-    -- state's hold history is the writer's word in every later run too
+    -- securities whose state the write recreated: kept for the whole write, whose later runs see
+    -- the recreated state, not one from the ledger
     recreated : Set.Set Text
 
 -- | The progress of a write that has run no operation yet on the loaded book.
@@ -159,11 +167,10 @@ restateOne p op = case op of
       (abort ("an edit cannot change stock issuance " <> objectId <> "'s security ID; delete it and write a new one"))
     -- A hold is placed only on an outstanding security, so an issuance moved later could postdate
     -- its holds. Only the latest hold date is kept, so once a security has hold history its
-    -- issuance may move earlier but not later, and a later move needs an active state from the
-    -- ledger that shows none: a state recreated anywhere in this write states the writer's history,
-    -- not the ledger's, and an ended security has no state to show it, so its issuance never moves later.
-    -- The state keeps its dates, and a hold is checked only against them, so a later issuance may
-    -- not follow the ledger date: every hold placed from now on is dated on or after it.
+    -- issuance never moves later, and a later move needs an active state from the ledger that
+    -- shows none: a state recreated anywhere in this write is not one, and an ended security has
+    -- no state to show it, so its issuance never moves later. The new date may not follow the
+    -- ledger date, so the security stays open to holds from today.
     case (old.ocf_data, d, newSec) of
       (OcfRecordDataStockIssuance o, OcfRecordDataStockIssuance n, Some sec) | n.date > o.date -> do
         assertNotAfterLedgerDate n.date
@@ -174,6 +181,23 @@ restateOne p op = case op of
           Some _ -> abort ("security " <> sec <> " has hold events, so stock issuance " <> objectId <> "'s date may not move later")
           None -> abort ("an edit moves stock issuance " <> objectId <> " later only with security " <> sec
             <> "'s active state among the inputs; an ended security's issuance never moves later")
+      _ -> pure ()
+    -- Rule 7 caps each settlement hold at the issuance's quantity in the units of its class's
+    -- splits dated after the issuance and on or before the hold, so once a security has hold
+    -- history its issuance's quantity does not shrink, its class stays, and it moves earlier only
+    -- within its split epoch.
+    case (old.ocf_data, d, newSec) of
+      (OcfRecordDataStockIssuance o, OcfRecordDataStockIssuance n, Some sec)
+        | n.quantity < o.quantity || n.stock_class_id /= o.stock_class_id || n.date < o.date -> do
+          held <- heldSecurity sec p1.book
+          when held do
+            let refuse what = abort ("security " <> sec <> " has hold history, so stock issuance " <> objectId <> what)
+            when (n.quantity < o.quantity) (refuse "'s quantity may not decrease")
+            when (n.stock_class_id /= o.stock_class_id) (refuse "'s class may not change")
+            when (n.date < o.date) do
+              e <- requireEpoch o.stock_class_id p1.book
+              unless (splitsOnOrBefore e.splits n.date == splitsOnOrBefore e.splits o.date)
+                (refuse " may not move earlier across a split of its class")
       _ -> pure ()
     b1 <- removeRecord objectId p1.book
     b2 <- if oldSec /= newSec
@@ -202,6 +226,9 @@ restateOne p op = case op of
         e <- requireEpoch objectId p1.book
         unless (null e.splits)
           (abort ("stock class " <> objectId <> " has recorded splits and is never deleted; rebuild the book"))
+        -- A class recreated under the ID would take splits its settlement holds forbid.
+        when (isSome e.settlement_holds_through)
+          (abort ("stock class " <> objectId <> " has settlement hold history and is never deleted; its hold records name its lots"))
         when e.frozen (abort ("stock class " <> objectId <> " is frozen for a split"))
         removeEpoch objectId p1.book
       _ -> pure p1.book
@@ -280,16 +307,25 @@ restateOne p op = case op of
         -- may not precede a hold record on the security that the write was given, nor follow the
         -- ledger date, and those records may not predate its issue date.
         forA_ r.hold_events_through assertNotAfterLedgerDate
-        -- A state a terminal event ended with hold history left a mark, so the writer may not
-        -- recreate it as one without: that would free its issuance to move later than its holds.
+        -- A security's first hold marked it, so the writer may not recreate its state as one
+        -- without history (that would free its issuance to move later than its holds), nor give
+        -- a hold event date to one never held.
         held <- hasHoldHistory r.security_id b
         when (held && isNone r.hold_events_through)
           (abort ("recreated security " <> r.security_id <> " has hold history and needs a hold event date"))
+        unless (held || isNone r.hold_events_through)
+          (abort ("recreated security " <> r.security_id <> " has no hold history, so it takes no hold event date"))
         forA_ (Map.values b.records) \entry -> forA_ (holdEventOn r.security_id entry.ocf_data) \d -> do
           unless (optional False (d <=) r.hold_events_through)
             (abort ("recreated security " <> r.security_id <> " needs a hold event date on or after its hold record dated " <> show d))
           when (d < r.issue_date)
             (abort ("recreated security " <> r.security_id <> "'s issue date follows its hold record dated " <> show d))
+        -- The hold records the write was not given are covered by the terminal's end mark, which
+        -- proves the ended state's seq and hold event date: an earlier date would let a terminal
+        -- predate a hold event, and a lower seq would derive hold IDs that exist.
+        b0 <- case r.hold_events_through of
+          Some through -> releaseHoldHistoryEnd r.security_id n through b
+          None -> pure b
         -- A state is recreated only on an origin issuance the write still holds, and an origin the
         -- write holds is the stock issuance of this security: an ID deleted and written again in
         -- the update names another record.
@@ -302,7 +338,7 @@ restateOne p op = case op of
         forA_ (Map.lookup r.security_id b.securities) \issuanceId ->
           unless (issuanceId == r.origin_transaction_id)
             (abort ("security " <> r.security_id <> "'s origin is issuance " <> issuanceId <> ", not " <> r.origin_transaction_id))
-        b' <- addState (base with seq = n) b
+        b' <- addState (base with seq = n) b0
         pure p with
           book = b'
           pending = (PendingRecreate with security_id = r.security_id) :: p.pending
@@ -384,6 +420,13 @@ isVestingRecord d = case d of
 
 statelessVestingTargets : [OcfObjectType]
 statelessVestingTargets = [OcfObjectTypeTxWarrantIssuance, OcfObjectTypeTxEquityCompensationIssuance]
+
+-- Whether the security has hold history: its state among the inputs shows it, and the first hold
+-- marked it for a write without one.
+heldSecurity : Text -> Book -> Update Bool
+heldSecurity sec b = case lookupState sec b of
+  Some st -> pure (isSome st.hold_events_through)
+  None -> hasHoldHistory sec b
 
 -- The date of a hold record on the security.
 holdEventOn : Text -> OcfRecordData -> Optional Date

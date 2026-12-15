@@ -34,6 +34,9 @@ module Fairmint.OpenCapTable.Book
   , releaseId
   , markHoldHistory
   , hasHoldHistory
+  , holdHistoryEndId
+  , markHoldHistoryEnd
+  , releaseHoldHistoryEnd
   , preSplitShard
   -- deferred checks
   , addRequirements
@@ -68,11 +71,13 @@ data BookInputs = BookInputs
     states : [ContractId StockSecurity]
     -- Epochs of the classes whose stock states the write creates or changes, or whose splits it records
     epochs : [ContractId StockClassEpoch]
-    -- The shards that cover the IDs the write claims or releases, and the hold history mark
-    -- (`claimHash IdNamespaceHoldHistory <security_id>`) of each security on which it writes a
-    -- writer-chosen terminal over a state with hold history, deletes a stock issuance, or
-    -- recreates a state (`RestateSetState` with a seq, held before or not): the mark is how a
-    -- write learns of hold records it was not given, so its absence must be shown too
+    -- The shards that cover the IDs the write claims or releases; the hold history mark
+    -- (`markHoldHistory`) of each security on which it places a first hold, deletes a stock
+    -- issuance, edits a stock issuance in a way hold history forbids without the security's state
+    -- among the inputs, or recreates a state (`RestateSetState` with a seq, held before or not):
+    -- the mark is how a write learns of hold records it was not given, so its absence must be
+    -- shown too; and the end mark (`markHoldHistoryEnd`) a writer-chosen terminal over a state
+    -- with hold history writes, and a recreate of such a state releases
     shards : [ContractId OcfIdShard]
     -- OCF records the write's references point at, and the records a restatement edits or deletes
     records : [OcfRecordCid]
@@ -373,22 +378,48 @@ claimId ns id b = do
     (abort ((if ns == IdNamespaceSecurity then "security ID" else "ID") <> " already used: " <> id))
   insertHash prefix slot hash b
 
--- | Marks a security whose state a terminal event ends with hold history. The state is archived,
--- and a write is not given what it leaves out, so the mark is how a later restatement learns the
+-- | Marks a security at its first hold. A write is not given the states and records it leaves
+-- out, and a terminal event archives a state, so the mark is how a later write learns the
 -- security's hold records exist: shards partition the hash space, so the one shard covering the
--- mark shows whether it is there. A recreated state may be ended again, so marking twice is no error.
+-- mark shows whether it is there. Marking twice is no error.
 markHoldHistory : Text -> Book -> Update Book
 markHoldHistory sec b = do
   let hash = claimHash IdNamespaceHoldHistory sec
   (prefix, slot) <- coveringShard (hashBitList hash) ("the hold history mark of security " <> sec) b
   if Set.member hash slot.claimed then pure b else insertHash prefix slot hash b
 
--- | Whether a terminal event ended the security's state with hold history (`markHoldHistory`).
+-- | Whether a hold was ever placed on the security (`markHoldHistory`).
 hasHoldHistory : Text -> Book -> Update Bool
 hasHoldHistory sec b = do
   let hash = claimHash IdNamespaceHoldHistory sec
   (_, slot) <- coveringShard (hashBitList hash) ("the hold history mark of security " <> sec) b
   pure (Set.member hash slot.claimed)
+
+-- | The end mark's ID: the security, the seq its recreated state takes and its hold event date.
+holdHistoryEndId : Text -> Int -> Date -> Text
+holdHistoryEndId sec n d = encodeFields [sec, show n, show d]
+
+-- | Marks the end of a state with hold history by a record a restatement may delete: the seq a
+-- recreated state takes (one past the ended state's) and its hold event date. The ended state is
+-- archived, so this is how the recreate proves both.
+markHoldHistoryEnd : Text -> Int -> Date -> Book -> Update Book
+markHoldHistoryEnd sec n d b = do
+  let hash = claimHash IdNamespaceHoldHistoryEnd (holdHistoryEndId sec n d)
+  (prefix, slot) <- coveringShard (hashBitList hash) ("the hold history end mark of security " <> sec) b
+  if Set.member hash slot.claimed then pure b else insertHash prefix slot hash b
+
+-- | Spends the end mark a recreated state with hold history restores, so each end is recreated at
+-- most once.
+releaseHoldHistoryEnd : Text -> Int -> Date -> Book -> Update Book
+releaseHoldHistoryEnd sec n d b = do
+  let hash = claimHash IdNamespaceHoldHistoryEnd (holdHistoryEndId sec n d)
+  (prefix, slot) <- coveringShard (hashBitList hash) ("the hold history end mark of security " <> sec) b
+  unless (Set.member hash slot.claimed)
+    (abort ("recreated security " <> sec <> "'s seq " <> show n <> " and hold event date " <> show d
+      <> " are not those of the state its deleted record ended"))
+  b1 <- archiveShardOriginal slot b
+  pure b1 with
+    shards = Map.insert prefix (ShardSlot with original = None; claimed = Set.delete hash slot.claimed) b1.shards
 
 -- Adds a hash to the shard that covers it. A shard that would hold a 65th hash splits by the next
 -- bit, again until no child holds more than 64.
