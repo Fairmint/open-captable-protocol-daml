@@ -713,6 +713,73 @@ test_holds_issuance_not_moved_earlier_across_a_split = do
   _ <- restateOps env [moved "S-C2" (D.date 2025 D.Jan 1)]
   pure ()
 
+-- A stop carries no quantity, so rule 7 never reads a security whose only holds were stops: its
+-- issuance still shrinks, changes class and moves earlier across a split, with or without its
+-- state among the inputs. Its first settlement hold then marks it.
+test_holds_stop_only_issuance_corrected : Script ()
+test_holds_stop_only_issuance_corrected = do
+  env <- standardBook
+  let splitDay = D.date 2025 D.Jan 5
+      issued = D.date 2025 D.Jan 10
+      iss sec cls q d = RestateEdit (OcfRecordDataStockIssuance (issuance sec "SH-A" cls q d))
+  _ <- applyRecords env [OcfRecordDataStockClass (stockClass "CLS-B")]
+  recordSplit env "SPLIT-1" "CLS-A" 1.0 10.0 splitDay
+  _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-C1" "SH-A" "CLS-A" 100.0 issued)]
+  onDate holdDay
+  forA_ ["S-A1", "S-C1"] \sec -> do
+    [stop] <- placeHolds env OcfHoldTypeStopTransfer ("CASE-" <> sec) holdDay [stopLot sec]
+    cancelHolds env holdDay [CancelHold with security_id = sec; hold_id = stop.hold_id; reason_text = "lifted"]
+  settlementMarked env "S-A1" >>= (=== False)
+  _ <- restateOps env [iss "S-A1" "CLS-A" 100.0 d2024]
+  _ <- restateOps env [iss "S-C1" "CLS-A" 100.0 (D.date 2025 D.Jan 1)]
+  -- Without the state, the settlement mark's absence shows it.
+  inputs <- allInputs env
+  s1 <- stateCidOf env "S-A1"
+  _ <- submit env.transfer_agent (exerciseCmd env.cap_table CapTable_Update with
+    batch_id = None
+    inputs = inputs with states = filter (/= s1) inputs.states
+    operations = [UpdateCorrect (iss "S-A1" "CLS-B" 100.0 d2024)])
+  -- A settlement hold makes rule 7 read it from then on (in the units of the split it now
+  -- precedes: 10 shares); the first one needs its mark's shard, though the security has hold history.
+  lot <- settlementLot env "S-C1" 5.0
+  inputs' <- allInputs env
+  shards <- shardsOf env
+  let markShard = [ cid | (cid, sh) <- shards, sh.prefix `T.isPrefixOf` hashBits (claimHash IdNamespaceSettlementHistory "S-C1") ]
+  expectSubmitFailure "no shard in this write covers the settlement history mark of security S-C1" env.transfer_agent
+    (exerciseCmd env.cap_table CapTable_PlaceHolds with
+      inputs = inputs' with shards = filter (`notElem` markShard) inputs'.shards
+      hold_type = OcfHoldTypeRegisterSettlement; reference = "T-1"; date = holdDay; reason_text = "x"
+      lots = [lot])
+  [h] <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" holdDay [lot]
+  settlementMarked env "S-C1" >>= (=== True)
+  _ <- cancelHolds env holdDay [CancelHold with security_id = "S-C1"; hold_id = h.hold_id; reason_text = "not executed"]
+  restateOpsFails env "quantity may not decrease" [iss "S-C1" "CLS-A" 90.0 (D.date 2025 D.Jan 1)]
+  pure ()
+
+-- A recreated state with hold history takes its settlement history from the mark, so rule 7
+-- still reads its issuance; a recreated stop-only state does not.
+test_holds_recreated_state_keeps_settlement_history : Script ()
+test_holds_recreated_state_keeps_settlement_history = do
+  env <- heldBook
+  lot <- settlementLot env "S-A1" 300.0
+  [h] <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" holdDay [lot]
+  _ <- cancelHolds env holdDay [CancelHold with security_id = "S-A1"; hold_id = h.hold_id; reason_text = "not executed"]
+  [stop] <- placeHolds env OcfHoldTypeStopTransfer "CASE-1" holdDay [stopLot "S-A2"]
+  _ <- cancelHolds env holdDay [CancelHold with security_id = "S-A2"; hold_id = stop.hold_id; reason_text = "lifted"]
+  forA_ ["S-A1", "S-A2"] \sec -> do
+    ended <- stateOf env sec
+    let ret = retraction env sec holdDay
+        restored = (restatementOf ended) with seq = Some (ended.seq + 1); hold_events_through = ended.hold_events_through
+    _ <- applyRecords env [OcfRecordDataStockRetraction ret]
+    _ <- restateOps env [RestateDelete ret.id, RestateSetState restored]
+    pure ()
+  (.settlement_history) <$> stateOf env "S-A1" >>= (=== True)
+  (.settlement_history) <$> stateOf env "S-A2" >>= (=== False)
+  restateOpsFails env "quantity may not decrease"
+    [RestateEdit (OcfRecordDataStockIssuance (issuance "S-A1" "SH-A" "CLS-A" 100.0 d2024))]
+  _ <- restateOps env [RestateEdit (OcfRecordDataStockIssuance (issuance "S-A2" "SH-A" "CLS-A" 100.0 d2024))]
+  pure ()
+
 -- Rule 7 reads the splits of the issuance's class, so once a security has hold history its
 -- issuance stays in its class.
 test_holds_issuance_class_not_changed_after_a_hold : Script ()
@@ -828,6 +895,10 @@ test_holds_end_mark_id = holdHistoryEndId "S-A1" 3 (D.date 2025 D.Jun 2) === "4:
 -- Whether the security's hold history mark is in the book's shards.
 marked : Env -> Text -> Script Bool
 marked env sec = any (\(_, sh) -> Set.member (claimHash IdNamespaceHoldHistory sec) sh.claimed) <$> shardsOf env
+
+-- Whether the security's settlement history mark is in the book's shards.
+settlementMarked : Env -> Text -> Script Bool
+settlementMarked env sec = any (\(_, sh) -> Set.member (claimHash IdNamespaceSettlementHistory sec) sh.claimed) <$> shardsOf env
 
 -- Whether a terminal left the end mark of a state with hold history: the recreated seq and date.
 endMarked : Env -> Text -> Int -> Date -> Script Bool

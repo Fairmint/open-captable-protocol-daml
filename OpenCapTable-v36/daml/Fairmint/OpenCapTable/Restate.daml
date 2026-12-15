@@ -56,10 +56,13 @@ data StateRestatement = StateRestatement
 data RestateOperation
   = -- | Replaces a record (in the inputs) with new data under the same type and OCF ID. Hold
     -- records are never restated, so once a security has hold history its stock issuance changes
-    -- only in ways that keep every hold valid: its quantity may grow but not shrink, its class
-    -- stays, and its date may move earlier within its class's split epoch but never later. The
-    -- security's state among the inputs shows its history; without it, the write gives the shard
-    -- that covers its hold history mark.
+    -- only in ways that keep every hold valid: its date never moves later, and once it has
+    -- settlement history (rule 7 reads no stop) its quantity may grow but not shrink, its class
+    -- stays, and its date may move earlier only within its class's split epoch. A security never
+    -- held corrects as before, but an edit that shrinks the quantity, changes the class or moves
+    -- the date earlier must still show it has no settlement history: with the security's state
+    -- among the inputs, or else with the shard that covers its settlement history mark
+    -- (`markSettlementHistory`), ended securities included. A later move needs the active state.
     RestateEdit OcfRecordData
   | -- | Deletes a record (in the inputs) by object ID and releases its object ID. A stock
     -- issuance's lot must end in the same restatement, or the record that consumed it must be among
@@ -71,7 +74,7 @@ data RestateOperation
   | -- | Replaces a security's state with its successor, or recreates the state of a security whose
     -- consuming record this restatement deletes. A recreate reads the security's hold history
     -- mark, so the write gives the shard that covers it even for a security never held, and for a
-    -- held one also the shard that covers the end mark it spends.
+    -- held one also the shards that cover the end mark it spends and its settlement history mark.
     RestateSetState StateRestatement
   | -- | Ends a security's state, with the deletion of its origin issuance in this restatement; never
     -- one with hold history.
@@ -183,15 +186,15 @@ restateOne p op = case op of
             <> "'s active state among the inputs; an ended security's issuance never moves later")
       _ -> pure ()
     -- Rule 7 caps each settlement hold at the issuance's quantity in the units of its class's
-    -- splits dated after the issuance and on or before the hold, so once a security has hold
-    -- history its issuance's quantity does not shrink, its class stays, and it moves earlier only
-    -- within its split epoch.
+    -- splits dated after the issuance and on or before the hold, so once a security has
+    -- settlement history its issuance's quantity does not shrink, its class stays, and it moves
+    -- earlier only within its split epoch. A stop carries no quantity: rule 7 never reads it.
     case (old.ocf_data, d, newSec) of
       (OcfRecordDataStockIssuance o, OcfRecordDataStockIssuance n, Some sec)
         | n.quantity < o.quantity || n.stock_class_id /= o.stock_class_id || n.date < o.date -> do
-          held <- heldSecurity sec p1.book
-          when held do
-            let refuse what = abort ("security " <> sec <> " has hold history, so stock issuance " <> objectId <> what)
+          settled <- settledSecurity sec p1.book
+          when settled do
+            let refuse what = abort ("security " <> sec <> " has settlement hold history, so stock issuance " <> objectId <> what)
             when (n.quantity < o.quantity) (refuse "'s quantity may not decrease")
             when (n.stock_class_id /= o.stock_class_id) (refuse "'s class may not change")
             when (n.date < o.date) do
@@ -267,6 +270,7 @@ restateOne p op = case op of
           accelerated_since_snapshot = r.accelerated_since_snapshot
           derived_ids = True
           hold_events_through = r.hold_events_through
+          settlement_history = False
     case (lookupState r.security_id b, r.seq) of
       (Some old, None) -> do
         unless (isNone r.hold_events_through || r.hold_events_through == old.hold_events_through)
@@ -296,7 +300,7 @@ restateOne p op = case op of
           unless (r.stakeholder_id == old.stakeholder_id && r.stock_class_id == old.stock_class_id
                   && r.last_event_date == old.last_event_date)
             (abort ("security " <> r.security_id <> " carries an open hold, so a restatement keeps its stakeholder, class and last event date"))
-        b' <- replaceState (base with seq = old.seq + 1; holds = old.holds; derived_ids = old.derived_ids; hold_events_through = old.hold_events_through) b
+        b' <- replaceState (base with seq = old.seq + 1; holds = old.holds; derived_ids = old.derived_ids; hold_events_through = old.hold_events_through; settlement_history = old.settlement_history) b
         pure p with book = b'
       (Some _, Some _) -> abort ("security " <> r.security_id <> " has an active state; replace it without a seq")
       (None, Some n) -> do
@@ -338,7 +342,9 @@ restateOne p op = case op of
         forA_ (Map.lookup r.security_id b.securities) \issuanceId ->
           unless (issuanceId == r.origin_transaction_id)
             (abort ("security " <> r.security_id <> "'s origin is issuance " <> issuanceId <> ", not " <> r.origin_transaction_id))
-        b' <- addState (base with seq = n) b0
+        -- Its settlement history decides what rule 7 lets an edit of its issuance do.
+        settled <- if held then hasSettlementHistory r.security_id b0 else pure False
+        b' <- addState (base with seq = n; settlement_history = settled) b0
         pure p with
           book = b'
           pending = (PendingRecreate with security_id = r.security_id) :: p.pending
@@ -368,7 +374,8 @@ resolvePending p book pending = case pending of
     else abort ("a restatement recreates security " <> security_id <> "'s state only with the deletion of the record that consumed it")
   PendingIssuanceGone with object_id; security_id -> do
     -- Hold records are never restated and name the security, so its issuance stays. A state shows
-    -- its hold history to `RestateEndState`; one a terminal event ended left a mark.
+    -- its hold history to `RestateEndState`; the security's first hold marked it
+    -- (`markHoldHistory`) for writes without the state.
     held <- hasHoldHistory security_id book
     when held
       (abort ("security " <> security_id <> " has hold history, so its stock issuance " <> object_id
@@ -421,12 +428,12 @@ isVestingRecord d = case d of
 statelessVestingTargets : [OcfObjectType]
 statelessVestingTargets = [OcfObjectTypeTxWarrantIssuance, OcfObjectTypeTxEquityCompensationIssuance]
 
--- Whether the security has hold history: its state among the inputs shows it, and the first hold
--- marked it for a write without one.
-heldSecurity : Text -> Book -> Update Bool
-heldSecurity sec b = case lookupState sec b of
-  Some st -> pure (isSome st.hold_events_through)
-  None -> hasHoldHistory sec b
+-- Whether a settlement hold was ever placed on the security: its state among the inputs shows it,
+-- and the first one marked it for a write without the state.
+settledSecurity : Text -> Book -> Update Bool
+settledSecurity sec b = case lookupState sec b of
+  Some st -> pure st.settlement_history
+  None -> hasSettlementHistory sec b
 
 -- The date of a hold record on the security.
 holdEventOn : Text -> OcfRecordData -> Optional Date

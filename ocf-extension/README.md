@@ -48,8 +48,9 @@ an earlier one on its security, and checks each hold against its security's `TX_
 dated on or after it, and for a settlement hold at most its quantity in the units of the class's
 splits since. Hold records are never restated, so once a security has hold history a later
 correction changes what these rules read only in a direction that keeps every hold valid: its
-issuance's quantity may grow but not shrink, its class stays, and its date moves earlier only within
-its class's split epoch, never later. A class takes no split dated on or before its latest
+issuance's date never moves later, and once it has had a settlement hold (a stop carries no
+quantity) its issuance's quantity may grow but not shrink, its class stays, and its date moves
+earlier only within its class's split epoch. A class takes no split dated on or before its latest
 settlement hold placement or draw. A `REGISTER_SETTLEMENT` hold is void from the date of a later
 split of its class: readers treat it as ended, not as an open hold of zero shares. The register
 keeps a void hold on its security, still blocking terminals there, until the TA cancels it. The

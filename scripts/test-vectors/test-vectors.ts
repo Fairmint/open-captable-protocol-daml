@@ -64,6 +64,7 @@ const NAMESPACES: Record<string, string> = {
   security: 'IdNamespaceSecurity',
   hold_history: 'IdNamespaceHoldHistory',
   hold_history_end: 'IdNamespaceHoldHistoryEnd',
+  settlement_history: 'IdNamespaceSettlementHistory',
 };
 
 /** Per field: its UTF-8 byte length in decimal, ":", then the field. */
