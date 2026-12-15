@@ -3,6 +3,7 @@ module Fairmint.OpenCapTable.Holds
   ( PlaceHoldLot(..)
   , CanceledSettlementHold(..)
   , PlaceHoldResult(..)
+  , PlaceHoldsResult(..)
   , CancelHold(..)
   , CancelHoldResult(..)
   , SettleBuyer(..)
@@ -53,10 +54,10 @@ data PlaceHoldLot = PlaceHoldLot
     security_id : Text
     -- Some (> 0, at most vested) for REGISTER_SETTLEMENT; None for STOP_TRANSFER
     quantity : Optional Decimal
-    -- The security's origin TX_STOCK_ISSUANCE, required for either hold type: the hold is checked
-    -- against its date and, for REGISTER_SETTLEMENT, its quantity, and a settlement hold's result
-    -- returns its legends and exemptions for the desk's restriction-bucket check
-    origin_issuance : Optional (ContractId StockIssuance)
+    -- The security's origin TX_STOCK_ISSUANCE: the hold is checked against its date and, for
+    -- REGISTER_SETTLEMENT, its quantity, and a settlement hold's result returns its legends and
+    -- exemptions for the desk's restriction-bucket check
+    origin_issuance : ContractId StockIssuance
   deriving (Eq, Show)
 
 -- | The settlement hold a stop canceled.
@@ -84,11 +85,21 @@ data PlaceHoldResult = PlaceHoldResult
     state : ContractId StockSecurity
   deriving (Eq, Show)
 
+data PlaceHoldsResult = PlaceHoldsResult
+  with
+    -- One per lot, in order
+    lots : [PlaceHoldResult]
+    -- Every contract the write created: the lots' states, the hold and hold cancellation records,
+    -- the shards the history marks changed, and the class's epoch when the placement raised its
+    -- settlement hold date
+    created : BookResult
+  deriving (Eq, Show)
+
 -- | Places one hold per lot under one reference, each a non-terminal event on the lot's state.
 -- Settlement holds go on up to 50 lots of one stakeholder in one class, on vested shares of lots
 -- that carry no other settlement hold and no stop. A stop holds a whole security, vested or not,
 -- and cancels its settlement hold, which it lists in its result so the TA releases that trade.
-placeHolds : Context -> BookInputs -> OcfHoldType -> Text -> Date -> Text -> [PlaceHoldLot] -> Update [PlaceHoldResult]
+placeHolds : Context -> BookInputs -> OcfHoldType -> Text -> Date -> Text -> [PlaceHoldLot] -> Update PlaceHoldsResult
 placeHolds ctx inputs holdType reference date reasonText lots = do
   assertLedgerDate date
   when (null lots) (abort "CapTable_PlaceHolds needs at least one lot")
@@ -104,7 +115,9 @@ placeHolds ctx inputs holdType reference date reasonText lots = do
       (abort "settlement holds go on lots of one stakeholder in one class")
   (b1, pending) <- foldlA (placeOne holdType reference date reasonText) (b0, []) lots
   result <- flushBook b1
-  pure (map (\(sec, mk) -> mk (fromSomeNote ("no new state for " <> sec) (Map.lookup sec result.states))) (reverse pending))
+  pure PlaceHoldsResult with
+    lots = map (\(sec, mk) -> mk (fromSomeNote ("no new state for " <> sec) (Map.lookup sec result.states))) (reverse pending)
+    created = result
 
 placeOne : OcfHoldType -> Text -> Date -> Text -> (Book, [(Text, ContractId StockSecurity -> PlaceHoldResult)]) -> PlaceHoldLot -> Update (Book, [(Text, ContractId StockSecurity -> PlaceHoldResult)])
 placeOne holdType reference date reasonText (b0, acc) lot = do
@@ -114,10 +127,7 @@ placeOne holdType reference date reasonText (b0, acc) lot = do
   requireAfterHoldEvents s date
   when (any (\h -> h.reference == reference) s.holds)
     (abort ("reference " <> reference <> " is already open on security " <> s.security_id))
-  originCid <- case lot.origin_issuance of
-    Some cid -> pure cid
-    None -> abort "a hold needs the security's origin issuance"
-  origin <- fetchChecked b0.context "an origin issuance" originCid
+  origin <- fetchChecked b0.context "an origin issuance" lot.origin_issuance
   let iss = origin.ocf_data
   unless (iss.id == s.origin_transaction_id)
     (abort ("issuance " <> iss.id <> " is not the origin of security " <> s.security_id))
@@ -225,7 +235,7 @@ data CancelHoldResult = CancelHoldResult
 
 -- | Cancels whole holds, current or voided, settlement or stop: each a non-terminal event on the
 -- lot's state that writes a TX_STOCK_HOLD_CANCELLATION.
-cancelHolds : Context -> BookInputs -> Date -> [CancelHold] -> Update ([CancelHoldResult], Map.Map Text (ContractId StockSecurity))
+cancelHolds : Context -> BookInputs -> Date -> [CancelHold] -> Update ([CancelHoldResult], BookResult)
 cancelHolds ctx inputs date holds = do
   assertNotAfterLedgerDate date
   when (null holds) (abort "CapTable_CancelHolds needs at least one hold")
@@ -236,7 +246,7 @@ cancelHolds ctx inputs date holds = do
       (b', r) <- cancelOne None date c b
       pure (b', r :: acc)) (b0, []) holds
   result <- flushBook b1
-  pure (reverse results, result.states)
+  pure (reverse results, result)
 
 -- Cancels one hold; under a settlement, it must be a settlement hold of that trade.
 cancelOne : Optional Text -> Date -> CancelHold -> Book -> Update (Book, CancelHoldResult)
@@ -333,6 +343,9 @@ data SettleResult = SettleResult
     lots : [SettleLotResult]
     -- Total quantity delivered
     quantity : Decimal
+    -- Every contract the write created: states, records, the shards a new buyer's ID changed,
+    -- and the class's epoch when the draw raised its settlement hold date
+    created : BookResult
   deriving (Eq, Show)
 
 -- One draw's outputs before the flush gives them contract IDs.
@@ -421,6 +434,7 @@ settle ctx inputs settlementId date buyer lots = do
     stock_class_id = stockClass
     lots = map toResult (reverse pending)
     quantity = total
+    created = result
 
 drawOne : Text -> Date -> Text -> DrawLot -> Book -> Update (Book, PendingDraw)
 drawOne settlementId date buyerId d b0 = do

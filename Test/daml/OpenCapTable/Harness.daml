@@ -3,7 +3,7 @@ module OpenCapTable.Harness where
 
 import DA.Action (unless)
 import qualified DA.Date as D
-import DA.Optional (isSome)
+import qualified DA.Map as Map
 import qualified DA.Text as T
 import DA.Time (time)
 import Daml.Script
@@ -172,6 +172,43 @@ allInputs env = do
   records <- map fst <$> recordsOf env
   pure BookInputs with states; epochs; shards; records
 
+-- | The book's contracts as a caller holds them after one read, keyed as a write's result names
+-- its replacements. `advance` keeps it current from results alone, without reading the ledger
+-- again, as a caller that does not refetch between writes.
+data Snapshot = Snapshot
+  with
+    states : [(ContractId StockSecurity, Text)]
+    epochs : [(ContractId StockClassEpoch, Text)]
+    shards : [(ContractId OcfIdShard, Text)]
+    records : [OcfRecordCid]
+  deriving (Eq, Show)
+
+snapshotOf : Env -> Script Snapshot
+snapshotOf env = do
+  states <- map (\(cid, s) -> (cid, s.security_id)) <$> statesOf env
+  epochs <- map (\(cid, e) -> (cid, e.stock_class_id)) <$> epochsOf env
+  shards <- map (\(cid, sh) -> (cid, sh.prefix)) <$> shardsOf env
+  records <- map fst <$> recordsOf env
+  pure Snapshot with states; epochs; shards; records
+
+inputsOf : Snapshot -> BookInputs
+inputsOf snap = BookInputs with
+  states = map fst snap.states
+  epochs = map fst snap.epochs
+  shards = map fst snap.shards
+  records = snap.records
+
+-- | The book after a write that archived no record, from its result and the securities it ended:
+-- a shard is replaced by any created shard its prefix starts (a split's children).
+advance : [Text] -> BookResult -> Snapshot -> Snapshot
+advance ended r snap = Snapshot with
+  states = [ (cid, sec) | (cid, sec) <- snap.states, not (Map.member sec r.states), sec `notElem` ended ]
+    <> map (\(sec, cid) -> (cid, sec)) (Map.toList r.states)
+  epochs = [ e | e@(_, cls) <- snap.epochs, not (Map.member cls r.epochs) ] <> map (\(cls, cid) -> (cid, cls)) (Map.toList r.epochs)
+  shards = [ sh | sh@(_, p) <- snap.shards, not (any (p `T.isPrefixOf`) (Map.keys r.shards)) ]
+    <> map (\(p, cid) -> (cid, p)) (Map.toList r.shards)
+  records = snap.records <> Map.values r.records
+
 -- =============================================================================
 -- WRITES
 -- =============================================================================
@@ -191,6 +228,12 @@ updateWith env inputs ops =
 updateOpsFails : Env -> Text -> [UpdateOperation] -> Script ()
 updateOpsFails env expected ops = do
   inputs <- allInputs env
+  updateWithFails env inputs expected ops
+
+-- | Like `updateOpsFails`, with inputs the caller captured: a write built on contracts a later
+-- write consumed.
+updateWithFails : Env -> BookInputs -> Text -> [UpdateOperation] -> Script ()
+updateWithFails env inputs expected ops =
   expectSubmitFailure expected env.transfer_agent (
     exerciseCmd env.cap_table CapTable_Update with batch_id = None; inputs; operations = ops)
 
@@ -251,17 +294,23 @@ onDate : Date -> Script ()
 onDate d = setTime (time d 12 0 0)
 
 placeHolds : Env -> OcfHoldType -> Text -> Date -> [PlaceHoldLot] -> Script [PlaceHoldResult]
-placeHolds env holdType reference d lots0 = do
+placeHolds env holdType reference d lots = do
   inputs <- allInputs env
-  lots <- mapA (withOrigin env) lots0
+  (.lots) <$> placeHoldsWith env inputs holdType reference d lots
+
+placeHoldsWith : Env -> BookInputs -> OcfHoldType -> Text -> Date -> [PlaceHoldLot] -> Script PlaceHoldsResult
+placeHoldsWith env inputs holdType reference d lots =
   submit env.transfer_agent do
     exerciseCmd env.cap_table CapTable_PlaceHolds with
       inputs; hold_type = holdType; reference; date = d; reason_text = "test hold " <> reference; lots
 
 placeHoldsFails : Env -> Text -> OcfHoldType -> Text -> Date -> [PlaceHoldLot] -> Script ()
-placeHoldsFails env expected holdType reference d lots0 = do
+placeHoldsFails env expected holdType reference d lots = do
   inputs <- allInputs env
-  lots <- mapA (withOrigin env) lots0
+  placeHoldsWithFails env inputs expected holdType reference d lots
+
+placeHoldsWithFails : Env -> BookInputs -> Text -> OcfHoldType -> Text -> Date -> [PlaceHoldLot] -> Script ()
+placeHoldsWithFails env inputs expected holdType reference d lots =
   expectSubmitFailure expected env.transfer_agent (
     exerciseCmd env.cap_table CapTable_PlaceHolds with
       inputs; hold_type = holdType; reference; date = d; reason_text = "test hold " <> reference; lots)
@@ -271,26 +320,30 @@ settlementLot : Env -> Text -> Decimal -> Script PlaceHoldLot
 settlementLot env sec q = do
   s <- stateOf env sec
   origin <- issuanceCidOf env s.origin_transaction_id
-  pure PlaceHoldLot with security_id = sec; quantity = Some q; origin_issuance = Some origin
+  pure PlaceHoldLot with security_id = sec; quantity = Some q; origin_issuance = origin
 
--- | A stop lot. `placeHolds` and `placeHoldsFails` look up its origin issuance from the state.
-stopLot : Text -> PlaceHoldLot
-stopLot sec = PlaceHoldLot with security_id = sec; quantity = None; origin_issuance = None
+-- | A stop lot, with its origin issuance looked up from the state.
+stopLot : Env -> Text -> Script PlaceHoldLot
+stopLot env sec = do
+  s <- stateOf env sec
+  origin <- issuanceCidOf env s.origin_transaction_id
+  pure PlaceHoldLot with security_id = sec; quantity = None; origin_issuance = origin
 
--- A stop lot with its origin issuance, when the security has a state.
-withOrigin : Env -> PlaceHoldLot -> Script PlaceHoldLot
-withOrigin env lot
-  | isSome lot.quantity || isSome lot.origin_issuance = pure lot
-  | otherwise = do
-      present <- hasState env lot.security_id
-      if not present then pure lot else do
-        s <- stateOf env lot.security_id
-        origin <- issuanceCidOf env s.origin_transaction_id
-        pure lot with origin_issuance = Some origin
+-- | Places a stop on each security under one reference.
+placeStops : Env -> Text -> Date -> [Text] -> Script [PlaceHoldResult]
+placeStops env reference d secs = mapA (stopLot env) secs >>= placeHolds env OcfHoldTypeStopTransfer reference d
+
+placeStopsFails : Env -> Text -> Text -> Date -> [Text] -> Script ()
+placeStopsFails env expected reference d secs =
+  mapA (stopLot env) secs >>= placeHoldsFails env expected OcfHoldTypeStopTransfer reference d
 
 cancelHolds : Env -> Date -> [CancelHold] -> Script CapTable_CancelHoldsResult
 cancelHolds env d holds = do
   inputs <- allInputs env
+  cancelHoldsWith env inputs d holds
+
+cancelHoldsWith : Env -> BookInputs -> Date -> [CancelHold] -> Script CapTable_CancelHoldsResult
+cancelHoldsWith env inputs d holds =
   submit env.transfer_agent do
     exerciseCmd env.cap_table CapTable_CancelHolds with inputs; date = d; holds
 
@@ -303,6 +356,10 @@ cancelHoldsFails env expected d holds = do
 settle : Env -> Text -> Date -> SettleBuyer -> [SettleLot] -> Script SettleResult
 settle env reference d buyer lots = do
   inputs <- allInputs env
+  settleWith env inputs reference d buyer lots
+
+settleWith : Env -> BookInputs -> Text -> Date -> SettleBuyer -> [SettleLot] -> Script SettleResult
+settleWith env inputs reference d buyer lots =
   submit env.transfer_agent do
     exerciseCmd env.cap_table CapTable_Settle with inputs; settlement_id = reference; date = d; buyer; lots
 
