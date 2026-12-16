@@ -52,7 +52,7 @@ test_holds_settlement_hold_placed = do
   s <- stateOf env "S-A1"
   s.seq === 1
   s.last_event_date === holdDay
-  s.holds === [OpenHold with hold_id = r.hold_id; hold_type = OcfHoldTypeRegisterSettlement; reference = "T-1"; split_epoch = 0; quantity = Some 100.0]
+  s.holds === [OpenHold with hold_id = r.hold_id; hold_type = OcfHoldTypeRegisterSettlement; reference = "T-1"; date = holdDay; split_epoch = 0; quantity = Some 100.0]
   -- The TX_STOCK_HOLD record exists under its derived ID.
   hasRecord env r.hold_id >>= (=== True)
 
@@ -619,7 +619,7 @@ test_holds_settlement_within_the_origin_outstanding = do
   placeHoldsFails env "outstanding on" OcfHoldTypeRegisterSettlement "T-1" holdDay [lot]
   _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" holdDay [lot with quantity = Some 600.0]
   -- In the units of the splits since the issuance: 400 shares are 800 after a 2:1 split.
-  let next = D.addDays holdDay 1
+  let next = D.addDays holdDay 2
   recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 next
   onDate next
   lot2 <- settlementLot env "S-A2" 800.0
@@ -781,52 +781,51 @@ test_holds_issuance_class_not_changed_after_a_hold = do
   _ <- cancelHolds env holdDay [CancelHold with security_id = "S-A1"; hold_id = h.hold_id; reason_text = "not executed"]
   restateOpsFails env "class may not change"
     [RestateEdit (OcfRecordDataStockIssuance (issuance "S-A1" "SH-A" "CLS-B" 600.0 d2024))]
-  _ <- restateOps env [RestateEdit (OcfRecordDataStockIssuance (issuance "S-A2" "SH-A" "CLS-B" 400.0 d2024))]
+  -- A lot never held moves, its state with its issuance.
+  s <- stateOf env "S-A2"
+  _ <- restateOps env
+    [ RestateEdit (OcfRecordDataStockIssuance (issuance "S-A2" "SH-A" "CLS-B" 400.0 d2024))
+    , RestateSetState (restatementOf s) with stock_class_id = "CLS-B" ]
   pure ()
 
--- Rule 7 reads a settlement hold in the units of the splits dated on or before it, and a split
--- dated after it voids it, so a class takes no split dated on or before its latest settlement
--- hold placement or draw. A stop carries no quantity, so it leaves its class free.
-test_holds_no_split_on_or_before_a_settlement_hold_event : Script ()
-test_holds_no_split_on_or_before_a_settlement_hold_event = do
+-- A class's first settlement hold marks it; its lots' hold records name the class, cancelled or
+-- not, so the class is never deleted after. A stop carries no quantity and leaves its class unmarked.
+-- A split takes any date: its window settles the hold and draw records it reaches (TestSplitUnits).
+test_holds_settlement_hold_marks_its_class : Script ()
+test_holds_settlement_hold_marks_its_class = do
   env <- heldBook
-  let later = D.addDays holdDay 10
-      splitOps id cls d =
-        [ UpdateFreezeClass cls
-        , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split id cls 1.0 10.0 d)))
-        , UpdateUnfreezeClass cls ]
   _ <- applyRecords env
     [ OcfRecordDataStockClass (stockClass "CLS-B")
     , OcfRecordDataStockIssuance (issuance "S-B1" "SH-B" "CLS-B" 100.0 d2024) ]
   lot <- settlementLot env "S-A1" 300.0
   [h] <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" holdDay [lot]
   [_] <- placeStops env "CASE-1" holdDay ["S-B1"]
-  onDate later
-  _ <- cancelHolds env later [CancelHold with security_id = "S-A1"; hold_id = h.hold_id; reason_text = "not executed"]
-  forA_ [D.addDays holdDay (-1), holdDay] \d -> updateOpsFails env "settlement hold event" (splitOps "SPLIT-1" "CLS-A" d)
-  -- Deleting the class would start an epoch with no history.
+  classMarked env "CLS-A" >>= (=== True)
+  classMarked env "CLS-B" >>= (=== False)
+  _ <- cancelHolds env holdDay [CancelHold with security_id = "S-A1"; hold_id = h.hold_id; reason_text = "not executed"]
   restateOpsFails env "settlement hold history" [RestateDelete "CLS-A"]
-  _ <- updateOps env (splitOps "SPLIT-B" "CLS-B" holdDay)
-  _ <- updateOps env (splitOps "SPLIT-1" "CLS-A" (D.addDays holdDay 1))
+  _ <- updateOps env
+    [ UpdateFreezeClass "CLS-A"
+    , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 1.0 10.0 (D.addDays holdDay (-1)))))
+    , UpdateUnfreezeClass "CLS-A" ]
   pure ()
 
--- A split dated between a placement and its draw would void a trade that settled.
-test_holds_no_split_on_or_before_a_draw : Script ()
-test_holds_no_split_on_or_before_a_draw = do
+-- A class whose only holds were stops has no lots' hold records to name it, and is deleted as one
+-- never held.
+test_holds_stop_only_class_is_deleted : Script ()
+test_holds_stop_only_class_is_deleted = do
   env <- heldBook
-  let drawDay = D.addDays holdDay 5
-      splitOps id d =
-        [ UpdateFreezeClass "CLS-A"
-        , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split id "CLS-A" 1.0 10.0 d)))
-        , UpdateUnfreezeClass "CLS-A" ]
-  lot <- settlementLot env "S-A1" 300.0
-  _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" holdDay [lot]
-  onDate drawDay
-  draw <- drawLot env "S-A1" 300.0 2.0 []
-  buyer <- SettleBuyerExisting <$> stakeholderCidOf env "SH-B"
-  _ <- settle env "T-1" drawDay buyer [SettleDraw draw]
-  updateOpsFails env "settlement hold event" (splitOps "SPLIT-1" (D.addDays holdDay 1))
-  _ <- updateOps env (splitOps "SPLIT-1" (D.addDays drawDay 1))
+  _ <- applyRecords env
+    [ OcfRecordDataStockClass (stockClass "CLS-B")
+    , OcfRecordDataStockIssuance (issuance "S-B1" "SH-B" "CLS-B" 100.0 d2024) ]
+  [stop] <- placeStops env "CASE-1" holdDay ["S-B1"]
+  _ <- cancelHolds env holdDay [CancelHold with security_id = "S-B1"; hold_id = stop.hold_id; reason_text = "lifted"]
+  _ <- applyRecords env [OcfRecordDataStockRetraction (retraction env "S-B1" holdDay)]
+  classMarked env "CLS-B" >>= (=== False)
+  inputs <- allInputs env >>= withoutShardOf env IdNamespaceClassSettlementHistory "CLS-B"
+  updateWithFails env inputs "no shard in this write covers the class settlement history mark of stock class CLS-B"
+    [UpdateCorrect (RestateDelete "CLS-B")]
+  _ <- restateOps env [RestateDelete "CLS-B"]
   pure ()
 
 -- A recreated state of a security with hold history takes the seq and hold event date of the
@@ -886,34 +885,31 @@ test_holds_end_mark_id = holdHistoryEndId "S-A1" 3 (D.date 2025 D.Jun 2) === "4:
 -- result, without reading the ledger again.
 -- =============================================================================
 
--- The first settlement placement or draw in a class on a date replaces its epoch: a write built on
--- the old one fails, and one built from the result succeeds. Later placements that day, stops and
--- cancellations leave the epoch alone.
+-- Placements, draws and cancellations never replace the class's epoch: a write built on the epoch
+-- read before any number of them, on any day, still commits. Each result lists exactly what the
+-- write created.
 test_holds_results_carry_the_live_contracts : Script ()
 test_holds_results_carry_the_live_contracts = do
   env <- heldBook
   snap0 <- snapshotOf env
+  (epoch0, _) <- epochOf env "CLS-A"
   lot <- settlementLot env "S-A1" 100.0
   placed <- placeHoldsWith env (inputsOf snap0) OcfHoldTypeRegisterSettlement "T-1" holdDay [lot]
   [h1] <- pure placed.lots
-  (epoch1, e1) <- epochOf env "CLS-A"
-  placed.created.epochs === Map.fromList [("CLS-A", epoch1)]
-  e1.settlement_holds_through === Some holdDay
+  placed.created.epochs === Map.empty
   placed.created.states === Map.fromList [("S-A1", h1.state)]
   Map.keys placed.created.records === [h1.hold_id]
-  -- The marks the first settlement hold wrote replaced shards; the result lists exactly the new ones.
+  -- The marks the first settlement hold wrote, its class's among them, replaced shards; the
+  -- result lists exactly the new ones.
+  classMarked env "CLS-A" >>= (=== True)
   shards1 <- shardsOf env
   let newShards = [ cid | (cid, _) <- shards1, cid `notElem` map fst snap0.shards ]
   Map.null placed.created.shards === False
   sort (Map.values placed.created.shards) === sort newShards
-  -- An issuance in the class built on the epoch the placement consumed fails; rebuilt from the
-  -- result, it succeeds.
   let snap1 = advance [] placed.created snap0
       issueN1 = [UpdateCreate (ApplyRecord (OcfRecordDataStockIssuance (issuance "S-N1" "SH-A" "CLS-A" 10.0 d2024)))]
-  updateWithFails env ((inputsOf snap1) with epochs = map fst snap0.epochs) "NotActive" issueN1
   issued <- updateWith env (inputsOf snap1) issueN1
   issued.epochs === Map.empty
-  -- A second settlement placement in the class that day, and a stop, keep the epoch.
   let snap2 = advance [] issued snap1
   lot2 <- settlementLot env "S-A2" 100.0
   placed2 <- placeHoldsWith env (inputsOf snap2) OcfHoldTypeRegisterSettlement "T-2" holdDay [lot2]
@@ -922,18 +918,14 @@ test_holds_results_carry_the_live_contracts = do
   stopN1 <- stopLot env "S-N1"
   stopped <- placeHoldsWith env (inputsOf snap3) OcfHoldTypeStopTransfer "CASE-1" holdDay [stopN1]
   stopped.created.epochs === Map.empty
-  (epoch1', _) <- epochOf env "CLS-A"
-  epoch1' === epoch1
-  -- The next day's first draw replaces the epoch again; the cancellation does not.
+  -- The next day's draw and cancellation leave it too.
   let next = D.addDays holdDay 1
       snap4 = advance [] stopped.created snap3
   onDate next
   draw <- drawLot env "S-A1" 100.0 2.0 []
   buyer <- SettleBuyerExisting <$> stakeholderCidOf env "SH-B"
   settled <- settleWith env (inputsOf snap4) "T-1" next buyer [SettleDraw draw]
-  (epoch2, e2) <- epochOf env "CLS-A"
-  settled.created.epochs === Map.fromList [("CLS-A", epoch2)]
-  e2.settlement_holds_through === Some next
+  settled.created.epochs === Map.empty
   let snap5 = advance ["S-A1"] settled.created snap4
   [h2] <- pure placed2.lots
   canceled <- cancelHoldsWith env (inputsOf snap5) next
@@ -942,14 +934,36 @@ test_holds_results_carry_the_live_contracts = do
   canceled.created.states === canceled.states
   [c] <- pure canceled.canceled
   Map.keys canceled.created.records === [c.hold_cancellation_id]
-  -- Built from results alone, the caller's contracts are the book's.
+  (epoch', _) <- epochOf env "CLS-A"
+  epoch' === epoch0
+  -- A placement the day after, and then an issuance built on the epoch read before all of them.
   let snap6 = advance [] canceled.created snap5
+      later = D.addDays next 1
+  onDate later
+  [b] <- pure settled.lots
+  lot4 <- settlementLot env b.buyer_security_id 50.0
+  placed4 <- placeHoldsWith env (inputsOf snap6) OcfHoldTypeRegisterSettlement "T-4" later [lot4]
+  let snap7 = advance [] placed4.created snap6
+  issued2 <- updateWith env ((inputsOf snap7) with epochs = [epoch0])
+    [UpdateCreate (ApplyRecord (OcfRecordDataStockIssuance (issuance "S-N2" "SH-A" "CLS-A" 10.0 d2024)))]
+  issued2.epochs === Map.empty
+  -- Built from results alone, the caller's contracts are the book's.
+  let snap8 = advance [] issued2 snap7
   live <- allInputs env
-  sort (map fst snap6.states) === sort live.states
-  sort (map fst snap6.epochs) === sort live.epochs
-  sort (map fst snap6.shards) === sort live.shards
-  length snap6.records === length live.records
-  all (`elem` live.records) snap6.records === True
+  sort (map fst snap8.states) === sort live.states
+  sort (map fst snap8.epochs) === sort live.epochs
+  sort (map fst snap8.shards) === sort live.shards
+  length snap8.records === length live.records
+  all (`elem` live.records) snap8.records === True
+
+-- A first settlement hold writes its class's mark, so it needs the shard that covers it.
+test_holds_first_settlement_hold_needs_the_class_mark_shard : Script ()
+test_holds_first_settlement_hold_needs_the_class_mark_shard = do
+  env <- heldBook
+  lot <- settlementLot env "S-A1" 100.0
+  inputs <- allInputs env >>= withoutShardOf env IdNamespaceClassSettlementHistory "CLS-A"
+  placeHoldsWithFails env inputs "no shard in this write covers the class settlement history mark of stock class CLS-A"
+    OcfHoldTypeRegisterSettlement "T-1" holdDay [lot]
 
 -- =============================================================================
 -- MISSING SHARDS
@@ -1036,6 +1050,10 @@ marked env sec = any (\(_, sh) -> Set.member (claimHash IdNamespaceHoldHistory s
 -- Whether the security's settlement history mark is in the book's shards.
 settlementMarked : Env -> Text -> Script Bool
 settlementMarked env sec = any (\(_, sh) -> Set.member (claimHash IdNamespaceSettlementHistory sec) sh.claimed) <$> shardsOf env
+
+-- Whether the class's settlement hold mark is in the book's shards.
+classMarked : Env -> Text -> Script Bool
+classMarked env cls = any (\(_, sh) -> Set.member (claimHash IdNamespaceClassSettlementHistory cls) sh.claimed) <$> shardsOf env
 
 -- Whether a terminal left the end mark of a state with hold history: the recreated seq and date.
 endMarked : Env -> Text -> Int -> Date -> Script Bool

@@ -46,14 +46,22 @@ hold cancellation on its security, even one recorded later; holds and their canc
 before a terminal on the same day. The register also never dates a hold or hold cancellation before
 an earlier one on its security, and checks each hold against its security's `TX_STOCK_ISSUANCE`:
 dated on or after it, and for a settlement hold at most its quantity in the units of the class's
-splits since. Hold records are never restated, so once a security has hold history a later
-correction changes what these rules read only in a direction that keeps every hold valid: its
+splits since. Hold records are never corrected by the writer, so once a security has hold history a
+later correction changes what these rules read only in a direction that keeps every hold valid: its
 issuance's date never moves later, and once it has had a settlement hold (a stop carries no
 quantity) its issuance's quantity may grow but not shrink, its class stays, and its date moves
-earlier only within its class's split epoch. A class takes no split dated on or before its latest
-settlement hold placement or draw. A `REGISTER_SETTLEMENT` hold is void from the date of a later
-split of its class: readers treat it as ended, not as an open hold of zero shares. The register
-keeps a void hold on its security, still blocking terminals there, until the TA cancels it. The
-records say "on hold", never "held shares", because OCF uses "holds" for ownership. Only the
+earlier only within its class's split epoch. Such an issuance is never deleted from the history;
+that does not stop business with its shares, which new records transfer, cancel, repurchase or
+convert as usual once the hold is cancelled or drawn. A split may take any date OCF allows. Records
+of its class written before it and dated on or after it are restated in post-split units under the
+same IDs by the register's own arithmetic. That covers holds and the transfers, issuances and
+balances of draws. Totals are kept, per-share prices are divided, and a balance absorbs the floor
+remainder. An issuance dated on or after the split that already stated post-split shares is left as
+written, with everything derived from it. A settlement hold dated before the split is left as
+written and is void. The register does not yet write the re-placement that follows such a void hold
+(with `previous_hold_id`); the desk places a new hold. A `REGISTER_SETTLEMENT` hold is void from the
+date of a later split of its class: readers treat it as ended, not as an open hold of zero shares.
+The register keeps a void hold on its security, still blocking terminals there, until the TA cancels
+it. The records say "on hold", never "held shares", because OCF uses "holds" for ownership. Only the
 register's hold choices (`CapTable_PlaceHolds`, `CapTable_CancelHolds`, `CapTable_Settle`) write
 them, always under derived IDs.

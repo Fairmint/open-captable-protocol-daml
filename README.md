@@ -32,6 +32,101 @@ Two more directories belong to v36:
   scheme v35 introduced, so the shared file keeps its name. `npm run test:vectors` recomputes them
   and checks the generated `TestVectors.daml`.
 
+## Holds and splits
+
+A security's stock issuance that a hold names is never deleted from the history. That does not
+freeze its shares: once the hold is cancelled or drawn, new records transfer, cancel, repurchase or
+convert them as usual. OCF history only grows, so the issuance stays in the file for good. Hold
+records are never corrected by the writer; see [`ocf-extension/`](ocf-extension) for the reading
+rules.
+
+A split may take any date OCF allows: backdated, in the future, on another split's date or before
+it. Recording one on its frozen class opens a split window, closed by `UpdateUnfreezeClass`. While
+it is open nothing else in the class except a valuation is written, and no record of the class is
+corrected (`RestateEdit` and `RestateDelete` refuse its issuances, the records on its securities,
+the events of any class that wrote one of them and its splits while it is frozen, since a correction
+creates the record's contract again), so the records and states written before the split and dated
+on or after it are a closed set. The `SplitUnits*` corrections of `CapTable_Update` settle each of
+them once, under its own ID, by the register's arithmetic (`SplitUnits.daml`). The register cannot
+list records, so the writer (the SDK) checks the set is complete before it unfreezes.
+
+### Writer procedure for a split S of class C, dated Ds
+
+1. Use one `CapTable_Update` where it fits: `UpdateFreezeClass`, the split, the settlements, then
+   `UpdateUnfreezeClass`. A settlement that aborts then leaves no split behind. Otherwise write the
+   freeze and the split first, the settlements in later writes, and the unfreeze last.
+2. Before the first settlement commits, check that every settlement can run. Each of these aborts,
+   and nothing settles or corrects the record while C is frozen: withdraw the split and unfreeze C,
+   then restate it by hand:
+   - a scaled issuance with share numbers;
+   - a transfer with an output in another class;
+   - a consolidation whose sources are rooted on both sides of Ds, or a scaled one of several
+     securities under a ratio that is not a whole number (its settled sources would no longer sum to
+     it);
+   - a consolidation whose sources are in more than one stock class, with a source or its result in
+     C: neither it nor its result can be settled;
+   - an event dated on or after Ds in a stated lineage with an output dated before Ds, or one dated
+     before Ds in a stated lineage with an output dated on or after Ds;
+   - an event in a scaled lineage with an output in C dated before Ds, under a ratio that is not a
+     whole number (that output is read on its own, so the pieces would no longer sum to the scaled
+     source);
+   - a settlement hold that would exceed what its origin issuance has outstanding with C's splits
+     applied in date order (rule 7), possible only when another split is dated after Ds;
+   - a quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div` vectors).
+
+   If one is found, `UpdateWithdrawSplit C` removes the split, its record and its window (the class
+   stays frozen), which works only until a settlement has run. After that the class stays frozen
+   until the owner decides: the completeness check takes no exceptions.
+
+3. Settle in this order, oldest record first within each step:
+   1. lineage roots: `SplitUnitsIssuance` for each primary issuance of C dated on or after Ds,
+      `SplitStated` unless its figures were pre-split, and for each output of an event of another
+      class (`written_by` names that event if the output's ID is derived, with the `seq` of its
+      first source's state when it ran, from which the register rederives the ID);
+   2. events: `SplitUnitsEvent` in creation order, so each output is settled before it is used as an
+      origin. An event dated before Ds stays as written; give it when it has an output in C dated on
+      or after Ds, which is scaled;
+   3. closed settlement holds: `SplitUnitsHold`;
+   4. live states: `SplitUnitsState`, which settles their open holds dated on or after Ds with them.
+      It names the split the state is missing: the latest recorded (`recorded` on the epoch) of C's
+      splits dated on or before its `last_event_date`.
+
+   The offsets these take are the ones the register marked when it scaled the origin issuance
+   (`split_offset`; 0 for an origin dated before Ds or stated). The first settlement replaces the
+   epoch; once it commits, the others only read it and can run in parallel.
+
+4. Run the completeness check, then send `UpdateUnfreezeClass C`.
+
+### Completeness check
+
+C is frozen from S's record to the unfreeze, so the check is exact. Refuse to unfreeze unless all
+three lists are empty:
+
+- **Unsettled records.** The OCF records of C created before S's record (earlier in the same
+  transaction included) and dated on or after Ds that are:
+  - a `TX_STOCK_ISSUANCE` of C;
+  - a `TX_STOCK_TRANSFER`, `TX_STOCK_CANCELLATION`, `TX_STOCK_REPURCHASE`, `TX_STOCK_CONVERSION`,
+    `TX_STOCK_REISSUANCE`, `TX_STOCK_CONSOLIDATION` or `TX_VESTING_ACCELERATION` whose source
+    security's origin issuance is in C;
+  - a `TX_STOCK_HOLD` of type `REGISTER_SETTLEMENT` whose security's origin issuance is in C;
+
+  and whose split claim, `encodeFields [object_id, split_id]`, is in neither the `split_scaled` nor
+  the `split_stated` namespace: its claim hash (`test-vectors/v35.json`, `claim_hashes`) is in no
+  active `OcfIdShard` of the cap table. A record created in the same write as S cannot be settled
+  there; settle it in a later write.
+
+- **Unrestated valuations.** The `VALUATION` records of C created before S's record and dated on or
+  after Ds. No settlement converts a price per share, so restate each by hand: `RestateEdit` with
+  the price divided by S's ratio (an edit writes a new record, which leaves the list), or
+  `RestateDelete`. The freeze does not stop a valuation being written in the window; one written
+  after S's record is in the units its writer chose.
+
+- **Stale states.** The active `StockSecurity` contracts of C whose `split_epoch` is less than the
+  number of C's splits dated on or before their `last_event_date`.
+
+The register fails closed without it: a state left stale aborts at its next event. A record left
+unsettled is not caught on the ledger and stays in pre-split units.
+
 ## Install and use the package
 
 ```bash

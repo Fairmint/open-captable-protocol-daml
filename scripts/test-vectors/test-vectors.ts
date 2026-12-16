@@ -37,10 +37,18 @@ interface FloorVector {
   result: string;
 }
 
+interface DivRatioVector {
+  numerator: string;
+  denominator: string;
+  price: string;
+  result: string;
+}
+
 interface Vectors {
   derived_ids: DerivedIdVector[];
   claim_hashes: ClaimHashVector[];
   floor_mul_div: FloorVector[];
+  div_ratio_half_even: DivRatioVector[];
 }
 
 const ROOT = path.resolve(__dirname, '..', '..');
@@ -65,6 +73,10 @@ const NAMESPACES: Record<string, string> = {
   hold_history: 'IdNamespaceHoldHistory',
   hold_history_end: 'IdNamespaceHoldHistoryEnd',
   settlement_history: 'IdNamespaceSettlementHistory',
+  class_settlement_history: 'IdNamespaceClassSettlementHistory',
+  split_scaled: 'IdNamespaceSplitScaled',
+  split_stated: 'IdNamespaceSplitStated',
+  split_offset: 'IdNamespaceSplitOffset',
 };
 
 /** Per field: its UTF-8 byte length in decimal, ":", then the field. */
@@ -80,15 +92,18 @@ export function hashBits(hash: string): string {
   return [...hash].map((c) => parseInt(c, 16).toString(2).padStart(4, '0')).join('');
 }
 
-/** A non-negative decimal string at scale 10 → integer units of 10^-10. */
+/** A decimal string at scale 10 → integer units of 10^-10, keeping its sign. */
 export function toUnits(decimal: string): bigint {
-  const [whole, fraction = ''] = decimal.split('.');
+  const negative = decimal.startsWith('-');
+  const [whole, fraction = ''] = (negative ? decimal.slice(1) : decimal).split('.');
   if (fraction.length > 10) throw new Error(`${decimal} has more than 10 decimal places`);
-  return BigInt(whole) * SCALE + BigInt(fraction.padEnd(10, '0'));
+  const units = BigInt(whole) * SCALE + BigInt(fraction.padEnd(10, '0'));
+  return negative ? -units : units;
 }
 
 /** Integer units → the text Daml's `show` gives a Decimal: at least one fractional digit. */
 export function showDecimal(units: bigint): string {
+  if (units < 0n) return `-${showDecimal(-units)}`;
   const whole = units / SCALE;
   const fraction = (units % SCALE).toString().padStart(10, '0').replace(/0+$/, '');
   return `${whole}.${fraction === '' ? '0' : fraction}`;
@@ -96,7 +111,26 @@ export function showDecimal(units: bigint): string {
 
 /** Floor(x × a / b) at scale 10, exactly. */
 export function floorMulDiv(x: string, a: string, b: string): string {
-  return showDecimal((toUnits(x) * toUnits(a)) / toUnits(b));
+  const [xu, au, bu] = [toUnits(x), toUnits(a), toUnits(b)];
+  // BigInt division truncates toward zero, which is the floor only for non-negative operands; the
+  // ledger refuses the others.
+  if (xu < 0n || au < 0n) throw new Error('floorMulDiv: negative operand');
+  if (bu <= 0n) throw new Error('floorMulDiv: non-positive divisor');
+  return showDecimal((xu * au) / bu);
+}
+
+/** A per-share price in a split's units: price × denominator / numerator at scale 10, rounded half-even, exactly. */
+export function divRatioHalfEven(numerator: string, denominator: string, price: string): string {
+  const [p, n, d] = [toUnits(price), toUnits(numerator), toUnits(denominator)];
+  if (n <= 0n || d <= 0n) throw new Error('divRatioHalfEven: non-positive ratio');
+  // As the ledger: half-even on the magnitude, so a negative price is the negation of its opposite.
+  if (p < 0n) return showDecimal(-toUnits(divRatioHalfEven(numerator, denominator, showDecimal(-p))));
+  const num = p * d;
+  const den = n;
+  let q = num / den;
+  const twiceRest = 2n * (num - q * den);
+  if (twiceRest > den || (twiceRest === den && q % 2n === 1n)) q += 1n;
+  return showDecimal(q);
 }
 
 function check(vectors: Vectors): string[] {
@@ -125,6 +159,11 @@ function check(vectors: Vectors): string[] {
     const result = floorMulDiv(v.x, v.a, v.b);
     if (result !== v.result) errors.push(`floorMulDiv(${v.x}, ${v.a}, ${v.b}): ${result} != ${v.result}`);
   }
+  for (const v of vectors.div_ratio_half_even) {
+    const result = divRatioHalfEven(v.numerator, v.denominator, v.price);
+    if (result !== v.result)
+      errors.push(`divRatioHalfEven(${v.numerator}/${v.denominator}, ${v.price}): ${result} != ${v.result}`);
+  }
   return errors;
 }
 
@@ -133,7 +172,8 @@ function damlText(text: string): string {
 }
 
 function damlDecimal(decimal: string): string {
-  return showDecimal(toUnits(decimal));
+  const text = showDecimal(toUnits(decimal));
+  return text.startsWith('-') ? `(${text})` : text;
 }
 
 export function renderDaml(vectors: Vectors): string {
@@ -152,8 +192,12 @@ export function renderDaml(vectors: Vectors): string {
   const floors = vectors.floor_mul_div.map(
     (v) => `  floorMulDiv ${damlDecimal(v.x)} ${damlDecimal(v.a)} ${damlDecimal(v.b)} === ${damlDecimal(v.result)}`
   );
+  const divs = vectors.div_ratio_half_even.map(
+    (v) =>
+      `  divRatioHalfEven (OcfRatio with numerator = ${damlDecimal(v.numerator)}; denominator = ${damlDecimal(v.denominator)}) ${damlDecimal(v.price)} === ${damlDecimal(v.result)}`
+  );
   return [
-    '-- Shared test vectors (test-vectors/v35.json): the derived-ID encoding, claim hashes and the shared floor function, as the SDK and apiv2 must reproduce them.',
+    '-- Shared test vectors (test-vectors/v35.json): the derived-ID encoding, claim hashes, the shared floor function and split price division, as the SDK and apiv2 must reproduce them.',
     '-- Generated by scripts/test-vectors/test-vectors.ts --write; do not edit by hand.',
     'module OpenCapTable.TestVectors where',
     '',
@@ -162,8 +206,9 @@ export function renderDaml(vectors: Vectors): string {
     'import Daml.Script',
     '',
     'import Fairmint.OpenCapTable.Ids',
-    'import Fairmint.OpenCapTable.Numeric (floorMulDiv)',
+    'import Fairmint.OpenCapTable.Numeric (divRatioHalfEven, floorMulDiv)',
     'import Fairmint.OpenCapTable.Types.Core (Context(..))',
+    'import Fairmint.OpenCapTable.Types.Stock (OcfRatio(..))',
     '',
     'contextFor : Party -> Party -> Party -> Text -> Context',
     'contextFor i s t c = Context with cap_table_id = c; issuer = i; system_operator = s; transfer_agent = t',
@@ -185,6 +230,11 @@ export function renderDaml(vectors: Vectors): string {
     'test_vectors_floor : Script ()',
     'test_vectors_floor = do',
     ...floors,
+    '  pure ()',
+    '',
+    'test_vectors_div_ratio_half_even : Script ()',
+    'test_vectors_div_ratio_half_even = do',
+    ...divs,
     '  pure ()',
     '',
   ].join('\n');
@@ -209,8 +259,9 @@ function main(): void {
     );
   }
   console.log(
-    `✓ ${vectors.derived_ids.length} derived IDs, ${vectors.claim_hashes.length} claim hashes and ` +
-      `${vectors.floor_mul_div.length} floor cases recompute, and TestVectors.daml matches the JSON`
+    `✓ ${vectors.derived_ids.length} derived IDs, ${vectors.claim_hashes.length} claim hashes, ` +
+      `${vectors.floor_mul_div.length} floor cases and ${vectors.div_ratio_half_even.length} price divisions recompute, ` +
+      'and TestVectors.daml matches the JSON'
   );
 }
 

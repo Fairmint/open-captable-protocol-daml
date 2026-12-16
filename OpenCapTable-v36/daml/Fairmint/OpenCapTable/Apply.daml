@@ -7,7 +7,7 @@ module Fairmint.OpenCapTable.Apply
 
 import DA.Action (foldlA, unless, when)
 import DA.Foldable (forA_)
-import DA.List (dedup, head, last)
+import DA.List (dedup, head)
 import DA.Optional (fromOptional, optionalToList)
 import Fairmint.OpenCapTable.Types.ObjectType (OcfObjectType(..))
 import Fairmint.OpenCapTable.Book
@@ -35,7 +35,7 @@ data ApplyOperation
     -- (which create their epoch), splits (recorded on a frozen epoch), stock acceptances and
     -- retractions, and vesting records (an event on the security's state when the write holds
     -- one, otherwise a record on a warrant, a grant or, for a start, an event, an acceleration or
-    -- an acceptance, a stock lot a record in the write shows ended).
+    -- an acceptance, a stock lot a record in the write shows ended, whose class is not frozen).
     ApplyRecord OcfRecordData
   | ApplyStockTransfer with
       transfer : StockTransferOcfData
@@ -129,7 +129,7 @@ applyRecord b d = case d of
   OcfRecordDataStockIssuance iss -> applyPrimaryIssuance b iss
   OcfRecordDataStockClass cls -> do
     b' <- writeStatelessRecord d [] b
-    addEpoch (StockClassEpoch with context = b.context; stock_class_id = cls.id; frozen = False; splits = []; settlement_holds_through = None) b'
+    addEpoch (StockClassEpoch with context = b.context; stock_class_id = cls.id; frozen = False; splits = []; split_window = None) b'
   OcfRecordDataStockClassSplit sp -> applySplitRecord b sp
   -- An acceptance carries no quantity, so it may be backdated like a vesting record, and it may be
   -- recorded on a lot that has since ended.
@@ -138,7 +138,9 @@ applyRecord b d = case d of
       (s, _) <- beginEvent b x.security_id x.date True
       b' <- writeEventRecord s x.id d b
       replaceState (successorAfter b.context s x.id) b'
-    None -> writeStatelessRecord d [statelessOrEnded "Stock acceptance (no stock state in this write)" [] x.security_id] b
+    None -> do
+      refuseFrozenLot b x.security_id
+      writeStatelessRecord d [statelessOrEnded "Stock acceptance (no stock state in this write)" [] x.security_id] b
   OcfRecordDataStockRetraction x -> do
     (s, _) <- beginTerminalEvent b x.security_id x.date
     requireNoHolds s
@@ -173,7 +175,9 @@ applyRecord b d = case d of
     -- With no state, a record on a warrant, a grant, or a stock lot a record in the write shows
     -- ended, as for vesting starts and events (OCF allows an acceleration on any security). It
     -- changes no vesting: no state remains to accelerate.
-    None -> writeStatelessRecord d [statelessOrEnded "Vesting record (no stock state in this write)" nonStockVestingTargets x.security_id] b
+    None -> do
+      refuseFrozenLot b x.security_id
+      writeStatelessRecord d [statelessOrEnded "Vesting record (no stock state in this write)" nonStockVestingTargets x.security_id] b
   _ -> writeStatelessRecord d [] b
 
 nonStockVestingTargets : [OcfObjectType]
@@ -191,7 +195,23 @@ applyVestingRecord b d id sec date = case lookupState sec b of
     (s, _) <- beginEvent b sec date True
     b' <- writeEventRecord s id d b
     replaceState (successorAfter b.context s id) b'
-  None -> writeStatelessRecord d [statelessOrEnded "Vesting record (no stock state in this write)" nonStockVestingTargets sec] b
+  None -> do
+    refuseFrozenLot b sec
+    writeStatelessRecord d [statelessOrEnded "Vesting record (no stock state in this write)" nonStockVestingTargets sec] b
+
+-- A record on a stock lot with no state in the write is on one that has ended (the requirement
+-- `statelessOrEnded` queues). While the lot's class is frozen for a split nothing else of it is
+-- written: a record written in the window is in post-split units, and the window's settlements
+-- would scale it again. The lot's issuance is among the inputs (the requirement needs it), and its
+-- class's epoch must be too. An issuance a later operation of this write creates is in a class that
+-- is not frozen, since a freeze comes before any change to a state of its class.
+refuseFrozenLot : Book -> Text -> Update ()
+refuseFrozenLot b sec = case lookupSecurity sec b of
+  Some (OcfRecordDataStockIssuance iss) -> do
+    e <- requireEpoch iss.stock_class_id b
+    when e.frozen
+      (abort ("stock class " <> iss.stock_class_id <> " is frozen for a split, so no record is written on its lot " <> sec))
+  _ -> pure ()
 
 applyPrimaryIssuance : Book -> StockIssuanceOcfData -> Update Book
 applyPrimaryIssuance b0 iss = do
@@ -201,29 +221,26 @@ applyPrimaryIssuance b0 iss = do
   b1 <- writeStatelessRecord d [] b0
   addState (stateForIssuance b1 e iss.date iss) b1
 
--- A split touches no stock state: it is recorded on its class's frozen epoch, dated after the
--- class's latest split, and each state applies it at its next event.
--- A register-ordering necessity, not an OCF rule (OCF allows two splits of a class on one date): a
--- state's split epoch counts the class's splits dated on or before its last event, so a second split
--- on a date some state has already counted one on could not be told apart from a split it has not
--- seen, and the register cannot know whether an event on that date came before or after it. The
--- writer records two same-day splits as one split of their combined ratio. A split dated on or
--- before a state's last event leaves that state's epoch stale on purpose: whether its quantity was
--- written before or after the split is ambiguous, so its next event fails closed until a
--- restatement states it in the split's units (`applySplits`).
+-- A split touches no stock state, and may take any date. It is recorded on its class's frozen
+-- epoch, inserted in date order after the splits of its date, and opens a split window that the
+-- class's unfreeze closes: records and states of its class written before it, dated on or after
+-- it, have their units settled in the window (`SplitUnits*` corrections) before the class
+-- unfreezes. Each other state applies it at its next event. A state the window leaves stale fails
+-- closed at its next event (`applySplits`) until it is settled or restated.
 applySplitRecord : Book -> StockClassSplitOcfData -> Update Book
 applySplitRecord b0 sp = do
   e <- requireEpoch sp.stock_class_id b0
   unless e.frozen (abort ("stock class " <> sp.stock_class_id <> " must be frozen to record a split"))
+  forA_ e.split_window \w -> abort ("stock class " <> sp.stock_class_id <> " has split " <> w.split_id
+    <> "'s window open; unfreeze the class before recording another split")
   when (length e.splits >= maxSplitsPerClass)
     (abort ("stock class " <> sp.stock_class_id <> " already has " <> show maxSplitsPerClass <> " splits"))
-  unless (null e.splits || sp.date > (last e.splits).date)
-    (abort ("split " <> sp.id <> " must be dated after the class's latest recorded split"))
-  forA_ e.settlement_holds_through \h -> when (sp.date <= h)
-    (abort ("split " <> sp.id <> " is dated on or before a settlement hold event of stock class "
-      <> sp.stock_class_id <> " (dated " <> show h <> "), whose hold records are never restated"))
   b1 <- writeStatelessRecord (OcfRecordDataStockClassSplit sp) [] b0
-  replaceEpoch (e with splits = e.splits <> [RecordedSplit with split_id = sp.id; date = sp.date; ratio = sp.split_ratio]) b1
+  let new = RecordedSplit with
+        split_id = sp.id; date = sp.date; ratio = sp.split_ratio
+        recorded = 1 + foldl (\m x -> max m x.recorded) 0 e.splits
+      (before, after) = span (\x -> x.date <= sp.date) e.splits
+  replaceEpoch (e with splits = before <> [new] <> after; split_window = Some (SplitWindow with split_id = sp.id; converted = False)) b1
 
 applySnapshot : Book -> Text -> Date -> Decimal -> Update Book
 applySnapshot b sec asOf vested = do

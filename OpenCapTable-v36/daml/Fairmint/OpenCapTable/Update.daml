@@ -10,7 +10,10 @@ import DA.Optional (isNone)
 import Fairmint.OpenCapTable.Apply (ApplyOperation, applyOperation)
 import Fairmint.OpenCapTable.Book
 import Fairmint.OpenCapTable.Events (checkRequirements)
+import Fairmint.OpenCapTable.Ids (IdNamespace(..))
+import Fairmint.OpenCapTable.OcfRecords (OcfRecordData(..))
 import Fairmint.OpenCapTable.Restate (Progress(..), RestateOperation, resolvePending, restateOne, startProgress)
+import Fairmint.OpenCapTable.State (splitsWithout)
 import Fairmint.OpenCapTable.Types.Core (Context)
 
 -- | One operation of a `CapTable_Update`. The operations run in order on one working set, so a
@@ -26,8 +29,14 @@ data UpdateOperation
     -- unfreezes. Splits come before every stock state change in an update: a state applies a split
     -- at its next event, by date, so an event written ahead of the split record would miss it.
     UpdateFreezeClass Text
-  | -- | Unfreezes a stock class after its split is recorded.
+  | -- | Unfreezes a stock class after its split is recorded, closing the split's window. The SDK
+    -- sends it only once every record and state the split leaves in pre-split units is settled.
     UpdateUnfreezeClass Text
+  | -- | Withdraws the split whose window is open on a stock class (by ID) while no record's units
+    -- have been settled for it: the split leaves the epoch, its record is deleted and its object ID
+    -- released, and the class stays frozen. Exact, as no state has applied the split: the class
+    -- has been frozen since it was recorded. The only way a split record is removed.
+    UpdateWithdrawSplit Text
   deriving (Eq, Show)
 
 -- | Runs every operation on the book the inputs load, checks the references and the whole-write
@@ -64,6 +73,23 @@ updateOne p op = case op of
       UpdateUnfreezeClass cls -> do
         e <- requireEpoch cls b0
         unless e.frozen (abort ("stock class " <> cls <> " is not frozen"))
-        replaceEpoch (e with frozen = False) b0
+        replaceEpoch (e with frozen = False; split_window = None) b0
+      UpdateWithdrawSplit cls -> withdrawSplit cls b0
       UpdateCorrect _ -> pure b0
     pure p with book = b; deleted = Map.empty; pending = []
+
+withdrawSplit : Text -> Book -> Update Book
+withdrawSplit cls b0 = do
+  e <- requireEpoch cls b0
+  w <- case e.split_window of
+    None -> abort ("stock class " <> cls <> " has no split window to withdraw")
+    Some w -> pure w
+  when w.converted
+    (abort ("split " <> w.split_id <> "'s window has settled units; it can no longer be withdrawn"))
+  entry <- requireRecord w.split_id b0
+  case entry.ocf_data of
+    OcfRecordDataStockClassSplit sp | sp.stock_class_id == cls -> pure ()
+    _ -> abort ("record " <> w.split_id <> " is not a split of stock class " <> cls)
+  b1 <- replaceEpoch (e with splits = splitsWithout w.split_id e.splits; split_window = None) b0
+  b2 <- removeRecord w.split_id b1
+  releaseId IdNamespaceObject w.split_id b2
