@@ -56,8 +56,10 @@ unfreezes.
 ### Writer procedure for a split S of class C, dated Ds
 
 1. Use one `CapTable_Update` where it fits: `UpdateFreezeClass`, the split, the settlements, then
-   `UpdateUnfreezeClass`. A settlement that aborts then leaves no split behind. Otherwise write the
-   freeze and the split first, the settlements in later writes, and the unfreeze last.
+   `UpdateUnfreezeClass`. A settlement that aborts then leaves no split behind. Nothing of C goes
+   before the freeze in that update: the register refuses a stock state change or an acceleration on
+   a lot of C ahead of it. Otherwise write the freeze and the split first, the settlements in later
+   writes, and the unfreeze last.
 2. Before the first settlement commits, check that every settlement can run. Each of these aborts,
    and nothing settles or corrects the record while C is frozen: withdraw the split and unfreeze C,
    then restate it by hand:
@@ -105,8 +107,8 @@ unfreezes.
 C is frozen from S's record to the unfreeze, so the check is exact. Refuse to unfreeze unless all
 three lists are empty:
 
-- **Unsettled records.** The OCF records of C created before S's record (earlier in the same
-  transaction included) and dated on or after Ds that are:
+- **Unsettled records.** The OCF records of C created before S's record and dated on or after Ds
+  that are:
   - a `TX_STOCK_ISSUANCE` of C;
   - a `TX_STOCK_TRANSFER`, `TX_STOCK_CANCELLATION`, `TX_STOCK_REPURCHASE`, `TX_STOCK_CONVERSION`,
     `TX_STOCK_REISSUANCE`, `TX_STOCK_CONSOLIDATION` or `TX_VESTING_ACCELERATION` whose source
@@ -115,8 +117,8 @@ three lists are empty:
 
   and whose split claim, `encodeFields [object_id, split_id]`, is in neither the `split_scaled` nor
   the `split_stated` namespace: its claim hash (`test-vectors/v35.json`, `claim_hashes`) is in no
-  active `OcfIdShard` of the cap table. A record created in the same write as S cannot be settled
-  there; settle it in a later write.
+  active `OcfIdShard` of the cap table. None is created earlier in S's own write: the freeze refuses
+  to follow one in its update.
 
 - **Unrestated valuations.** The `VALUATION` records of C created before S's record and dated on or
   after Ds. No settlement converts a price per share, so restate each by hand: `RestateEdit` with
