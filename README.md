@@ -90,7 +90,10 @@ unfreezes.
       first source's state when it ran, from which the register rederives the ID);
    2. events: `SplitUnitsEvent` in creation order, so each output is settled before it is used as an
       origin. An event dated before Ds stays as written; give it when it has an output in C dated on
-      or after Ds, which is scaled;
+      or after Ds, which is scaled. A whole event may name a balance security it did not write; the
+      register marked it when written (`unwritten_balance`, keyed by the event's object ID), its
+      settlement leaves that security out, and an existing one settles on its own as a root. Give
+      the shard covering the mark of every event that names a balance;
    3. closed settlement holds: `SplitUnitsHold`;
    4. live states: `SplitUnitsState`, which settles their open holds dated on or after Ds with them.
       It names the split the state is missing: the latest recorded (`recorded` on the epoch) of C's

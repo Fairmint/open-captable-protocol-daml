@@ -5,6 +5,7 @@ import DA.Assert ((===))
 import DA.Foldable (forA_)
 import qualified DA.Date as D
 import DA.List (dedup)
+import qualified DA.Set as Set
 import qualified DA.Text as T
 import DA.Optional (fromSome, optionalToList)
 import Daml.Script
@@ -901,6 +902,77 @@ test_split_units_outputs_after_an_event_before_the_split = do
         split_id = "SPLIT-2"; record_id = "TR-2"; origin_issuance_ids = ["ISS-S-A2"]; origin_offsets = [0.0]
         output_issuance_ids = ["ISS-S-T3", "ISS-S-T4"]) ]
 
+-- A whole event may name a balance security it did not write, which OCF does not resolve. The
+-- register marks the event, so its settlement takes no such security for an output: one that
+-- exists settles on its own, before or after the event, and one that does not is no obstacle.
+test_split_units_named_balance_the_event_did_not_write : Script ()
+test_split_units_named_balance_the_event_did_not_write = do
+  let wholeCancel bal = StockCancellationOcfData with
+        id = "CAN-W"; date = later; quantity = 600.0; reason_text = "x"; security_id = "S-A1"
+        comments = []; balance_security_id = Some bal
+      namedBook bal = do
+        env <- standardBook
+        _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-P" "SH-B" "CLS-A" 100.0 later)]
+        _ <- applyOps env [ApplyStockCancellation with cancellation = wholeCancel bal; balance = None]
+        marked env "CAN-W" >>= (=== True)
+        openSplit env 2.0 1.0 splitDate
+        pure env
+      settledAlone env = do
+        (.quantity) <$> issuanceData env "ISS-S-P" >>= (=== 100.0)
+        (.quantity) <$> stateOf env "S-P" >>= (=== 100.0)
+        transfer <- recordDataOf env "CAN-W"
+        case transfer of
+          OcfRecordDataStockCancellation x -> x.quantity === 1200.0
+          _ -> fail "CAN-W is not a cancellation"
+  -- The named security settled first, as the primary issuance it is.
+  env <- namedBook "S-P"
+  _ <- restateOps env [unitsIssuance "ISS-S-P" SplitStated, unitsState "S-P" 0.0]
+  restateOpsFails env "outputs in stock class CLS-A are []" [unitsEvent "CAN-W" [("ISS-S-A1", 0.0)] ["ISS-S-P"]]
+  _ <- restateOps env [unitsEvent "CAN-W" [("ISS-S-A1", 0.0)] []]
+  settledAlone env
+  closeSplit env
+  -- The event settled first leaves the named security out of its lineage.
+  env <- namedBook "S-P"
+  _ <- restateOps env [unitsEvent "CAN-W" [("ISS-S-A1", 0.0)] []]
+  restateOpsFails env "stock issuance ISS-S-P was not written by record CAN-W"
+    [SplitUnitsIssuance SplitUnitsIssuanceOp with
+      split_id = sid; issuance_id = "ISS-S-P"; mode = SplitStated
+      written_by = Some SplitUnitsWriter with record_id = "CAN-W"; source_seq = 0]
+  _ <- restateOps env [unitsIssuance "ISS-S-P" SplitStated, unitsState "S-P" 0.0]
+  settledAlone env
+  closeSplit env
+  -- A named security that does not exist.
+  env <- namedBook "S-GHOST"
+  _ <- restateOps env [unitsEvent "CAN-W" [("ISS-S-A1", 0.0)] []]
+  closeSplit env
+
+-- Deleting a marked event releases its mark, so a record written again under its ID with a
+-- balance has that balance settled as its output.
+test_split_units_deleted_event_releases_its_mark : Script ()
+test_split_units_deleted_event_releases_its_mark = do
+  env <- standardBook
+  ended <- stateOf env "S-A1"
+  let cancel = StockCancellationOcfData with
+        id = "CAN-W"; date = later; quantity = 600.0; reason_text = "x"; security_id = "S-A1"
+        comments = []; balance_security_id = Some "S-P"
+  _ <- applyOps env [ApplyStockCancellation with cancellation = cancel; balance = None]
+  marked env "CAN-W" >>= (=== True)
+  _ <- restateOps env [RestateDelete "CAN-W", RestateSetState (restatementOf ended) with seq = Some (ended.seq + 1)]
+  marked env "CAN-W" >>= (=== False)
+  _ <- applyOps env [ApplyStockCancellation with
+    cancellation = cancel with quantity = 500.0
+    balance = Some (issuance "S-P" "SH-A" "CLS-A" 100.0 later)]
+  marked env "CAN-W" >>= (=== False)
+  withSplit env 2.0 1.0 splitDate [unitsEvent "CAN-W" [("ISS-S-A1", 0.0)] ["ISS-S-P"], unitsState "S-P" 500.0]
+  (.quantity) <$> issuanceData env "ISS-S-P" >>= (=== 200.0)
+
+-- Whether a stock event carries the unwritten balance mark.
+marked : Env -> Text -> Script Bool
+marked env eventId = do
+  shards <- shardsOf env
+  let h = claimHash IdNamespaceUnwrittenBalance eventId
+  pure (any (\(_, sh) -> Set.member h sh.claimed) shards)
+
 -- An output dated before the split of an event in a stated lineage holds post-split shares that
 -- OCF would split again: refused.
 test_split_units_stated_output_before_the_split : Script ()
@@ -1263,7 +1335,8 @@ test_split_units_minimal_inputs = do
         updateWith env inputs [UpdateCorrect op]
   _ <- write [] (claimsOf "ISS-S-N" <> [offsetOf "ISS-S-N" 0.0]) ["ISS-S-N"] (unitsIssuance "ISS-S-N" SplitScaled)
   _ <- write []
-    (claimsOf "TR-1" <> claimsOf "ISS-S-T1" <> claimsOf "ISS-S-T2" <> [offsetOf "ISS-S-T1" 0.0, offsetOf "ISS-S-T2" 100.0])
+    (claimsOf "TR-1" <> claimsOf "ISS-S-T1" <> claimsOf "ISS-S-T2" <> [offsetOf "ISS-S-T1" 0.0, offsetOf "ISS-S-T2" 100.0]
+      <> [(IdNamespaceUnwrittenBalance, "TR-1")])
     ["TR-1", "ISS-S-A1", "ISS-S-T1", "ISS-S-T2"]
     (unitsEvent "TR-1" [("ISS-S-A1", 0.0)] ["ISS-S-T1", "ISS-S-T2"])
   _ <- write [] (claimsOf closed) [closed, "ISS-S-A2"] (unitsHold closed "ISS-S-A2" 0.0)

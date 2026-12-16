@@ -77,6 +77,7 @@ const NAMESPACES: Record<string, string> = {
   split_scaled: 'IdNamespaceSplitScaled',
   split_stated: 'IdNamespaceSplitStated',
   split_offset: 'IdNamespaceSplitOffset',
+  unwritten_balance: 'IdNamespaceUnwrittenBalance',
 };
 
 /** Per field: its UTF-8 byte length in decimal, ":", then the field. */
