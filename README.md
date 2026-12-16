@@ -78,9 +78,14 @@ unfreezes.
    - a cancellation, repurchase or conversion dated before Ds with its balance in C dated on or
      after Ds, under a ratio that is not a whole number (what it took is never scaled, so the
      balance would take a floor remainder above f(balance));
-   - a settlement hold that would exceed what its origin issuance has outstanding with C's splits
-     applied in date order (rule 7), possible only when another split is dated after Ds;
    - a quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div` vectors).
+
+   A settlement hold that would exceed what its origin issuance has outstanding with C's splits
+   applied in date order (rule 7, possible only when another split is dated after Ds) aborts too,
+   but hold records are never restated. For an open hold, withdraw the split, unfreeze C, cancel the
+   hold (`CapTable_CancelHolds`) and place it again in post-split units, then record the split
+   again. For a closed hold, withdraw the split, unfreeze C and correct its origin issuance, or
+   rebuild the book.
 
    If one is found, `UpdateWithdrawSplit C` removes the split, its record and its window (the class
    stays frozen), which works only until a settlement has run. After that the class stays frozen
