@@ -86,8 +86,9 @@ unfreezes.
 3. Settle in this order, oldest record first within each step:
    1. lineage roots: `SplitUnitsIssuance` for each primary issuance of C dated on or after Ds,
       `SplitStated` unless its figures were pre-split, and for each output of an event of another
-      class (`written_by` names that event if the output's ID is derived, with the `seq` of its
-      first source's state when it ran, from which the register rederives the ID);
+      class (`written_by` names that event, with the `seq` of its first source's state when it ran,
+      from which the register rederives a derived ID). The register refuses a root without
+      `written_by` that an event among the inputs wrote;
    2. events: `SplitUnitsEvent` in creation order, so each output is settled before it is used as an
       origin. An event dated before Ds stays as written; give it when it has an output in C dated on
       or after Ds, which is scaled. A whole event may name a balance security it did not write; the

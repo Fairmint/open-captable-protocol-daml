@@ -42,7 +42,7 @@ module Fairmint.OpenCapTable.SplitUnits
 -- `RestateEdit` do not apply, and a settled issuance's quantity falls under a reverse split, by
 -- the exact ratio, once.
 
-import DA.Action (foldlA, unless, void, when)
+import DA.Action (filterA, foldlA, unless, void, when)
 import DA.Foldable (forA_)
 import DA.List (head)
 import qualified DA.Map as Map
@@ -73,8 +73,8 @@ data SplitUnitsIssuanceOp = SplitUnitsIssuanceOp
     split_id : Text
     issuance_id : Text
     mode : SplitMode
-    -- For an issuance under a derived ID: the event record that wrote it, whose source is in
-    -- another class
+    -- For an event's output: the event record that wrote it, whose source is in another class.
+    -- Required under a derived ID, and when the event is among the inputs
     written_by : Optional SplitUnitsWriter
   deriving (Eq, Show)
 
@@ -158,7 +158,13 @@ splitUnitsIssuance (touched, b) op = do
   let ownClassMessage = "stock issuance " <> op.issuance_id <> " was written by an event of its own class; settle it with SplitUnitsEvent"
       ownClass = abort ownClassMessage
   case op.written_by of
-    None -> when (isDerivedForm b.context op.issuance_id) ownClass
+    None -> do
+      when (isDerivedForm b.context op.issuance_id) ownClass
+      -- Without keys the register sees only the events among the inputs, so the writer's SDK
+      -- checks the rest (README, "Completeness check").
+      writers <- filterA (\(rid, entry) -> wroteSecurity iss.security_id rid entry.ocf_data b) (Map.toList b.records)
+      forA_ writers \(rid, _) -> abort ("stock issuance " <> op.issuance_id <> " was written by record " <> rid
+        <> "; settle it with SplitUnitsEvent, or name the record in written_by if its source is in another class")
     Some w -> do
       entry <- requireRecord w.record_id b
       unless (iss.security_id `elem` outputSecurities entry.ocf_data) ownClass
@@ -550,6 +556,22 @@ writtenShape splitId objectId d b = do
     Some _ -> do
       unwritten <- hasUnwrittenBalance objectId b
       pure (if unwritten then ev with balance = None else ev)
+
+-- Whether an event record wrote the security: one of its outputs, unless a balance it named but
+-- did not write. The mark is read only for such a balance.
+wroteSecurity : Text -> Text -> OcfRecordData -> Book -> Update Bool
+wroteSecurity sec objectId d b
+  | sec `notElem` outputSecurities d = pure False
+  | sec `elem` resultingSecurities d = pure True
+  | otherwise = not <$> hasUnwrittenBalance objectId b
+
+resultingSecurities : OcfRecordData -> [Text]
+resultingSecurities d = case d of
+  OcfRecordDataStockTransfer x -> x.resulting_security_ids
+  OcfRecordDataStockConversion x -> x.resulting_security_ids
+  OcfRecordDataStockReissuance x -> x.resulting_security_ids
+  OcfRecordDataStockConsolidation x -> [x.resulting_security_id]
+  _ -> []
 
 -- The offset of each output (resulting, then balance) from its lineage root, given the source's:
 -- partitioning legs follow one another from the source's offset, other resulting legs stand on
