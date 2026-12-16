@@ -75,6 +75,9 @@ unfreezes.
    - an event in a scaled lineage with an output in C dated before Ds, under a ratio that is not a
      whole number (that output is read on its own, so the pieces would no longer sum to the scaled
      source);
+   - a cancellation, repurchase or conversion dated before Ds with its balance in C dated on or
+     after Ds, under a ratio that is not a whole number (what it took is never scaled, so the
+     balance would take a floor remainder above f(balance));
    - a settlement hold that would exceed what its origin issuance has outstanding with C's splits
      applied in date order (rule 7), possible only when another split is dated after Ds;
    - a quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div` vectors).
