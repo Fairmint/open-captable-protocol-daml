@@ -42,13 +42,16 @@ rules.
 
 A split may take any date OCF allows: backdated, in the future, on another split's date or before
 it. Recording one on its frozen class opens a split window, closed by `UpdateUnfreezeClass`. While
-it is open nothing else in the class except a valuation is written, and no record of the class is
-corrected (`RestateEdit` and `RestateDelete` refuse its issuances, the records on its securities,
-the events of any class that wrote one of them and its splits while it is frozen, since a correction
-creates the record's contract again), so the records and states written before the split and dated
-on or after it are a closed set. The `SplitUnits*` corrections of `CapTable_Update` settle each of
-them once, under its own ID, by the register's arithmetic (`SplitUnits.daml`). The register cannot
-list records, so the writer (the SDK) checks the set is complete before it unfreezes.
+it is open nothing else in the class that carries a quantity is written, and no such record of the
+class is corrected (`RestateEdit` and `RestateDelete` refuse its issuances, the events and
+accelerations on its securities, the events of any class that wrote one of them and its splits while
+it is frozen, since a correction creates the record's contract again), so the records and states
+written before the split and dated on or after it are a closed set. The exceptions are a valuation
+(restated by hand, below) and acceptances and vesting starts and events, which carry no quantity and
+may be written and corrected in the window. The `SplitUnits*` corrections of `CapTable_Update`
+settle each of them once, under its own ID, by the register's arithmetic (`SplitUnits.daml`). The
+register cannot list records, so the writer (the SDK) checks the set is complete before it
+unfreezes.
 
 ### Writer procedure for a split S of class C, dated Ds
 
