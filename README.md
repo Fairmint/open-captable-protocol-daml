@@ -73,8 +73,8 @@ unfreezes.
    - an event dated on or after Ds in a stated lineage with an output dated before Ds, or one dated
      before Ds in a stated lineage with an output dated on or after Ds;
    - an event in a scaled lineage with an output in C dated before Ds, under a ratio that is not a
-     whole number (that output is read on its own, so the pieces would no longer sum to the scaled
-     source);
+     whole number (that output is read on its own, so the pieces might no longer sum to the scaled
+     source; the register refuses every such event, even one that would conserve);
    - a cancellation, repurchase or conversion dated before Ds with its balance in C dated on or
      after Ds, under a ratio that is not a whole number (what it took is never scaled, so the
      balance would take a floor remainder above f(balance));
