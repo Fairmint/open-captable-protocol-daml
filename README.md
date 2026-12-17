@@ -65,12 +65,14 @@ records, so the writer (the SDK) checks the set is complete before it unfreezes.
    ahead of it, and any record written or corrected ahead of it that carries a quantity of C (an
    issuance of C, or an event or acceleration on a lot of C). As it cannot tell the class of a
    security whose issuance is not in the write, it also refuses any record ahead of it on one, such
-   as an acceleration on a lot created later in the update, or a correction whose issuances are not
-   among the inputs. Otherwise write the freeze and the split first, the settlements in later
-   writes, and the unfreeze last. Each split takes its own window: while one is open the register
-   refuses another split of C, so record consecutive splits in separate freeze and unfreeze cycles.
-   Once a window has settled anything, put the next freeze of C in a later update: the freeze
-   refuses a state or a scaled record the update already wrote, a closed settlement hold's included.
+   as an acceleration on a lot created later in the update, or a correction of an event whose
+   output's issuance a correction deleted (a balance a whole event named but did not write, shown by
+   its mark, is no lot of the event). Otherwise write the freeze and the split first, the
+   settlements in later writes, and the unfreeze last. Each split takes its own window: while one is
+   open the register refuses another split of C, so record consecutive splits in separate freeze and
+   unfreeze cycles. Once a window has settled anything, put the next freeze of C in a later update:
+   the freeze refuses a state or a scaled record the update already wrote, a closed settlement
+   hold's included.
 2. Before the first settlement commits, check that every settlement can run. Each of these aborts,
    and nothing settles or corrects the record while C is frozen: withdraw the split and unfreeze C,
    then restate it by hand:
