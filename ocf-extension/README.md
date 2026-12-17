@@ -62,6 +62,8 @@ written and is void. The register does not yet write the re-placement that follo
 (with `previous_hold_id`); the desk places a new hold. A `REGISTER_SETTLEMENT` hold is void from the
 date of a later split of its class: readers treat it as ended, not as an open hold of zero shares.
 The register keeps a void hold on its security, still blocking terminals there, until the TA cancels
-it. The records say "on hold", never "held shares", because OCF uses "holds" for ownership. Only the
-register's hold choices (`CapTable_PlaceHolds`, `CapTable_CancelHolds`, `CapTable_Settle`) write
-them, always under derived IDs.
+it. The register has no as-of view: once a later split's date has come it may treat a hold as void,
+so a read as of a date before that split can show the hold open, in pre-split units, where the
+register's current state has it void. The records say "on hold", never "held shares", because OCF
+uses "holds" for ownership. Only the register's hold choices (`CapTable_PlaceHolds`,
+`CapTable_CancelHolds`, `CapTable_Settle`) write them, always under derived IDs.
