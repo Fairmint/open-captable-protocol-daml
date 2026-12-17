@@ -100,13 +100,13 @@ unfreezes.
      ID in place of its issuance. An ID the deletion did not release (the lot was consumed, or an
      event derived an ID from it) shows nothing, so a correction of the event stays refused.
 
-   A settlement hold that would exceed what its origin issuance has outstanding with C's splits
-   applied in date order (rule 7, possible only when another split is dated after Ds) aborts too,
-   but hold records are never restated. For an open hold, withdraw the split, unfreeze C and cancel
-   the hold (`CapTable_CancelHolds`); record the split again and settle its window, then, after the
-   unfreeze, place the hold again in post-split units. A hold placed before the split is recorded
-   again would be scaled by it a second time. For a closed hold, withdraw the split, unfreeze C and
-   correct its origin issuance, or rebuild the book.
+   A settlement hold settled out of date order could exceed what its origin issuance has outstanding
+   with C's splits applied in date order (rule 7). That needs the case just above, a later-dated
+   split recorded first with a ratio that floors, so the same abort refuses it first; a rule 7 check
+   backs it up. Hold records are never restated, and cancelling a hold (`CapTable_CancelHolds`)
+   keeps its record, which still settles for S (`SplitUnitsHold`), so cancelling and placing the
+   hold again does not help, open or closed: withdraw S and record it dated on or after that split,
+   or rebuild the book in date order.
 
    Settling a live state whose current open settlement hold is dated before Ds aborts too while Ds
    is after the ledger date (a future-dated split, on a state with an event dated on or after Ds):
