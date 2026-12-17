@@ -108,6 +108,13 @@ unfreezes.
    again would be scaled by it a second time. For a closed hold, withdraw the split, unfreeze C and
    correct its origin issuance, or rebuild the book.
 
+   Settling a live state whose current open settlement hold is dated before Ds aborts too while Ds
+   is after the ledger date (a future-dated split, on a state with an event dated on or after Ds):
+   settling the state voids the hold on the register, and readers void it only from Ds. Withdraw the
+   split and unfreeze C, then cancel the hold before recording the split again, or record it again
+   once Ds has come. If a settlement has already run, C stays frozen until Ds, when the state
+   settles.
+
    If one is found, `UpdateWithdrawSplit C` removes the split, its record and its window (the class
    stays frozen), which works only until a settlement has run. After that the class stays frozen
    until the owner decides: the completeness check takes no exceptions.
@@ -127,9 +134,10 @@ unfreezes.
       settlement leaves that security out, and an existing one settles on its own as a root. Give
       the shard covering the mark of every event that names a balance;
    3. closed settlement holds: `SplitUnitsHold`;
-   4. live states: `SplitUnitsState`, which settles their open holds dated on or after Ds with them.
-      It names the split the state is missing: the latest recorded (`recorded` on the epoch) of C's
-      splits dated on or before its `last_event_date`.
+   4. live states: `SplitUnitsState`, which settles their open holds dated on or after Ds with them
+      and leaves one dated before Ds void (refused for a current one while Ds is after the ledger
+      date). It names the split the state is missing: the latest recorded (`recorded` on the epoch)
+      of C's splits dated on or before its `last_event_date`.
 
    The offsets these take are the ones the register marked when it scaled the origin issuance
    (`split_offset`; 0 for an origin dated before Ds or stated). The first settlement replaces the
