@@ -194,7 +194,9 @@ check, not the register's. Refuse to unfreeze unless all four lists are empty:
   output's offset in the event's partition. That offset is the source's offset plus the legs of C
   before it for a transfer's, a reissuance's or a one-source consolidation's legs (a reissuance's
   legs in another class count for nothing), 0 for legs that stand on their own, and the source's
-  offset plus the quantity taken for a balance.
+  offset plus the quantity taken for a balance: for a transfer's, its legs' current total, since a
+  transfer dated before an earlier split keeps its quantity in the old units while that split scaled
+  its legs.
 
 - **Unrestated valuations.** The `VALUATION` records of C with `effective_date` on or after Ds that
   existed before S's record, keyed by object ID whenever their current contract was created (an edit
