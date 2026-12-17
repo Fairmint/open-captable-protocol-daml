@@ -153,14 +153,24 @@ holdRemedy = "; a hold record is never restated, and cancelling the hold keeps i
 -- only when neither ratio floors, so a split dated before a later-dated split recorded ahead of it
 -- settles nothing that later split reached unless both are whole numbers. Nothing settled can be
 -- put back in date order (a floor does not invert), so the split itself must not stand.
-requireDateOrder : RecordedSplit -> [RecordedSplit] -> Text -> Date -> Update ()
-requireDateOrder sp splits what d =
-  forA_ (filter (\l -> l.date > sp.date && l.date <= d && l.recorded < sp.recorded) splits) \l ->
+--
+-- A per-share price is divided half-even at each split, and those roundings do not commute even
+-- for whole ratios ($1 by 2:1 then 3:1 is 0.1666666667, by 3:1 then 2:1 0.1666666666). The stored
+-- price no longer says which price it was divided from, so a record that carries one (its amount,
+-- given as `price`) is refused out of date order too, unless the amount is zero or either ratio is
+-- 1:1, which divides nothing.
+requireDateOrder : RecordedSplit -> [RecordedSplit] -> Text -> Date -> Optional Decimal -> Update ()
+requireDateOrder sp splits what d price =
+  forA_ (filter (\l -> l.date > sp.date && l.date <= d && l.recorded < sp.recorded) splits) \l -> do
+    let tookAfter = what <> " already took split " <> l.split_id <> ", dated after split " <> sp.split_id
+          <> " and recorded before it, and "
+        remedy = "; before any settlement in the split's window, withdraw the split and unfreeze the class, then record it"
+          <> " dated on or after split " <> l.split_id <> " or rebuild the book in date order;" <> afterOne
+        oneToOne r = r.numerator == r.denominator
     unless (wholeSplit sp && wholeSplit l)
-      (abort (what <> " already took split " <> l.split_id <> ", dated after split " <> sp.split_id
-        <> " and recorded before it, and one of their ratios floors, so settling it would apply them out of date order"
-        <> "; before any settlement in the split's window, withdraw the split and unfreeze the class, then record it"
-        <> " dated on or after split " <> l.split_id <> " or rebuild the book in date order;" <> afterOne))
+      (abort (tookAfter <> "one of their ratios floors, so settling it would apply them out of date order" <> remedy))
+    forA_ price \p -> unless (p == 0.0 || oneToOne sp.ratio || oneToOne l.ratio)
+      (abort (tookAfter <> "its price would be divided out of date order, which rounds it differently" <> remedy))
 
 -- | Marks a record corrected or settled. Each is processed at most once per write, and never one
 -- the write created: a create carries the record's final data.
@@ -306,7 +316,7 @@ splitUnitsEvent (touched, b) op = do
       b2 <- case mode of
         SplitScaled -> do
           e <- requireEpoch cls b1
-          requireDateOrder sp e.splits ("record " <> id) ev.date
+          requireDateOrder sp e.splits ("record " <> id) ev.date (eventPrice d)
           d' <- scaledEvent sp base id d
           case d' of
             Some new -> rewriteRecord id new b1
@@ -365,7 +375,7 @@ splitUnitsState (touched, b) op = do
     SplitScaled -> either abort pure (applyOneAt op.offset sp s)
     SplitStated -> pure s
   (touched', b2, holds) <- foldlA (settleOpenHold mode sp op.offset origin open e s) (touched, b1, []) s.holds
-  when (mode == SplitScaled) (requireDateOrder sp e.splits ("security " <> s.security_id) s.last_event_date)
+  when (mode == SplitScaled) (requireDateOrder sp e.splits ("security " <> s.security_id) s.last_event_date None)
   -- A current settlement hold dated before the split keeps its units and epoch, so bringing the
   -- state current voids it on the register. Readers void it only from the date of a split dated
   -- after it, so that is refused until such a split's date has come, as RestateSetState refuses it.
@@ -504,7 +514,7 @@ settleIssuance mode sp o iss (touched, b) = do
       unless (null iss.share_numbers_issued)
         (abort ("stock issuance " <> iss.id <> " lists share numbers; split " <> sp.split_id <> " cannot rescale them"))
       e <- requireEpoch iss.stock_class_id b
-      requireDateOrder sp e.splits ("stock issuance " <> iss.id) iss.date
+      requireDateOrder sp e.splits ("stock issuance " <> iss.id) iss.date (Some iss.share_price.amount)
       quantity <- scaledQuantity sp iss.id "quantity" o iss.quantity
       vestings <- scaledVestings sp iss.id o iss.vestings
       b' <- rewriteRecord iss.id (OcfRecordDataStockIssuance iss with
@@ -530,7 +540,7 @@ settleHold mode sp o origin splits h (touched, b) = do
         Some q -> pure q
         None -> abort ("hold " <> h.id <> " carries no quantity")
       q' <- scaledQuantity sp h.id "quantity" o q
-      requireDateOrder sp splits ("hold " <> h.id) h.date
+      requireDateOrder sp splits ("hold " <> h.id) h.date None
       let outstanding = foldl (\x s -> scaleByRatio s.ratio x) origin.quantity (splitsDatedIn origin.date h.date splits)
       when (q' > outstanding)
         (abort ("hold " <> h.id <> " settled for split " <> sp.split_id <> " holds " <> show q' <> ", more than the "
@@ -678,6 +688,12 @@ scaledEvent sp o objectId d = case d of
     let q = if x.quantity < 0.0 then negate (scaleByRatio sp.ratio (negate x.quantity)) else scaleByRatio sp.ratio x.quantity
     pure (Some (OcfRecordDataVestingAcceleration x with quantity = q))
   _ -> pure None
+
+-- The per-share price an event's own record carries, which `scaledEvent` divides.
+eventPrice : OcfRecordData -> Optional Decimal
+eventPrice d = case d of
+  OcfRecordDataStockRepurchase x -> Some x.price.amount
+  _ -> None
 
 -- The securities an event record wrote: its resulting securities, then its balance.
 outputSecurities : OcfRecordData -> [Text]
