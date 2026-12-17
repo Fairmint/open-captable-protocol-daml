@@ -100,6 +100,14 @@ unfreezes.
      ID in place of its issuance. An ID the deletion did not release (the lot was consumed, or an
      event derived an ID from it) shows nothing, so a correction of the event stays refused.
 
+   The register does not check that a lineage still sums after a correction. An ended source is not
+   on the ledger to read, so it takes as written an edit of an event's quantity, of its balance's
+   issuance or of a consumed lot's issuance, such as an event edited from partial to whole that
+   keeps the balance it wrote. Settlement scales a lineage as it stands, so check it here too:
+   replaying C's OCF records, each event the settlements take must have taken, with its written
+   balance, exactly its source's quantity when it ran. If one has not, withdraw the split and
+   unfreeze C, correct the book, then record the split again.
+
    A settlement hold settled out of date order could exceed what its origin issuance has outstanding
    with C's splits applied in date order (rule 7). That needs the case just above, a later-dated
    split recorded first with a ratio that floors, so the same abort refuses it first; a rule 7 check
