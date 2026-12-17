@@ -154,6 +154,20 @@ holdRemedy open = case open of
       <> " again and settle its window, then place the hold again in post-split units"
     closedHold = "withdraw the split, unfreeze the class and correct its origin issuance or rebuild the book"
 
+-- Settlement applies a split after the splits a record or state already took, which is recording
+-- order; a state that takes them lazily applies them in date order (`applySplits`). The two agree
+-- only when neither ratio floors, so a split dated before a later-dated split recorded ahead of it
+-- settles nothing that later split reached unless both are whole numbers. Nothing settled can be
+-- put back in date order (a floor does not invert), so the split itself must not stand.
+requireDateOrder : RecordedSplit -> [RecordedSplit] -> Text -> Date -> Update ()
+requireDateOrder sp splits what d =
+  forA_ (filter (\l -> l.date > sp.date && l.date <= d && l.recorded < sp.recorded) splits) \l ->
+    unless (wholeRatio sp && wholeRatio l)
+      (abort (what <> " already took split " <> l.split_id <> ", dated after split " <> sp.split_id
+        <> " and recorded before it, and one of their ratios floors, so settling it would apply them out of date order"
+        <> "; before any settlement in the split's window, withdraw the split and unfreeze the class, then record it"
+        <> " dated on or after split " <> l.split_id <> " or rebuild the book in date order;" <> afterOne))
+
 -- | Marks a record corrected or settled. Each is processed at most once per write, and never one
 -- the write created: a create carries the record's final data.
 touchRecord : Text -> Set.Set Text -> Book -> Update (Set.Set Text)
@@ -285,6 +299,8 @@ splitUnitsEvent (touched, b) op = do
       touched1 <- touchRecord id touched b1
       b2 <- case mode of
         SplitScaled -> do
+          e <- requireEpoch cls b1
+          requireDateOrder sp e.splits ("record " <> id) ev.date
           d' <- scaledEvent sp base id d
           case d' of
             Some new -> rewriteRecord id new b1
@@ -344,6 +360,7 @@ splitUnitsState (touched, b) op = do
     SplitScaled -> either abort pure (applyOneAt op.offset sp s)
     SplitStated -> pure s
   (touched', b2, holds) <- foldlA (settleOpenHold mode sp op.offset origin open e s) (touched, b1, []) s.holds
+  when (mode == SplitScaled) (requireDateOrder sp e.splits ("security " <> s.security_id) s.last_event_date)
   b3 <- replaceState (s1 with
     split_epoch = splitsOnOrBefore e.splits s.last_event_date
     holds = reverse holds) b2
@@ -473,6 +490,8 @@ settleIssuance mode sp o iss (touched, b) = do
     SplitScaled -> do
       unless (null iss.share_numbers_issued)
         (abort ("stock issuance " <> iss.id <> " lists share numbers; split " <> sp.split_id <> " cannot rescale them"))
+      e <- requireEpoch iss.stock_class_id b
+      requireDateOrder sp e.splits ("stock issuance " <> iss.id) iss.date
       quantity <- scaledQuantity sp iss.id "quantity" o iss.quantity
       vestings <- scaledVestings sp iss.id o iss.vestings
       b' <- rewriteRecord iss.id (OcfRecordDataStockIssuance iss with
@@ -500,6 +519,7 @@ settleHold mode sp o origin splits open h (touched, b) = do
       when (q' > outstanding)
         (abort ("hold " <> h.id <> " settled for split " <> sp.split_id <> " holds " <> show q' <> ", more than the "
           <> show outstanding <> " shares its origin issuance has outstanding on " <> show h.date <> holdRemedy open))
+      requireDateOrder sp splits ("hold " <> h.id) h.date
       rewriteRecord h.id (OcfRecordDataStockHold h with quantity = Some q') b
     SplitStated -> pure b
   b2 <- claimSplitUnits mode h.id sp.split_id b1

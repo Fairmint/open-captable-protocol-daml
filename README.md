@@ -84,6 +84,12 @@ checks the set is complete before it unfreezes.
      after Ds, under a ratio that is not a whole number (what it took is never scaled, so the
      balance would take a floor remainder above f(balance));
    - a quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div` vectors);
+   - a scaled record (a settlement hold's included) or state that already took another split of C
+     recorded before S and dated after Ds, on or before the record's date or the state's
+     `last_event_date`, when either ratio is not a whole number: settlement would apply S after that
+     split, while a lot that never moved takes both in date order, and the floors do not commute.
+     The remedy differs: withdraw S and record it dated on or after that split, or rebuild the book
+     in date order;
    - an event with a named output (resulting or balance security) that has no stock issuance, such
      as one a correction deleted after the event was written: the `unwritten_balance` mark is set
      only when the event is written, so its settlement still takes that security as an output.
