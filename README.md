@@ -100,7 +100,8 @@ unfreezes.
       `SplitStated` unless its figures were pre-split, and for each output of an event of another
       class (`written_by` names that event, with the `seq` of its first source's state when it ran,
       from which the register rederives a derived ID). The register refuses a root without
-      `written_by` that an event among the inputs wrote;
+      `written_by` that an event among the inputs wrote, a balance only when the shard covering the
+      event's `unwritten_balance` mark is given too;
    2. events: `SplitUnitsEvent` in creation order, so each output is settled before it is used as an
       origin. An event dated before Ds stays as written; give it when it has an output in C dated on
       or after Ds, which is scaled. A whole event may name a balance security it did not write; the
@@ -122,10 +123,10 @@ unfreezes.
 
 C is frozen from S's record to the unfreeze, so the records to settle are a closed set. The register
 settles each at most once, by its own arithmetic and at the offset its origin was marked with, and
-refuses a root without `written_by` that an event among the settlement's inputs wrote. It cannot
-list records or see an event left out of the inputs, so whether every record was settled, and
-settled through the right route, is the SDK's check. Refuse to unfreeze unless all four lists are
-empty:
+refuses a root without `written_by` that an event among the settlement's inputs wrote (a balance
+only with the shard covering the event's mark). It cannot list records or see an event left out of
+the inputs, so whether every record was settled, and settled through the right route, is the SDK's
+check, not the register's. Refuse to unfreeze unless all four lists are empty:
 
 - **Unsettled records.** The OCF records of C created before S's record and dated on or after Ds
   that are:
@@ -137,17 +138,18 @@ empty:
 
   and whose split claim, `encodeFields [object_id, split_id]`, is in neither the `split_scaled` nor
   the `split_stated` namespace: its claim hash (`test-vectors/v35.json`, `claim_hashes`) is in no
-  active `OcfIdShard` of the cap table. None is created earlier in S's own write: the freeze refuses
-  to follow one in its update.
+  active `OcfIdShard` of the cap table. None is written or corrected earlier in S's own write: the
+  freeze refuses to follow one in its update.
 
 - **Outputs settled off their event.** The issuances of C dated on or after Ds that a stock event
   whose source's origin issuance is in C wrote (a resulting or balance security, not a balance it
   only named), whatever the event's date, and that are not claimed through that event. Through the
-  event means in its lineage's namespace, never as a stated root. In a scaled lineage, which every
-  event dated before Ds is in, that is `split_scaled` with a `split_offset` mark at the output's
-  offset in the event's partition: the source's offset plus the legs before it for a transfer's, a
-  reissuance's or a one-source consolidation's legs, 0 for legs that stand on their own, and the
-  source's offset plus the quantity taken for a balance.
+  event means in its lineage's namespace. In a stated lineage a claim through the event and one as a
+  stated root are the same claim, so either passes. In a scaled lineage, which every event dated
+  before Ds is in, never as a stated root: it is `split_scaled` with a `split_offset` mark at the
+  output's offset in the event's partition. That offset is the source's offset plus the legs before
+  it for a transfer's, a reissuance's or a one-source consolidation's legs, 0 for legs that stand on
+  their own, and the source's offset plus the quantity taken for a balance.
 
 - **Unrestated valuations.** The `VALUATION` records of C with `effective_date` on or after Ds that
   existed before S's record, keyed by object ID whenever their current contract was created (an edit
