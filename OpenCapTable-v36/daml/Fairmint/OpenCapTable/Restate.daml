@@ -10,7 +10,7 @@ module Fairmint.OpenCapTable.Restate
   , unwrittenBalanceOf
   ) where
 
-import DA.Action (filterA, unless, when)
+import DA.Action (filterA, foldlA, unless, when)
 import DA.Foldable (forA_)
 import DA.Map (Map)
 import DA.List (dedup)
@@ -297,7 +297,13 @@ restateOne p op = case op of
         removeEpoch objectId p1.book
       _ -> pure p1.book
     b2 <- removeRecord objectId b1
-    b2' <- if isSome (namedBalanceOf old.ocf_data) then releaseUnwrittenBalance objectId b2 else pure b2
+    -- The securities the event wrote are no longer its outputs, so their issuances leave its
+    -- settlement: release their written output marks, but not that of a balance it only named,
+    -- which another event may have written.
+    onlyNamed <- if isSome (namedBalanceOf old.ocf_data) then hasUnwrittenBalance objectId b2 else pure False
+    let wrote = filter (\sec -> not (onlyNamed && namedBalanceOf old.ocf_data == Some sec)) (dedup (outputSecurities old.ocf_data))
+    b2a <- foldlA (flip releaseWrittenOutput) b2 wrote
+    b2' <- if isSome (namedBalanceOf old.ocf_data) then releaseUnwrittenBalance objectId b2a else pure b2a
     b3 <- releaseId IdNamespaceObject objectId b2'
     -- A stock issuance's security ID waits for the end of the restatement; a warrant's,
     -- convertible's or equity compensation's, which has no state, is released now.
@@ -487,6 +493,14 @@ resolvePending p book pending = case pending of
     when held
       (abort ("security " <> security_id <> " has hold history, so its stock issuance " <> object_id
         <> " is never deleted; its hold records name it"))
+    -- An event that wrote the lot under this writer-chosen issuance ID and stays reads it in its
+    -- split unit settlement, in its source's class (`SplitUnitsEvent`). The mark
+    -- (`markWrittenOutput`) shows such an event exists, so it must be among the inputs, and while
+    -- a class it carries a quantity of is frozen the issuance stays: deleted, the event could not
+    -- settle, and a window that already settled another record could not be withdrawn. The mark
+    -- stays while the event does, even if the security ID is released below, so no other event
+    -- writes that security as its output.
+    keptWriterAllows p book object_id security_id
     -- Without keys the ledger cannot see a state it is not given, so the delete must show the lot
     -- is gone: ended here, or consumed by a record among the inputs or deleted with it. Derived IDs
     -- are unique only while each (security_id, seq) is used once, and a reissue starts at seq 0, so
@@ -516,6 +530,31 @@ resolvePending p book pending = case pending of
             ("deleting stock issuance " <> object_id <> " while record " <> consumerId <> ", which consumed it, stays,")
             consumer.ocf_data
           pure book
+
+-- When a kept stock event wrote the security whose issuance this restatement deletes, checks no
+-- class it carries a quantity of is frozen. A balance a whole event only named is no
+-- lot of it when the shard covering its unwritten balance mark shows so; without that shard the
+-- event is checked too but not taken for the writer, which must then be among the inputs.
+keptWriterAllows : Progress -> Book -> Text -> Text -> Update ()
+keptWriterAllows p book objectId sec = do
+  written <- hasWrittenOutput sec book
+  when written do
+    let candidates = filter (\(_, e) -> sec `elem` outputSecurities e.ocf_data) (Map.toList book.records)
+        onlyNamed d = namedBalanceOf d == Some sec && sec `notElem` consumedSecurities d
+          && length (filter (== sec) (outputSecurities d)) == 1
+        status (wid, e)
+          | not (onlyNamed e.ocf_data) = Some True
+          | otherwise = fmap not (coveredUnwrittenBalance wid book)
+        checked = filter (\c -> status c /= Some False) candidates
+    forA_ checked \(wid, e) ->
+      refuseFrozenClassAs (p with book) wid
+        ("stock issuance " <> objectId <> ", which record " <> wid <> " wrote, is not deleted")
+        ("deleting stock issuance " <> objectId <> " while record " <> wid <> ", which wrote it, stays,")
+        e.ocf_data
+    unless (any (\c -> status c == Some True) candidates)
+      (abort ("stock issuance " <> objectId <> " was written by a stock event that stays; a restatement deletes it only"
+        <> " with that event among its inputs (for an event that named security " <> sec <> " as a balance, with the"
+        <> " shard covering its unwritten balance mark), or deleted with it"))
 
 -- Without keys a state not among the inputs is not seen, so an issuance edit checks only a given
 -- state, and a recreate only a given issuance.
@@ -551,8 +590,8 @@ endedAt sec pending = case pending of
 -- event only named is no lot of the event when the shard covering its unwritten balance mark shows
 -- it, whatever issuance holds that ID. A class this restatement deleted was not frozen (a frozen
 -- class is never deleted), and its epoch is gone. A stock issuance deleted while the record that
--- consumed it stays, or moved to another class while a consolidation that consumed it stays, is
--- checked through that record (`resolvePending`), which reads it.
+-- consumed or wrote it stays, or moved to another class while a consolidation that consumed it
+-- stays, is checked through that record (`resolvePending`), which reads it.
 refuseFrozenClass : Progress -> Text -> OcfRecordData -> Update ()
 refuseFrozenClass p objectId =
   refuseFrozenClassAs p objectId ("record " <> objectId <> " is not corrected") ("a correction of record " <> objectId)
