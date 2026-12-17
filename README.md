@@ -86,6 +86,9 @@ complete before it unfreezes.
    - a cancellation, repurchase or conversion dated before Ds with its balance in C dated on or
      after Ds, under a ratio that is not a whole number (what it took is never scaled, so the
      balance would take a floor remainder above f(balance));
+   - a scaled acceleration dated on or after Ds on a lot that vests by tranches, under a ratio that
+     is not a whole number (the lot's state folds it into its schedule, scaled as one, which could
+     vest 10^-10 more by its date than the scaled issuance tranches and acceleration records);
    - a quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div` vectors);
    - a scaled record (a settlement hold's included) or state that already took another split of C
      recorded before S and dated after Ds, on or before the record's date or the state's
