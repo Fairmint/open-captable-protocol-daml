@@ -66,7 +66,8 @@ unfreezes.
    split first, the settlements in later writes, and the unfreeze last. Each split takes its own
    window: while one is open the register refuses another split of C, so record consecutive splits
    in separate freeze and unfreeze cycles. Once a window has settled anything, put the next freeze
-   of C in a later update: the freeze refuses a state or a scaled record the update already wrote.
+   of C in a later update: the freeze refuses a state or a scaled record the update already wrote, a
+   closed settlement hold's included.
 2. Before the first settlement commits, check that every settlement can run. Each of these aborts,
    and nothing settles or corrects the record while C is frozen: withdraw the split and unfreeze C,
    then restate it by hand:
