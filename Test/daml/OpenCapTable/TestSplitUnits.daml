@@ -14,11 +14,11 @@ import Fairmint.OpenCapTable.Apply hiding (applyOperation)
 import Fairmint.OpenCapTable.Book (BookInputs(..), splitClaim, splitOffsetId)
 import Fairmint.OpenCapTable.Holds hiding (placeHolds, cancelHolds, settle)
 import Fairmint.OpenCapTable.Ids
-import Fairmint.OpenCapTable.Numeric (divRatioHalfEven, scaleByRatio, wholeRatio)
+import Fairmint.OpenCapTable.Numeric (divRatioHalfEven, maxDecimal, scaleByRatio, scaleByRatioWithin, wholeRatio)
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.Restate (RestateOperation(..))
 import Fairmint.OpenCapTable.SplitUnits
-import Fairmint.OpenCapTable.Splits (scaleAt)
+import Fairmint.OpenCapTable.Splits (Outstanding(..), outstandingThrough, scaleAt)
 import Fairmint.OpenCapTable.State
 import Fairmint.OpenCapTable.Update (UpdateOperation(..))
 import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..), OcfRatio(..), OcfShareNumberRange(..))
@@ -1172,6 +1172,37 @@ test_split_units_stated_reissuance_three_large_legs = do
   qs <- mapA (fmap (.quantity) . issuanceData env) ["ISS-S-RQ1", "ISS-S-RQ2", "ISS-S-RQ3"]
   qs === [leg, leg, leg]
   mapA (fmap (.quantity) . stateOf env) ["S-RQ1", "S-RQ2", "S-RQ3"] >>= (=== qs)
+
+-- A drawn hold's cap is its origin's outstanding quantity with the splits applied in date order,
+-- which may exceed a Decimal although every record the split rewrites fits: a 9e27-share origin,
+-- drawn 4.5e27 after a backdated 2:1 split, has 1.8e28 outstanding, and the hold settles to 9e27.
+test_split_units_hold_cap_beyond_a_decimal : Script ()
+test_split_units_hold_cap_beyond_a_decimal = do
+  let half = 4500000000000000000000000000.0
+      splitOf n d = RecordedSplit with split_id = "S"; date = splitDate; ratio = ratioOf n d; recorded = 1
+  -- The cap is exact while it fits, and a lower bound once a step exceeds a Decimal: after a 2:1 and
+  -- a 1:2 split the 9e27 shares are back, but the cap only knows they are at least ⌊max / 2⌋, so a
+  -- hold above that is refused rather than allowed on an unknown cap.
+  outstandingThrough [splitOf 1.0 3.0] 10.0 === OutstandingExactly 3.3333333333
+  outstandingThrough [splitOf 2.0 1.0] maxDecimal === OutstandingAtLeast maxDecimal
+  outstandingThrough [splitOf 2.0 1.0] (2.0 * half) === OutstandingAtLeast maxDecimal
+  outstandingThrough [splitOf 2.0 1.0, splitOf 1.0 2.0] (2.0 * half)
+    === OutstandingAtLeast (scaleByRatio (ratioOf 1.0 2.0) maxDecimal)
+  scaleByRatioWithin (ratioOf 1.0 1.0) maxDecimal === Some maxDecimal
+  scaleByRatioWithin (ratioOf 3.0 2.0) (6666666666666666666666666666.6666666666) === Some 9999999999999999999999999999.9999999999
+  scaleByRatioWithin (ratioOf 3.0 2.0) (6666666666666666666666666666.6666666668) === None
+  env <- standardBook
+  _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-Q" "SH-A" "CLS-A" (2.0 * half) d2024)]
+  onDate holdDay
+  hold <- placeOn env "S-Q" half holdDay
+  onDate drawDay
+  dr <- drawOn env "S-Q" hold half 1.0 drawDay
+  withSplit env 2.0 1.0 splitDate (drawOps dr "ISS-S-Q" 0.0 half)
+  holdQuantity env hold >>= (=== Some (2.0 * half))
+  transferQuantity env dr.transfer >>= (=== 2.0 * half)
+  (.quantity) <$> issuanceData env dr.buyer_issuance >>= (=== 2.0 * half)
+  (.quantity) <$> issuanceData env (fromSome dr.balance_issuance) >>= (=== 2.0 * half)
+  (.quantity) <$> issuanceData env "ISS-S-Q" >>= (=== 2.0 * half)
 
 -- An event's output is settled through its event, never as a root, when the event is among the
 -- inputs: settled as stated, the pre-split 600 would stand as 600 post-split shares.

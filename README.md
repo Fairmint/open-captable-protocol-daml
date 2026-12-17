@@ -128,10 +128,13 @@ writer (the SDK) checks the set is complete before it unfreezes.
    A settlement hold settled out of date order could exceed what its origin issuance has outstanding
    with C's splits applied in date order (rule 7). That needs the case just above, a later-dated
    split recorded first with a ratio that floors, so the same abort refuses it first; a rule 7 check
-   backs it up. Hold records are never restated, and cancelling a hold (`CapTable_CancelHolds`)
-   keeps its record, which still settles for S (`SplitUnitsHold`), so cancelling and placing the
-   hold again does not help, open or closed: withdraw S and record it dated on or after that split,
-   or rebuild the book in date order.
+   backs it up. That outstanding total may exceed a Decimal (an ended 9e27-share origin under 2:1)
+   although every record fits; the check then takes the largest Decimal as a lower bound, carried
+   through any later split, so a hold that fits is not refused for the total's size, and one above
+   the bound is refused rather than allowed on an unknown total. Hold records are never restated,
+   and cancelling a hold (`CapTable_CancelHolds`) keeps its record, which still settles for S
+   (`SplitUnitsHold`), so cancelling and placing the hold again does not help, open or closed:
+   withdraw S and record it dated on or after that split, or rebuild the book in date order.
 
    Settling a live state whose current open settlement hold is dated before Ds aborts too while Ds
    is after the ledger date (a future-dated split, on a state with an event dated on or after Ds):
