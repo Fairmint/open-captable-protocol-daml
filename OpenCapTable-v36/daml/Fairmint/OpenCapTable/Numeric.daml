@@ -14,9 +14,10 @@ import Fairmint.OpenCapTable.Types.Stock (OcfRatio(..))
 -- it, so it never overstates a quantity, and shared test vectors pin it.
 --
 -- It works in units of 10^-10 held as `Numeric 0` integers, where x·a/b = X·A/B units. It splits
--- X = qX·B + rX and computes ⌊rX·A/B⌋ by long multiplication over base-10^9 digits of A, so every
--- intermediate stays below 2·B·10^9. It is exact for any b below 5·10^18 in value, and aborts,
--- failing closed, when x < 0, a < 0 or b <= 0, or when the result itself exceeds a Decimal.
+-- X = qX·B + rX and computes ⌊rX·A/B⌋ by binary long multiplication over the bits of A, reducing
+-- modulo B at every step, so no intermediate exceeds the larger of A, B and the result. It is
+-- exact for every Decimal operand, and aborts, failing closed, when x < 0, a < 0 or b <= 0, or
+-- when the result itself exceeds a Decimal.
 floorMulDiv : Decimal -> Decimal -> Decimal -> Decimal
 floorMulDiv x a b
   | x < 0.0 || a < 0.0 = error "floorMulDiv: negative operand"
@@ -34,8 +35,9 @@ scaleByRatio : OcfRatio -> Decimal -> Decimal
 scaleByRatio r q = floorMulDiv q r.numerator r.denominator
 
 -- | A per-share price in a split's new units: p · denominator / numerator at scale 10, rounded
--- half-even, computed exactly. The total a price times a quantity gives stays the same when the
--- quantity is scaled by the ratio, so a split divides prices and keeps cost bases.
+-- half-even, computed exactly for every Decimal ratio and price, with intermediates bounded as in
+-- `floorMulDiv`. The total a price times a quantity gives stays the same when the quantity is
+-- scaled by the ratio, so a split divides prices and keeps cost bases.
 divRatioHalfEven : OcfRatio -> Decimal -> Decimal
 divRatioHalfEven r p
   | r.numerator <= 0.0 || r.denominator <= 0.0 = error "divRatioHalfEven: non-positive ratio"
@@ -48,8 +50,9 @@ divRatioHalfEven r p
           rp = pUnits - qp * nUnits
           (q, rest) = mulDivFloorRest rp dUnits nUnits
           floored = qp * dUnits + q
-          -- The exact remainder of p · d over n is rest (< n): round up past half, and at half to even.
-          roundUp = 2.0 * rest > nUnits || (2.0 * rest == nUnits && isOdd floored)
+          -- The exact remainder of p · d over n is rest (< n): round up past half, and at half to
+          -- even. It compares rest with n − rest rather than doubling rest, which could overflow.
+          roundUp = rest > nUnits - rest || (rest == nUnits - rest && isOdd floored)
       in fromUnits (if roundUp then floored + 1.0 else floored)
   where
     isOdd n = n - 2.0 * floorDivUnits n 2.0 == 1.0
@@ -66,31 +69,33 @@ toUnits = N.shift
 fromUnits : Numeric 0 -> Decimal
 fromUnits = N.shift
 
--- ⌊r · a / b⌋ and r · a − ⌊r · a / b⌋ · b for 0 <= r < b, a >= 0, by long multiplication over the
--- base-10^9 digits of `a`, most significant first. After each digit, (q, rest) hold ⌊r · p / b⌋
--- and r · p − q · b for the prefix p of `a` read so far, so rest < b and each step's
--- t = rest · 10^9 + r · digit < 2 · b · 10^9.
+-- ⌊r · a / b⌋ and r · a − ⌊r · a / b⌋ · b for 0 <= r < b, a >= 0, by binary long multiplication
+-- over the bits of `a`, most significant first. After each bit, (q, rest) hold ⌊r · p / b⌋ and
+-- r · p − q · b for the prefix p of `a` read so far, so rest < b. Doubling rest and adding r are
+-- done modulo b without forming 2 · rest or rest + r when either would reach b, so every
+-- intermediate stays below b, and q never exceeds the final quotient, which is below a.
 mulDivFloorRest : Numeric 0 -> Numeric 0 -> Numeric 0 -> (Numeric 0, Numeric 0)
-mulDivFloorRest r a b = foldl step (0.0, 0.0) (digitsOf a)
+mulDivFloorRest r a b = foldl step (0.0, 0.0) (bitsOf a [])
   where
-    step (q, rest) digit =
-      let t = rest * digitBase + r * digit
-          qt = floorDivUnits t b
-      in (q * digitBase + qt, t - qt * b)
+    step (q, rest) bit =
+      let (q2, rest2) = addMod (q * 2.0, rest) rest
+      in if bit == 1.0 then addMod (q2, rest2) r else (q2, rest2)
+    -- (q, rest) + x over b, for rest < b and 0 <= x < b.
+    addMod (q, rest) x =
+      if rest >= b - x then (q + 1.0, rest - (b - x)) else (q, rest + x)
 
-digitBase : Numeric 0
-digitBase = 1000000000.0
-
--- The base-10^9 digits of n >= 0, most significant first.
-digitsOf : Numeric 0 -> [Numeric 0]
-digitsOf n
-  | n < digitBase = [n]
+-- The bits of n >= 0, most significant first, prepended to acc.
+bitsOf : Numeric 0 -> [Numeric 0] -> [Numeric 0]
+bitsOf n acc
+  | n == 0.0 = acc
   | otherwise =
-      let high = floorDivUnits n digitBase
-      in digitsOf high <> [n - high * digitBase]
+      let half = floorDivUnits n 2.0
+      in bitsOf half ((n - half * 2.0) :: acc)
 
--- ⌊n / d⌋ for n >= 0 and d > 0. `N.div` rounds half-even, so the result is at most one too high.
+-- ⌊n / d⌋ for n >= 0 and d > 0. `N.div` rounds half-even, so its result r is at most one too
+-- high. The test compares (r − 1) · d with n − d rather than r · d with n, because r · d can
+-- exceed the `Numeric 0` range when n is near its top.
 floorDivUnits : Numeric 0 -> Numeric 0 -> Numeric 0
 floorDivUnits n d =
   let r = N.div @0 n d
-  in if r * d > n then r - 1.0 else r
+  in if (r - 1.0) * d > n - d then r - 1.0 else r
