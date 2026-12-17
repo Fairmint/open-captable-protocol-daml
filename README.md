@@ -57,10 +57,12 @@ unfreezes.
 
 1. Use one `CapTable_Update` where it fits: `UpdateFreezeClass`, the split, the settlements, then
    `UpdateUnfreezeClass`. A settlement that aborts then leaves no split behind. Nothing of C goes
-   before the freeze in that update: the register refuses a stock state change or an acceleration on
-   a lot of C ahead of it. Otherwise write the freeze and the split first, the settlements in later
-   writes, and the unfreeze last. Each split takes its own window: while one is open the register
-   refuses another split of C, so record consecutive splits in separate freeze and unfreeze cycles.
+   before the freeze in that update: the register refuses any stock state change, in any class,
+   ahead of it, and any record written or corrected ahead of it that carries a quantity of C (an
+   issuance of C, or an event or acceleration on a lot of C). Otherwise write the freeze and the
+   split first, the settlements in later writes, and the unfreeze last. Each split takes its own
+   window: while one is open the register refuses another split of C, so record consecutive splits
+   in separate freeze and unfreeze cycles.
 2. Before the first settlement commits, check that every settlement can run. Each of these aborts,
    and nothing settles or corrects the record while C is frozen: withdraw the split and unfreeze C,
    then restate it by hand:
