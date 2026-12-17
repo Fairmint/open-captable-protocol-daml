@@ -92,7 +92,10 @@ checks the set is complete before it unfreezes.
      in date order;
    - an event with a named output (resulting or balance security) that has no stock issuance, such
      as one a correction deleted after the event was written: the `unwritten_balance` mark is set
-     only when the event is written, so its settlement still takes that security as an output.
+     only when the event is written, so its settlement still takes that security as an output. Once
+     C is unfrozen, the event is corrected with the shard covering that output's released security
+     ID in place of its issuance. An ID the deletion did not release (the lot was consumed, or an
+     event derived an ID from it) shows nothing, so a correction of the event stays refused.
 
    A settlement hold that would exceed what its origin issuance has outstanding with C's splits
    applied in date order (rule 7, possible only when another split is dated after Ds) aborts too,
