@@ -97,8 +97,9 @@ complete before it unfreezes.
      Whole ratios commute for quantities but not for per-share prices, which are rounded half-even
      at each split ($1 by 2:1 then 3:1 is 0.1666666667, in date order 0.1666666666), so such a
      record that carries a price (a stock issuance, a repurchase) is refused too unless the price is
-     zero or either ratio is 1:1. The remedy differs: withdraw S and record it dated on or after
-     that split, or rebuild the book in date order;
+     zero, either ratio is 1:1, or both ratios are the same number (two 2:1 splits divide alike in
+     either order). The remedy differs: withdraw S and record it dated on or after that split, or
+     rebuild the book in date order;
    - an event with a named output (resulting or balance security) that has no stock issuance, such
      as one a correction deleted after the event was written: the `unwritten_balance` mark is set
      only when the event is written, so its settlement still takes that security as an output. Once
