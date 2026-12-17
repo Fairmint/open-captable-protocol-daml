@@ -137,7 +137,10 @@ unfreezes.
    4. live states: `SplitUnitsState`, which settles their open holds dated on or after Ds with them
       and leaves one dated before Ds void (refused for a current one while Ds is after the ledger
       date). It names the split the state is missing: the latest recorded (`recorded` on the epoch)
-      of C's splits dated on or before its `last_event_date`.
+      of C's splits dated on or before its `last_event_date`. A state on vesting terms scales the
+      shares accelerated since its snapshot as one total, as for a lot that never moved, while each
+      acceleration record floors on its own, so several can sum up to 10^-10 each below it. The TA's
+      next snapshot counts the state's total; the register refuses one below it.
 
    The offsets these take are the ones the register marked when it scaled the origin issuance
    (`split_offset`; 0 for an origin dated before Ds or stated). The first settlement replaces the
