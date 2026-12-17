@@ -62,12 +62,14 @@ complete before it unfreezes.
    `UpdateUnfreezeClass`. A settlement that aborts then leaves no split behind. Nothing of C goes
    before the freeze in that update: the register refuses any stock state change, in any class,
    ahead of it, and any record written or corrected ahead of it that carries a quantity of C (an
-   issuance of C, or an event or acceleration on a lot of C). Otherwise write the freeze and the
-   split first, the settlements in later writes, and the unfreeze last. Each split takes its own
-   window: while one is open the register refuses another split of C, so record consecutive splits
-   in separate freeze and unfreeze cycles. Once a window has settled anything, put the next freeze
-   of C in a later update: the freeze refuses a state or a scaled record the update already wrote, a
-   closed settlement hold's included.
+   issuance of C, or an event or acceleration on a lot of C). As it cannot tell the class of a
+   security whose issuance is not in the write, it also refuses any record ahead of it on one, such
+   as an acceleration on a lot created later in the update, or a correction whose issuances are not
+   among the inputs. Otherwise write the freeze and the split first, the settlements in later
+   writes, and the unfreeze last. Each split takes its own window: while one is open the register
+   refuses another split of C, so record consecutive splits in separate freeze and unfreeze cycles.
+   Once a window has settled anything, put the next freeze of C in a later update: the freeze
+   refuses a state or a scaled record the update already wrote, a closed settlement hold's included.
 2. Before the first settlement commits, check that every settlement can run. Each of these aborts,
    and nothing settles or corrects the record while C is frozen: withdraw the split and unfreeze C,
    then restate it by hand:
