@@ -48,13 +48,13 @@ accelerations on its securities, the events of any class that wrote one of them 
 it is frozen, since a correction creates the record's contract again; a balance a whole event only
 named, shown by its `unwritten_balance` mark, is no lot of the event even when another issuance
 holds that security ID), so the records and states written before the split and dated on or after it
-are a closed set. The exceptions are a valuation (restated by hand, below) and acceptances and
-vesting starts and events, which carry no quantity: they may be corrected in the window, and written
-there on a lot that has ended or on a grant or warrant. On a live lot of C they change its state,
-which the freeze refuses until the unfreeze. The `SplitUnits*` corrections of `CapTable_Update`
-settle each of them once, under its own ID, by the register's arithmetic (`SplitUnits.daml`). The
-register cannot list records, so the writer (the SDK) checks the set is complete before it
-unfreezes.
+are a closed set. The exceptions are a valuation (restated by hand if its price was pre-split,
+below) and acceptances and vesting starts and events, which carry no quantity: they may be corrected
+in the window, and written there on a lot that has ended or on a grant or warrant. On a live lot of
+C they change its state, which the freeze refuses until the unfreeze. The `SplitUnits*` corrections
+of `CapTable_Update` settle each of them once, under its own ID, by the register's arithmetic
+(`SplitUnits.daml`). The register cannot list records, so the writer (the SDK) checks the set is
+complete before it unfreezes.
 
 ### Writer procedure for a split S of class C, dated Ds
 
@@ -190,9 +190,13 @@ check, not the register's. Refuse to unfreeze unless all four lists are empty:
 
 - **Unrestated valuations.** The `VALUATION` records of C with `effective_date` on or after Ds that
   existed before S's record, keyed by object ID whenever their current contract was created (an edit
-  in the window creates it again), whose current price per share is not their pre-window price
-  divided by S's ratio as the register divides prices (`dividedPrice`, half-even). No settlement
-  converts a price, so restate each by hand: `RestateEdit` with the divided price, or
+  in the window creates it again). As for issuance roots, the writer declares each one's pre-window
+  price stated (already per post-split share, as a valuation written after a split it did not yet
+  see recorded may be) or pre-split: a contract's creation time does not show which shares its price
+  quotes. List each one that is undeclared, stated with a current price per share that is not its
+  pre-window price, or pre-split with a current price that is not its pre-window price divided by
+  S's ratio as the register divides prices (`dividedPrice`, half-even). No settlement converts a
+  price, so restate a pre-split one by hand: `RestateEdit` with the divided price, or
   `RestateDelete`. The SDK reads the pre-window version from the record's history. A valuation first
   written after S's record is in the units its writer chose.
 
