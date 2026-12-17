@@ -172,8 +172,11 @@ writer (the SDK) checks the set is complete before it unfreezes.
       next snapshot counts the state's total; the register refuses one below it.
 
    The offsets these take are the ones the register marked when it scaled the origin issuance
-   (`split_offset`; 0 for an origin dated before Ds or stated). The first settlement replaces the
-   epoch; once it commits, the others only read it and can run in parallel.
+   (`split_offset`; 0 for an origin dated before Ds or stated). Offsets are kept modulo S's ratio
+   denominator, since a piece's scaled quantity reads its offset only modulo it: the register marks
+   the reduced offset and reduces a given one before checking it, so the sum of the pieces before an
+   output is never formed and may exceed a Decimal. The first settlement replaces the epoch; once it
+   commits, the others only read it and can run in parallel.
 
 4. Run the completeness check, then send `UpdateUnfreezeClass C`.
 
@@ -210,7 +213,7 @@ check, not the register's. Refuse to unfreeze unless all four lists are empty:
   legs in another class count for nothing), 0 for legs that stand on their own, and the source's
   offset plus the quantity taken for a balance: for a transfer's, its legs' current total, since a
   transfer dated before an earlier split keeps its quantity in the old units while that split scaled
-  its legs.
+  its legs. Every sum is taken modulo S's ratio denominator, as the register marks it.
 
 - **Unrestated valuations.** The `VALUATION` records of C with `effective_date` on or after Ds that
   existed before S's record, keyed by object ID whenever their current contract was created (an edit

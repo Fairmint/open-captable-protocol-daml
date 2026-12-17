@@ -51,7 +51,7 @@ import qualified DA.Set as Set
 import Fairmint.OpenCapTable.Book
 import Fairmint.OpenCapTable.Events (notAfterLedgerDate)
 import Fairmint.OpenCapTable.Ids (DerivedRole(..), deriveId, isDerivedForm)
-import Fairmint.OpenCapTable.Numeric (divRatioHalfEven, sameWholeRatio, scaleByRatio, wholeRatio)
+import Fairmint.OpenCapTable.Numeric (addOffsetMod, divRatioHalfEven, offsetMod, sameWholeRatio, scaleByRatio, wholeRatio)
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.OCF.StockHold (StockHoldOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
@@ -123,8 +123,9 @@ data SplitUnitsStateOp = SplitUnitsStateOp
   with
     split_id : Text
     security_id : Text
-    -- The offset its origin issuance was scaled at, in pre-split units (`markSplitOffset`); 0 for
-    -- an origin dated before the split or stated
+    -- The offset its origin issuance was scaled at, in pre-split units (`markSplitOffset`), which
+    -- the register reduces modulo the split's denominator; 0 for an origin dated before the split
+    -- or stated
     offset : Decimal
   deriving (Eq, Show)
 
@@ -233,10 +234,11 @@ splitUnitsEvent (touched, b) op = do
   first <- requireStockIssuance (head op.origin_issuance_ids) b
   let cls = first.stock_class_id
   sp <- requireSplit cls op.split_id b
-  modes <- mapA (\(originId, o, sec) -> do
+  settled <- mapA (\(originId, o, sec) -> do
       (origin, m) <- lineageMode cls sp originId sec b
-      requireOffset sp m origin o b
-      pure m) (zip3 op.origin_issuance_ids op.origin_offsets ev.sources)
+      o' <- requireOffset sp m origin o b
+      pure (m, o')) (zip3 op.origin_issuance_ids op.origin_offsets ev.sources)
+  let modes = map fst settled
   mode <- case modes of
     m :: rest | all (== m) rest -> pure m
     _ -> abort ("consolidation " <> id <> " mixes units for split " <> sp.split_id <> byHand)
@@ -256,10 +258,10 @@ splitUnitsEvent (touched, b) op = do
   when (mode == SplitScaled && length ev.sources > 1 && not (null inClass) && not (wholeSplit sp))
     (abort ("consolidation " <> id <> " of several securities cannot keep its sum under split " <> sp.split_id
       <> ", which floors" <> byHand))
-  let base = if mode == SplitScaled then head op.origin_offsets else 0.0
+  let base = if mode == SplitScaled then snd (head settled) else 0.0
       -- A leg in another class (a reissuance may cross classes) leaves the lineage, so it moves
       -- no offset in this one, whatever its order or its own class's splits.
-      offsets = outputOffsets ev base
+      offsets = outputOffsets sp ev base
         (map (\x -> if x.stock_class_id == cls then x.quantity else 0.0) (take (length ev.resulting) outputs))
       -- Each output in the class dated on or after the split takes the event's units, at its
       -- offset in the source's partition. One dated before the split is read pre-split by OCF and
@@ -338,13 +340,13 @@ splitUnitsHold (touched, b) op = do
   sp <- requireSplit cls op.split_id b
   requireOnOrAfter sp op.hold_id h.date
   (_, mode) <- lineageMode cls sp op.origin_issuance_id h.security_id b
-  requireOffset sp mode origin op.origin_offset b
+  o <- requireOffset sp mode origin op.origin_offset b
   e <- requireEpoch cls b
   -- A record and its open hold on the state move together.
   forA_ (lookupState h.security_id b) \s -> when (isSome (findHold op.hold_id s))
     (abort ("hold " <> op.hold_id <> " is open; settle it with SplitUnitsState for security " <> h.security_id))
   b1 <- useWindow cls op.split_id b
-  settleHold mode sp op.origin_offset origin e.splits h (touched, b1)
+  settleHold mode sp o origin e.splits h (touched, b1)
 
 splitUnitsState : (Set.Set Text, Book) -> SplitUnitsStateOp -> Update (Set.Set Text, Book)
 splitUnitsState (touched, b) op = do
@@ -362,7 +364,7 @@ splitUnitsState (touched, b) op = do
     unless (missing.split_id == sp.split_id)
       (abort ("security " <> s.security_id <> " is missing split " <> missing.split_id <> ", not split " <> sp.split_id))
   (origin, mode) <- lineageMode cls sp s.origin_transaction_id s.security_id b
-  requireOffset sp mode origin op.offset b
+  o <- requireOffset sp mode origin op.offset b
   -- In the window, settling a state uses the window like any settlement; after it, a state missed
   -- there is still brought current when nothing it needs is unsettled. Units then move in the
   -- class, so another split's open window can no longer be withdrawn either.
@@ -372,9 +374,9 @@ splitUnitsState (touched, b) op = do
            | otherwise -> useWindow cls w.split_id b
     None -> pure b
   s1 <- case mode of
-    SplitScaled -> either abort pure (applyOneAt op.offset sp s)
+    SplitScaled -> either abort pure (applyOneAt o sp s)
     SplitStated -> pure s
-  (touched', b2, holds) <- foldlA (settleOpenHold mode sp op.offset origin open e s) (touched, b1, []) s.holds
+  (touched', b2, holds) <- foldlA (settleOpenHold mode sp o origin open e s) (touched, b1, []) s.holds
   when (mode == SplitScaled) (requireDateOrder sp e.splits ("security " <> s.security_id) s.last_event_date None)
   -- A current settlement hold dated before the split keeps its units and epoch, so bringing the
   -- state current voids it on the register. Readers void it only from the date of a split dated
@@ -458,16 +460,31 @@ lineageMode cls sp originId sec b = do
       None -> abort ("issuance " <> originId <> " is dated on or after split " <> sp.split_id
         <> " and its units are not settled yet; settle it first")
 
--- The offset a lineage's origin was scaled at: the marked one for a scaled origin dated on or after
--- the split, else 0 (an origin dated before it is a whole lot; a stated one is not scaled).
-requireOffset : RecordedSplit -> SplitMode -> StockIssuanceOcfData -> Decimal -> Book -> Update ()
+-- The offset a lineage's origin was scaled at, reduced (`splitOffset`): the marked one for a scaled
+-- origin dated on or after the split, else 0 (an origin dated before it is a whole lot; a stated one
+-- is not scaled). A given offset is reduced before it is checked, so one the writer did not reduce
+-- names the same mark, and scales every piece the same.
+requireOffset : RecordedSplit -> SplitMode -> StockIssuanceOcfData -> Decimal -> Book -> Update Decimal
 requireOffset sp mode origin o b = case mode of
   SplitScaled | origin.date >= sp.date -> do
-    marked <- hasSplitOffset origin.id sp.split_id o b
+    when (o < 0.0)
+      (abort ("issuance " <> origin.id <> " takes no negative offset for split " <> sp.split_id))
+    let o' = splitOffset sp o
+    marked <- hasSplitOffset origin.id sp.split_id o' b
     unless marked
-      (abort ("issuance " <> origin.id <> " was not scaled for split " <> sp.split_id <> " at offset " <> show o))
-  _ -> unless (o == 0.0)
-    (abort ("issuance " <> origin.id <> " takes no offset for split " <> sp.split_id))
+      (abort ("issuance " <> origin.id <> " was not scaled for split " <> sp.split_id <> " at offset " <> show o'))
+    pure o'
+  _ -> do
+    unless (o == 0.0)
+      (abort ("issuance " <> origin.id <> " takes no offset for split " <> sp.split_id))
+    pure 0.0
+
+-- An offset in a split's partition, kept modulo the split's denominator (`offsetMod`): scaling a
+-- piece reads its offset only modulo it, and a reduced offset never exceeds it, so no sum of the
+-- pieces before an output is formed, however large they are, and every mark and input is in one
+-- form.
+splitOffset : RecordedSplit -> Decimal -> Decimal
+splitOffset sp = offsetMod sp.ratio.denominator
 
 -- A record's quantity in the split's units, which must stay positive.
 scaledQuantity : RecordedSplit -> Text -> Text -> Decimal -> Decimal -> Update Decimal
@@ -519,7 +536,7 @@ settleIssuance mode sp o iss (touched, b) = do
       vestings <- scaledVestings sp iss.id o iss.vestings
       b' <- rewriteRecord iss.id (OcfRecordDataStockIssuance iss with
         quantity; vestings; share_price = dividedPrice sp iss.share_price) b
-      markSplitOffset iss.id sp.split_id o b'
+      markSplitOffset iss.id sp.split_id (splitOffset sp o) b'
     SplitStated -> pure b
   b2 <- claimSplitUnits mode iss.id sp.split_id b1
   pure (touched', b2)
@@ -655,24 +672,21 @@ resultingSecurities d = case d of
 -- their own, and a balance follows what the event took. A transfer's balance follows its legs'
 -- current total, which is what it took: a record dated before an earlier split keeps its quantity
 -- in the old units while that split scaled its legs, so the record's figure would put the balance
--- at the wrong offset under a later split that floors. Only the offsets an output starts at are
--- added up: nothing requires a reissuance's legs to sum to its source, so their total may exceed a
--- Decimal (two legs of 6e27) although each offset fits, and it is formed only for a balance.
-outputOffsets : EventShape -> Decimal -> [Decimal] -> [Decimal]
-outputOffsets ev base legs =
-  let legOffsets = if ev.partitioned then map (base +) (prefixSums legs) else map (const 0.0) legs
-      balanceOffset _ = base + (if ev.partitioned then sum legs else fromOptional 0.0 ev.taken)
+-- at the wrong offset under a later split that floors. Offsets are added modulo the split's
+-- denominator (`splitOffset`), so no running total is formed: nothing requires a reissuance's legs
+-- to sum to its source, and three legs of 6e27 would reach 1.2e28, beyond a Decimal.
+outputOffsets : RecordedSplit -> EventShape -> Decimal -> [Decimal] -> [Decimal]
+outputOffsets sp ev base legs =
+  let add = addOffsetMod sp.ratio.denominator
+      legOffsets = if ev.partitioned then scanOffsets add base legs else map (const 0.0) legs
+      balanceOffset _ = if ev.partitioned then foldl add base legs else add base (fromOptional 0.0 ev.taken)
   in legOffsets <> map balanceOffset (optionalToList ev.balance)
 
--- The sum of the values before each, never the sum of all of them.
-prefixSums : [Decimal] -> [Decimal]
-prefixSums = prefixSumsFrom 0.0
-
-prefixSumsFrom : Decimal -> [Decimal] -> [Decimal]
-prefixSumsFrom total xs = case xs of
+-- The offset before each leg: the base, then the base plus each prefix of the legs, by `add`.
+scanOffsets : (Decimal -> Decimal -> Decimal) -> Decimal -> [Decimal] -> [Decimal]
+scanOffsets add o xs = case xs of
   [] -> []
-  [_] -> [total]
-  x :: rest -> total :: prefixSumsFrom (total + x) rest
+  x :: rest -> o :: scanOffsets add (add o x) rest
 
 -- The event's own record in the split's units, if it carries a quantity: what it took from the
 -- front of its source, at the source's offset. An acceleration's quantity is of vesting, not a
