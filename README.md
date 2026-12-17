@@ -27,10 +27,13 @@ Two more directories belong to v36:
 - [`ocf-extension/`](ocf-extension) holds the JSON schemas of the one Fairmint OCF extension: the
   `ocf.stock-hold` profile file (`TX_STOCK_HOLD` / `TX_STOCK_HOLD_CANCELLATION`), exported beside a
   strict OCF package, never in its Transactions file.
-- [`test-vectors/v35.json`](test-vectors/v35.json) holds the derived-ID, claim-hash and
-  floor-function vectors that the Daml tests, the SDK and apiv2 must all reproduce. v36 keeps the ID
-  scheme v35 introduced, so the shared file keeps its name. `npm run test:vectors` recomputes them
-  and checks the generated `TestVectors.daml`.
+- [`test-vectors/v35.json`](test-vectors/v35.json) holds the vectors that the Daml tests, the SDK
+  and apiv2 must all reproduce: derived IDs, claim hashes, the floor function (`floorMulDiv`), its
+  scaling at an offset (`floorMulDivAt`), offset reduction (`offsetMod`, `addOffsetMod`),
+  whole-ratio decisions (`wholeRatio`, `sameWholeRatio`) and split price division
+  (`divRatioHalfEven`), with cases at the Decimal limit. v36 keeps the ID scheme v35 introduced, so
+  the shared file keeps its name. `npm run test:vectors` recomputes them and checks the generated
+  `TestVectors.daml`.
 
 ## Holds and splits
 
@@ -99,7 +102,7 @@ complete before it unfreezes.
    - a scaled acceleration dated on or after Ds on a lot that vests by tranches, under a ratio that
      is not a whole number (the lot's state folds it into its schedule, scaled as one, which could
      vest 10^-10 more by its date than the scaled issuance tranches and acceleration records);
-   - a quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div` vectors);
+   - a quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div_at` vectors);
    - a scaled record (a settlement hold's included) or state that already took another split of C
      recorded before S and dated after Ds, on or before the record's date or the state's
      `last_event_date`, when either ratio is not a whole number: settlement would apply S after that
