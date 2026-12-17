@@ -47,11 +47,12 @@ class is corrected (`RestateEdit` and `RestateDelete` refuse its issuances, the 
 accelerations on its securities, the events of any class that wrote one of them and its splits while
 it is frozen, since a correction creates the record's contract again), so the records and states
 written before the split and dated on or after it are a closed set. The exceptions are a valuation
-(restated by hand, below) and acceptances and vesting starts and events, which carry no quantity and
-may be written and corrected in the window. The `SplitUnits*` corrections of `CapTable_Update`
-settle each of them once, under its own ID, by the register's arithmetic (`SplitUnits.daml`). The
-register cannot list records, so the writer (the SDK) checks the set is complete before it
-unfreezes.
+(restated by hand, below) and acceptances and vesting starts and events, which carry no quantity:
+they may be corrected in the window, and written there on a lot that has ended or on a grant or
+warrant. On a live lot of C they change its state, which the freeze refuses until the unfreeze. The
+`SplitUnits*` corrections of `CapTable_Update` settle each of them once, under its own ID, by the
+register's arithmetic (`SplitUnits.daml`). The register cannot list records, so the writer (the SDK)
+checks the set is complete before it unfreezes.
 
 ### Writer procedure for a split S of class C, dated Ds
 
@@ -62,7 +63,8 @@ unfreezes.
    issuance of C, or an event or acceleration on a lot of C). Otherwise write the freeze and the
    split first, the settlements in later writes, and the unfreeze last. Each split takes its own
    window: while one is open the register refuses another split of C, so record consecutive splits
-   in separate freeze and unfreeze cycles.
+   in separate freeze and unfreeze cycles. Once a window has settled anything, put the next freeze
+   of C in a later update: the freeze refuses a state or a scaled record the update already wrote.
 2. Before the first settlement commits, check that every settlement can run. Each of these aborts,
    and nothing settles or corrects the record while C is frozen: withdraw the split and unfreeze C,
    then restate it by hand:
@@ -81,7 +83,10 @@ unfreezes.
    - a cancellation, repurchase or conversion dated before Ds with its balance in C dated on or
      after Ds, under a ratio that is not a whole number (what it took is never scaled, so the
      balance would take a floor remainder above f(balance));
-   - a quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div` vectors).
+   - a quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div` vectors);
+   - an event with a named output (resulting or balance security) that has no stock issuance, such
+     as one a correction deleted after the event was written: the `unwritten_balance` mark is set
+     only when the event is written, so its settlement still takes that security as an output.
 
    A settlement hold that would exceed what its origin issuance has outstanding with C's splits
    applied in date order (rule 7, possible only when another split is dated after Ds) aborts too,
@@ -101,7 +106,8 @@ unfreezes.
       class (`written_by` names that event, with the `seq` of its first source's state when it ran,
       from which the register rederives a derived ID). The register refuses a root without
       `written_by` that an event among the inputs wrote, a balance only when the shard covering the
-      event's `unwritten_balance` mark is given too;
+      event's `unwritten_balance` mark is given too. With `written_by`, give that shard whenever the
+      event names a balance;
    2. events: `SplitUnitsEvent` in creation order, so each output is settled before it is used as an
       origin. An event dated before Ds stays as written; give it when it has an output in C dated on
       or after Ds, which is scaled. A whole event may name a balance security it did not write; the
