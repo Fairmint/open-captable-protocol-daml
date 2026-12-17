@@ -85,10 +85,11 @@ unfreezes.
 
    A settlement hold that would exceed what its origin issuance has outstanding with C's splits
    applied in date order (rule 7, possible only when another split is dated after Ds) aborts too,
-   but hold records are never restated. For an open hold, withdraw the split, unfreeze C, cancel the
-   hold (`CapTable_CancelHolds`) and place it again in post-split units, then record the split
-   again. For a closed hold, withdraw the split, unfreeze C and correct its origin issuance, or
-   rebuild the book.
+   but hold records are never restated. For an open hold, withdraw the split, unfreeze C and cancel
+   the hold (`CapTable_CancelHolds`); record the split again and settle its window, then, after the
+   unfreeze, place the hold again in post-split units. A hold placed before the split is recorded
+   again would be scaled by it a second time. For a closed hold, withdraw the split, unfreeze C and
+   correct its origin issuance, or rebuild the book.
 
    If one is found, `UpdateWithdrawSplit C` removes the split, its record and its window (the class
    stays frozen), which works only until a settlement has run. After that the class stays frozen
