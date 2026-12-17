@@ -45,14 +45,16 @@ it. Recording one on its frozen class opens a split window, closed by `UpdateUnf
 it is open nothing else in the class that carries a quantity is written, and no such record of the
 class is corrected (`RestateEdit` and `RestateDelete` refuse its issuances, the events and
 accelerations on its securities, the events of any class that wrote one of them and its splits while
-it is frozen, since a correction creates the record's contract again), so the records and states
-written before the split and dated on or after it are a closed set. The exceptions are a valuation
-(restated by hand, below) and acceptances and vesting starts and events, which carry no quantity:
-they may be corrected in the window, and written there on a lot that has ended or on a grant or
-warrant. On a live lot of C they change its state, which the freeze refuses until the unfreeze. The
-`SplitUnits*` corrections of `CapTable_Update` settle each of them once, under its own ID, by the
-register's arithmetic (`SplitUnits.daml`). The register cannot list records, so the writer (the SDK)
-checks the set is complete before it unfreezes.
+it is frozen, since a correction creates the record's contract again; a balance a whole event only
+named, shown by its `unwritten_balance` mark, is no lot of the event even when another issuance
+holds that security ID), so the records and states written before the split and dated on or after it
+are a closed set. The exceptions are a valuation (restated by hand, below) and acceptances and
+vesting starts and events, which carry no quantity: they may be corrected in the window, and written
+there on a lot that has ended or on a grant or warrant. On a live lot of C they change its state,
+which the freeze refuses until the unfreeze. The `SplitUnits*` corrections of `CapTable_Update`
+settle each of them once, under its own ID, by the register's arithmetic (`SplitUnits.daml`). The
+register cannot list records, so the writer (the SDK) checks the set is complete before it
+unfreezes.
 
 ### Writer procedure for a split S of class C, dated Ds
 
