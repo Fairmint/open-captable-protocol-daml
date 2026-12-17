@@ -184,9 +184,10 @@ check, not the register's. Refuse to unfreeze unless all four lists are empty:
   event means in its lineage's namespace. In a stated lineage a claim through the event and one as a
   stated root are the same claim, so either passes. In a scaled lineage, which every event dated
   before Ds is in, never as a stated root: it is `split_scaled` with a `split_offset` mark at the
-  output's offset in the event's partition. That offset is the source's offset plus the legs before
-  it for a transfer's, a reissuance's or a one-source consolidation's legs, 0 for legs that stand on
-  their own, and the source's offset plus the quantity taken for a balance.
+  output's offset in the event's partition. That offset is the source's offset plus the legs of C
+  before it for a transfer's, a reissuance's or a one-source consolidation's legs (a reissuance's
+  legs in another class count for nothing), 0 for legs that stand on their own, and the source's
+  offset plus the quantity taken for a balance.
 
 - **Unrestated valuations.** The `VALUATION` records of C with `effective_date` on or after Ds that
   existed before S's record, keyed by object ID whenever their current contract was created (an edit
