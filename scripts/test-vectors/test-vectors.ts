@@ -79,6 +79,7 @@ const NAMESPACES: Record<string, string> = {
   split_offset: 'IdNamespaceSplitOffset',
   unwritten_balance: 'IdNamespaceUnwrittenBalance',
   written_output: 'IdNamespaceWrittenOutput',
+  retired_output: 'IdNamespaceRetiredOutput',
 };
 
 /** Per field: its UTF-8 byte length in decimal, ":", then the field. */

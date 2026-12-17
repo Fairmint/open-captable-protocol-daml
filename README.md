@@ -49,12 +49,13 @@ it is frozen, since a correction creates the record's contract again; and while 
 `RestateDelete` keeps the issuance of a lot such an event consumed or wrote, and `RestateEdit` its
 class when the event is a consolidation, as its settlement or its lineage root's reads it. An output
 written under a writer-chosen issuance ID carries a `written_output` mark while its event stays, so
-deleting that issuance needs the event among the inputs and no other event writes the security
-again; a balance a whole event only named, shown by its `unwritten_balance` mark, is no lot of the
-event even when another issuance holds that security ID), so the records and states written before
-the split and dated on or after it are a closed set. The exceptions are a valuation (restated by
-hand if its price was pre-split, below) and acceptances and vesting starts and events, which carry
-no quantity: they may be corrected in the window, and written there on a lot that has ended or on a
+deleting that issuance needs the event among the inputs, and its security ID then stays claimed for
+good (`retired_output`), so no other record writes the security for the event's settlement to scale;
+a balance a whole event only named, shown by its `unwritten_balance` mark, is no lot of the event
+even when another issuance holds that security ID), so the records and states written before the
+split and dated on or after it are a closed set. The exceptions are a valuation (restated by hand if
+its price was pre-split, below) and acceptances and vesting starts and events, which carry no
+quantity: they may be corrected in the window, and written there on a lot that has ended or on a
 grant or warrant. On a live lot of C they change its state, which the freeze refuses until the
 unfreeze. The `SplitUnits*` corrections of `CapTable_Update` settle each of them once, under its own
 ID, by the register's arithmetic (`SplitUnits.daml`). The register cannot list records, so the
@@ -112,10 +113,12 @@ writer (the SDK) checks the set is complete before it unfreezes.
      as one a correction deleted after the event was written (outside any window of a class the
      event carries a quantity of; the `written_output` mark refuses it inside one): the
      `unwritten_balance` mark is set only when the event is written, so its settlement still takes
-     that security as an output. Once C is unfrozen, the event is corrected with the shard covering
-     that output's released security ID in place of its issuance. An ID the deletion did not release
-     (the lot was consumed, or an event derived an ID from it) shows nothing, so a correction of the
-     event stays refused.
+     that security as an output. Such a deletion keeps the output's security ID claimed for good and
+     marks it `retired_output`, so no other record writes that security and is scaled as the event's
+     output. Once C is unfrozen, the event is corrected with the shard covering that mark in place
+     of the issuance; the deletion itself needs the shards covering both marks. A deletion that did
+     not end the lot's state here (the lot was consumed) or whose state an event derived an ID from
+     marks nothing, so a correction of the event stays refused.
 
    The register does not check that a lineage still sums after a correction. An ended source is not
    on the ledger to read, so it takes as written an edit of an event's quantity, of its balance's
