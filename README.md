@@ -134,6 +134,10 @@ complete before it unfreezes.
    stays frozen), which works only until a settlement has run. After that the class stays frozen
    until the owner decides: the completeness check takes no exceptions.
 
+   A withdrawal cannot find the records that name S, so while S can still be withdrawn the register
+   refuses a reissuance, of any class, written or edited to name it (`split_transaction_id`): name S
+   once C is unfrozen or a settlement has run. The write gives C's epoch to show that.
+
 3. Settle in this order, oldest record first within each step:
    1. lineage roots: `SplitUnitsIssuance` for each primary issuance of C dated on or after Ds,
       `SplitStated` unless its figures were pre-split, and for each output of an event of another
