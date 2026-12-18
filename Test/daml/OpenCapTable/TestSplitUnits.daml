@@ -34,7 +34,7 @@ import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..))
 import Fairmint.OpenCapTable.OCF.Valuation (OcfValuationType(..), ValuationOcfData(..))
 import Fairmint.OpenCapTable.OCF.VestingAcceleration (VestingAccelerationOcfData(..))
 import Fairmint.OpenCapTable.OCF.VestingTerms (OcfVestingTrigger(..))
-import OpenCapTable.EquityFixtures (acceleration, accelerationRecord, startCondition, stockOnTerms, terms, termsRecord, termsWith, vestingEvent, vestingStart)
+import OpenCapTable.EquityFixtures (acceleration, accelerationRecord, ecRecord, option, startCondition, stockOnTerms, terms, termsRecord, termsWith, vestingEvent, vestingStart)
 import OpenCapTable.Harness
 import OpenCapTable.StockHelpers (recordDataOf)
 import OpenCapTable.TestHolds (restatementOf, withoutShardOf)
@@ -2349,6 +2349,59 @@ test_split_units_freeze_refused_after_an_acceleration_on_a_lot_not_written_yet =
     (splitOps 2.0 1.0 splitDate <> rest <> [UpdateCreate (ApplyRecord (OcfRecordDataVestingAcceleration va))])
   OcfRecordDataVestingAcceleration va' <- recordDataOf env "VA-F"
   va'.quantity === 30.0
+
+-- A record written or corrected ahead of a freeze, or while the class is frozen, names a security
+-- that was no lot of the class then: a grant. Deleting the grant and reusing its security ID for a
+-- lot of the class later in the update, consumed at once so no state remains, would move the record
+-- onto the lot with its pre-split quantity and no settlement in the window, so the update is
+-- refused when it ends, wherever the record and the delete fall. A lot of another class may take
+-- the ID.
+test_split_units_freeze_refuses_moving_an_earlier_record_onto_a_lot_of_the_class : Script ()
+test_split_units_freeze_refuses_moving_an_earlier_record_onto_a_lot_of_the_class = do
+  env <- standardBook
+  _ <- applyRecords env
+    [ OcfRecordDataStockClass (stockClass "CLS-B")
+    , ecRecord (option "EC-G" "SH-A" 100.0)
+    , accelerationRecord ((acceleration "VA-E" "EC-G" 5.0) with date = later) ]
+  let va = (acceleration "VA-G" "EC-G" 10.0) with date = later
+      lotOf cls = UpdateCreate (ApplyRecord (OcfRecordDataStockIssuance (issuance "EC-G" "SH-A" cls 100.0 later)))
+      cancelLot = UpdateCreate (ApplyStockCancellation with
+        cancellation = StockCancellationOcfData with
+          id = "CAN-G"; date = later; quantity = 100.0; reason_text = "x"; security_id = "EC-G"
+          comments = []; balance_security_id = None
+        balance = None)
+      deleteGrant = UpdateCorrect (RestateDelete "ECI-EC-G")
+      written = [UpdateCreate (ApplyRecord (accelerationRecord va))]
+      corrected = [UpdateCorrect (RestateEdit (accelerationRecord ((acceleration "VA-E" "EC-G" 5.0) with date = later; comments = ["fixed"])))]
+      refused record =
+        "security EC-G is a lot of stock class CLS-A at the end of this update but was not while the class was frozen for a split after record "
+          <> record <> ", which carries its quantities, was written or corrected"
+  -- The delete after the unfreeze, in its own correction run, and the lot created after it.
+  updateOpsFails env (refused "VA-G")
+    (written <> splitOps 2.0 1.0 splitDate <> [UpdateUnfreezeClass "CLS-A", deleteGrant, lotOf "CLS-A", cancelLot])
+  -- The delete in the split's window, the lot created once the class unfreezes.
+  updateOpsFails env (refused "VA-G")
+    (written <> splitOps 2.0 1.0 splitDate <> [deleteGrant, UpdateUnfreezeClass "CLS-A", lotOf "CLS-A", cancelLot])
+  -- A correction ahead of the freeze, not a create.
+  updateOpsFails env (refused "VA-E")
+    (corrected <> splitOps 2.0 1.0 splitDate <> [UpdateUnfreezeClass "CLS-A", deleteGrant, lotOf "CLS-A", cancelLot])
+  -- The record written between the freeze and the split record, in pre-split units.
+  updateOpsFails env (refused "VA-G")
+    ([UpdateFreezeClass "CLS-A"] <> written <> drop 1 (splitOps 2.0 1.0 splitDate)
+      <> [UpdateUnfreezeClass "CLS-A", deleteGrant, lotOf "CLS-A", cancelLot])
+  -- The record written in the split's window, after the split record.
+  updateOpsFails env (refused "VA-G")
+    (splitOps 2.0 1.0 splitDate <> written <> [UpdateUnfreezeClass "CLS-A", deleteGrant, lotOf "CLS-A", cancelLot])
+  -- With no split recorded, the freeze still read the class, so the move is refused all the same.
+  updateOpsFails env (refused "VA-G")
+    (written <> [UpdateFreezeClass "CLS-A", UpdateUnfreezeClass "CLS-A", deleteGrant, lotOf "CLS-A", cancelLot])
+  -- A lot of a class that did not freeze may take the ID, from a record written ahead of the freeze
+  -- or in the window.
+  _ <- updateOps env
+    (corrected <> splitOps 2.0 1.0 splitDate <> written <> [UpdateUnfreezeClass "CLS-A", deleteGrant, lotOf "CLS-B", cancelLot])
+  (.stock_class_id) <$> issuanceData env "ISS-EC-G" >>= (=== "CLS-B")
+  OcfRecordDataVestingAcceleration va' <- recordDataOf env "VA-G"
+  va'.security_id === "EC-G"
 
 -- A balance a whole event named but did not write is no lot of the event, so a correction of the
 -- event ahead of a freeze carries none of its quantity: neither the missing issuance nor another
