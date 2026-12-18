@@ -150,6 +150,13 @@ complete before it unfreezes.
    once Ds has come. If a settlement has already run, C stays frozen until Ds, when the state
    settles.
 
+   Refuse S, too, when a settlement hold dated before Ds was drawn by a transfer dated on or after
+   Ds. The register settles that transfer, but readers take the hold as void from Ds, not as ended
+   by the transfer that settled its trade, as the profile requires. The register cannot see which
+   transfer drew a closed hold, so this check is the SDK's. Hold records are never restated:
+   withdraw S and unfreeze C, then rebuild the book in date order with the trade's hold placed after
+   the split.
+
    If one is found, `UpdateWithdrawSplit C` removes the split, its record and its window (the class
    stays frozen), which works only until a settlement has run. After that the class stays frozen
    until the owner decides: the completeness check takes no exceptions.
