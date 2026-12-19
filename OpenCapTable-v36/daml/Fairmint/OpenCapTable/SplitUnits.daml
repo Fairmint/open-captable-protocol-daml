@@ -1,0 +1,733 @@
+-- Split unit settlement: the CapTable_Update operations that bring the records and states of a class written before a split, and dated on or after it, into the split's units.
+module Fairmint.OpenCapTable.SplitUnits
+  ( SplitUnitsIssuanceOp(..)
+  , SplitUnitsWriter(..)
+  , SplitUnitsEventOp(..)
+  , SplitUnitsHoldOp(..)
+  , SplitUnitsStateOp(..)
+  , touchRecord
+  , outputSecurities
+  , splitUnitsIssuance
+  , splitUnitsEvent
+  , splitUnitsHold
+  , splitUnitsState
+  ) where
+
+-- A split may take any date, so records of its class written before it can be dated on or after
+-- it. Its window (the class stays frozen from the split's record until it unfreezes) makes those
+-- records exactly the ones written before it, so each is settled once, under its own ID, by the
+-- register's own arithmetic:
+--
+-- * Lineage. A security's units follow its origin issuance. An origin dated before the split was
+--   in pre-split units, and so is everything written on it on or after the split: those are
+--   scaled. An origin dated on or after the split is a lineage root whose writer states which it
+--   was (`SplitUnitsIssuance`), or an event's output that takes its event's units
+--   (`SplitUnitsEvent`); what is derived from it takes the same. An event dated before the split
+--   stays, read pre-split, but its outputs dated on or after it were written in its units and are
+--   scaled.
+-- * Once only. A settled record is claimed in `split_scaled` or `split_stated` under (its ID, the
+--   split's ID); no writer can claim there, and no record is settled twice.
+-- * Conservation. A source's quantity is partitioned in order by its event: the event's quantity
+--   (a transfer's resulting legs in order), then its balance. Each piece that follows `o` shares
+--   of its lineage root takes f(o + x) − f(o) (`scaleAt`), so the pieces sum to the scaled source
+--   and a balance takes the floor remainder, as a draw recorded after the split would have left
+--   it. Offsets are counted from the root, so a balance of a balance still sums with its parent's
+--   other pieces. The offset of each scaled issuance is marked (`markSplitOffset`); its state, its
+--   holds and the events on it are scaled at that offset, given by the writer and checked against
+--   the mark.
+-- * Prices are divided (half-even), monetary totals (cost bases) kept, and every ID, date, type,
+--   security, stakeholder, class and reference stays.
+--
+-- These are not corrections: they take no figure from the writer, so the forward-only guards of
+-- `RestateEdit` do not apply, and a settled issuance's quantity falls under a reverse split, by
+-- the exact ratio, once.
+
+import DA.Action (filterA, foldlA, unless, void, when)
+import DA.Foldable (forA_)
+import DA.List (head)
+import qualified DA.Map as Map
+import DA.Optional (fromOptional, isSome, optionalToList)
+import qualified DA.Set as Set
+import Fairmint.OpenCapTable.Book
+import Fairmint.OpenCapTable.Events (notAfterLedgerDate)
+import Fairmint.OpenCapTable.Ids (DerivedRole(..), deriveId, isDerivedForm)
+import Fairmint.OpenCapTable.Numeric (addOffsetMod, divRatioHalfEven, offsetMod, sameWholeRatio, scaleByRatio, wholeRatio)
+import Fairmint.OpenCapTable.OcfRecords
+import Fairmint.OpenCapTable.OCF.StockHold (StockHoldOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
+import Fairmint.OpenCapTable.Splits (applyOneAt, outstandingBound, outstandingThrough, scaleAt, scaleBalanceTranches, showOutstanding, splitsDatedIn)
+import Fairmint.OpenCapTable.State
+import Fairmint.OpenCapTable.Types.Monetary (OcfMonetary(..))
+import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
+import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
+
+-- =============================================================================
+-- OPERATIONS
+-- =============================================================================
+
+-- | Settles a stock issuance that starts a lineage in its class, dated on or after the split: a
+-- primary issuance, or the output of an event whose source is in another class. The mode is the
+-- writer's statement: OCF reads an issuance dated on or after a split as post-split shares
+-- (stated), unless its figures were pre-split (scaled).
+data SplitUnitsIssuanceOp = SplitUnitsIssuanceOp
+  with
+    split_id : Text
+    issuance_id : Text
+    mode : SplitMode
+    -- For an event's output: the event record that wrote it, whose source is in another class.
+    -- Required under a derived ID, and when the event is among the inputs
+    written_by : Optional SplitUnitsWriter
+  deriving (Eq, Show)
+
+-- | The event that wrote a lineage root under a derived ID. The ID derives from the event's first
+-- source security and that state's `seq` when the event ran (`deriveId`), so the register can tell
+-- the event wrote it, which an event's output list alone does not show.
+data SplitUnitsWriter = SplitUnitsWriter
+  with
+    record_id : Text
+    source_seq : Int
+  deriving (Eq, Show)
+
+-- | Settles a stock event dated on or after the split, with its outputs in the class, in the
+-- units of its sources' lineage: a transfer, cancellation, repurchase, conversion, reissuance,
+-- consolidation or vesting acceleration on a stock security, under a writer-chosen or derived ID
+-- (a draw's transfer included). For an event dated before the split, which stays, it settles its
+-- outputs in the class dated on or after the split.
+data SplitUnitsEventOp = SplitUnitsEventOp
+  with
+    split_id : Text
+    record_id : Text
+    -- The origin issuance of each source security, in the record's order
+    origin_issuance_ids : [Text]
+    -- The offset each origin was scaled at (`SplitUnitsStateOp.offset`), in the same order
+    origin_offsets : [Decimal]
+    -- The record's output issuances in the class (resulting, then balance), by object ID
+    output_issuance_ids : [Text]
+  deriving (Eq, Show)
+
+-- | Settles a closed settlement hold's record dated on or after the split. An open one is settled
+-- with its state (`SplitUnitsState`).
+data SplitUnitsHoldOp = SplitUnitsHoldOp
+  with
+    split_id : Text
+    hold_id : Text
+    origin_issuance_id : Text
+    -- The offset its origin was scaled at (`SplitUnitsStateOp.offset`)
+    origin_offset : Decimal
+  deriving (Eq, Show)
+
+-- | Brings a state that is stale by exactly the split into its units, with its open settlement
+-- holds dated on or after the split (and their records, while the window is open). Not an event:
+-- it writes no record and keeps the seq, the dates, the delivery and the history.
+data SplitUnitsStateOp = SplitUnitsStateOp
+  with
+    split_id : Text
+    security_id : Text
+    -- The offset its origin issuance was scaled at, in pre-split units (`markSplitOffset`), which
+    -- the register reduces modulo the split's denominator; 0 for an origin dated before the split
+    -- or stated
+    offset : Decimal
+  deriving (Eq, Show)
+
+-- What a record no settlement handles needs: nothing settles or corrects a record of a frozen
+-- class, so it is restated by hand only before any settlement in the window, once the split is
+-- withdrawn and the class unfrozen. After one, the split can no longer be withdrawn (README,
+-- "Holds and splits", step 2). The text names both cases: an abort rolls back a settlement earlier
+-- in its own write, so the window's `converted` flag as this write sees it does not say which.
+byHand : Text
+byHand = "; before any settlement in the split's window, withdraw the split and unfreeze the class to restate it by hand;"
+  <> afterOne
+
+afterOne : Text
+afterOne = " after one, the class stays frozen until the owner decides (README, Holds and splits, step 2)"
+
+-- Hold records are never restated, and cancelling a hold keeps its record, which is still settled
+-- for the split (`SplitUnitsHold`), so neither cancelling nor placing a hold again changes what its
+-- settlement reads.
+holdRemedy : Text
+holdRemedy = "; a hold record is never restated, and cancelling the hold keeps it: before any settlement in the"
+  <> " split's window, withdraw the split and unfreeze the class, then record it again dated so that the class's"
+  <> " splits apply in date order, or rebuild the book;" <> afterOne
+
+-- Settlement applies a split after the splits a record or state already took, which is recording
+-- order; a state that takes them lazily applies them in date order (`applySplits`). The two agree
+-- only when neither ratio floors, so a split dated before a later-dated split recorded ahead of it
+-- settles nothing that later split reached unless both are whole numbers. Nothing settled can be
+-- put back in date order (a floor does not invert), so the split itself must not stand.
+--
+-- A per-share price is divided half-even at each split, and those roundings do not commute even
+-- for whole ratios ($1 by 2:1 then 3:1 is 0.1666666667, by 3:1 then 2:1 0.1666666666). The stored
+-- price no longer says which price it was divided from, so a record that carries one (its amount,
+-- given as `price`) is refused out of date order too, unless the amount is zero, either ratio is
+-- 1:1, which divides nothing, or both ratios are the same number, so either order divides alike.
+requireDateOrder : RecordedSplit -> [RecordedSplit] -> Text -> Date -> Optional Decimal -> Update ()
+requireDateOrder sp splits what d price =
+  forA_ (filter (\l -> l.date > sp.date && l.date <= d && l.recorded < sp.recorded) splits) \l -> do
+    let tookAfter = what <> " already took split " <> l.split_id <> ", dated after split " <> sp.split_id
+          <> " and recorded before it, and "
+        remedy = "; before any settlement in the split's window, withdraw the split and unfreeze the class, then record it"
+          <> " dated on or after split " <> l.split_id <> " or rebuild the book in date order;" <> afterOne
+        oneToOne r = r.numerator == r.denominator
+    unless (wholeSplit sp && wholeSplit l)
+      (abort (tookAfter <> "one of their ratios floors, so settling it would apply them out of date order" <> remedy))
+    forA_ price \p -> unless (p == 0.0 || oneToOne sp.ratio || oneToOne l.ratio || sameWholeRatio sp.ratio l.ratio)
+      (abort (tookAfter <> "its price would be divided out of date order, which rounds it differently" <> remedy))
+
+-- | Marks a record corrected or settled. Each is processed at most once per write, and never one
+-- the write created: a create carries the record's final data.
+touchRecord : Text -> Set.Set Text -> Book -> Update (Set.Set Text)
+touchRecord objectId touched b = do
+  when (Set.member objectId touched)
+    (abort ("record " <> objectId <> " is edited or deleted more than once in one write"))
+  -- For the SplitUnits operations this is a backstop: a record a window settles is written
+  -- neither in the window nor earlier in the update that freezes its class (`UpdateFreezeClass`
+  -- refuses a state change, or a record of its class written or corrected, ahead of it).
+  when (Map.member objectId b.created_records)
+    (abort ("record " <> objectId <> " is created in this write; write its final data in the create"))
+  pure (Set.insert objectId touched)
+
+splitUnitsIssuance : (Set.Set Text, Book) -> SplitUnitsIssuanceOp -> Update (Set.Set Text, Book)
+splitUnitsIssuance (touched, b) op = do
+  iss <- requireStockIssuance op.issuance_id b
+  let cls = iss.stock_class_id
+  sp <- requireSplit cls op.split_id b
+  requireOnOrAfter sp op.issuance_id iss.date
+  let ownClassMessage = "stock issuance " <> op.issuance_id <> " was written by an event of its own class; settle it with SplitUnitsEvent"
+      ownClass = abort ownClassMessage
+  case op.written_by of
+    None -> do
+      when (isDerivedForm b.context op.issuance_id) ownClass
+      -- Without keys the register sees only the events among the inputs, so the writer's SDK
+      -- checks the rest (README, "Completeness check").
+      let writers = filter (\(rid, entry) -> knownWriter iss.security_id rid entry.ocf_data b) (Map.toList b.records)
+      forA_ writers \(rid, _) -> abort ("stock issuance " <> op.issuance_id <> " was written by record " <> rid
+        <> "; settle it with SplitUnitsEvent, or name the record in written_by if its source is in another class")
+    Some w -> do
+      entry <- requireRecord w.record_id b
+      unless (iss.security_id `elem` outputSecurities entry.ocf_data) ownClass
+      ev <- writtenShape op.split_id w.record_id entry.ocf_data b
+      let roles = zipWith (\sec i -> (sec, (DerivedRoleResultingIssuance, i))) ev.resulting [0 .. length ev.resulting - 1]
+            <> map (\sec -> (sec, (DerivedRoleBalanceIssuance, 0))) (optionalToList ev.balance)
+      (role, index) <- case lookup iss.security_id roles of
+        Some r -> pure r
+        None -> abort ("stock issuance " <> op.issuance_id <> " was not written by record " <> w.record_id)
+      srcClass <- singleSourceClass w.record_id ev b
+      when (srcClass == cls) ownClass
+      when (isDerivedForm b.context op.issuance_id
+            && op.issuance_id /= deriveId b.context (head ev.sources) w.source_seq role index)
+        (abort ("stock issuance " <> op.issuance_id <> " was not written by record " <> w.record_id
+          <> " at seq " <> show w.source_seq <> " of security " <> head ev.sources))
+  b1 <- useWindow cls op.split_id b
+  settleIssuance op.mode sp 0.0 iss (touched, b1)
+
+splitUnitsEvent : (Set.Set Text, Book) -> SplitUnitsEventOp -> Update (Set.Set Text, Book)
+splitUnitsEvent (touched, b) op = do
+  entry <- requireRecord op.record_id b
+  let d = entry.ocf_data
+      id = op.record_id
+  ev <- writtenShape op.split_id id d b
+  unless (length op.origin_issuance_ids == length ev.sources && length op.origin_offsets == length ev.sources)
+    (abort ("record " <> id <> " has " <> show (length ev.sources) <> " source securities; give the origin issuance and offset of each, in order"))
+  -- Defensive: every event has a source (a consolidation needs one), so the check above catches it.
+  when (null op.origin_issuance_ids) (abort ("record " <> id <> " has no source security"))
+  when (length ev.sources > 1) (void (singleSourceClass id ev b))
+  first <- requireStockIssuance (head op.origin_issuance_ids) b
+  let cls = first.stock_class_id
+  sp <- requireSplit cls op.split_id b
+  settled <- mapA (\(originId, o, sec) -> do
+      (origin, m) <- lineageMode cls sp originId sec b
+      o' <- requireOffset sp m origin o b
+      pure (m, o')) (zip3 op.origin_issuance_ids op.origin_offsets ev.sources)
+  let modes = map fst settled
+  mode <- case modes of
+    m :: rest | all (== m) rest -> pure m
+    _ -> abort ("consolidation " <> id <> " mixes units for split " <> sp.split_id <> byHand)
+  -- Every output the record names must be given, so its class is known; those of another class
+  -- are another lineage's.
+  outputs <- mapA (\sec -> case lookupSecurity sec b of
+      Some (OcfRecordDataStockIssuance x) -> pure x
+      _ -> abort ("record " <> id <> "'s output security " <> sec <> " has no stock issuance in this write"))
+    (ev.resulting <> optionalToList ev.balance)
+  let inClass = filter (\x -> x.stock_class_id == cls) outputs
+  when (ev.transfer && length inClass /= length outputs)
+    (abort ("transfer " <> id <> " crosses classes" <> byHand))
+  unless (op.output_issuance_ids == map (.id) inClass)
+    (abort ("record " <> id <> "'s outputs in stock class " <> cls <> " are " <> show (map (.id) inClass)))
+  -- The register checks a consolidation within one class yields the sum of its sources, which
+  -- settled at their own offsets sum to the result scaled alone only when the split never floors.
+  when (mode == SplitScaled && length ev.sources > 1 && not (null inClass) && not (wholeSplit sp))
+    (abort ("consolidation " <> id <> " of several securities cannot keep its sum under split " <> sp.split_id
+      <> ", which floors" <> byHand))
+  let base = if mode == SplitScaled then snd (head settled) else 0.0
+      -- A leg in another class (a reissuance may cross classes) leaves the lineage, so it moves
+      -- no offset in this one, whatever its order or its own class's splits.
+      offsets = outputOffsets sp ev base
+        (map (\x -> if x.stock_class_id == cls then x.quantity else 0.0) (take (length ev.resulting) outputs))
+      -- Each output in the class dated on or after the split takes the event's units, at its
+      -- offset in the source's partition. One dated before the split is read pre-split by OCF and
+      -- stays.
+      settleOutputs acc = foldlA (\acc' (out, o) ->
+          if out.stock_class_id == cls && out.date >= sp.date
+            then settleIssuance mode sp (if mode == SplitScaled then o else 0.0) out acc'
+            else pure acc')
+        acc (zip outputs offsets)
+      -- An output dated before the split is read on its own, as f(x) at offset 0, while the other
+      -- pieces take their partition offsets, so under a split that floors they may no longer sum
+      -- to the scaled source. Some such events would still conserve (that output at offset 0, or an
+      -- event dated before the split, whose source nothing scales); they are refused too, so the
+      -- writer's preflight stays one simple rule (README step 2).
+      refuseFlooredPartition =
+        when (mode == SplitScaled && any (\x -> x.date < sp.date) inClass && not (wholeSplit sp))
+          (abort ("record " <> id <> " has an output dated before split " <> sp.split_id
+            <> ", which floors, so its pieces might not sum to its scaled source" <> byHand))
+  b1 <- useWindow cls op.split_id b
+  if ev.date < sp.date
+    then do
+      -- The event is read pre-split by OCF and stays, but an output it wrote dated on or after the
+      -- split was in its pre-split units, which OCF reads as post-split shares: it is scaled.
+      unless (mode == SplitScaled)
+        (abort ("record " <> id <> " is dated before split " <> sp.split_id <> " and its source's units are stated" <> byHand))
+      when (all (\x -> x.date < sp.date) inClass)
+        (abort ("record " <> id <> " is dated before split " <> sp.split_id <> " and is never rewritten for it"))
+      refuseFlooredPartition
+      -- What a reduction or a conversion took left the lineage unscaled, so under a split that
+      -- floors its balance, at offset base + taken, would take a remainder the departed piece
+      -- never absorbed and read above f(balance).
+      when (not ev.partitioned && isSome ev.taken && not (wholeSplit sp)
+            && any (\x -> Some x.security_id == ev.balance && x.date >= sp.date) inClass)
+        (abort ("record " <> id <> " is dated before split " <> sp.split_id <> ", which floors, and what it took left its"
+          <> " source's lineage, so its balance dated on or after the split cannot be scaled at its offset" <> byHand))
+      settleOutputs (touched, b1)
+    else do
+      -- An output dated before the split is read pre-split by OCF, which a stated lineage's
+      -- post-split figure is not: OCF would apply the split to it again.
+      when (mode == SplitStated && any (\x -> x.date < sp.date) inClass)
+        (abort ("record " <> id <> " has an output dated before split " <> sp.split_id
+          <> " in units the split already applies to" <> byHand))
+      refuseFlooredPartition
+      -- A tranche lot folds an acceleration into its schedule, so its state, scaled as one
+      -- schedule, vests f(v + q) by the acceleration's date (v vested before it) where its
+      -- issuance's scaled tranches and this record give f(v) + f(q), which can be 10^-10 less: holds
+      -- would be bounded by shares no settled record vests. A whole ratio never floors.
+      case d of
+        OcfRecordDataVestingAcceleration _ | mode == SplitScaled && not (null first.vestings) && not (wholeSplit sp) ->
+          abort ("acceleration " <> id <> " is on security " <> head ev.sources <> ", which vests by tranches, and split "
+            <> sp.split_id <> " floors, so its settled tranches could vest more than its issuance and accelerations" <> byHand)
+        _ -> pure ()
+      touched1 <- touchRecord id touched b1
+      b2 <- case mode of
+        SplitScaled -> do
+          e <- requireEpoch cls b1
+          requireDateOrder sp e.splits ("record " <> id) ev.date (eventPrice d)
+          d' <- scaledEvent sp base id d
+          case d' of
+            Some new -> rewriteRecord id new b1
+            None -> pure b1
+        SplitStated -> pure b1
+      b3 <- claimSplitUnits mode id sp.split_id b2
+      settleOutputs (touched1, b3)
+
+splitUnitsHold : (Set.Set Text, Book) -> SplitUnitsHoldOp -> Update (Set.Set Text, Book)
+splitUnitsHold (touched, b) op = do
+  entry <- requireRecord op.hold_id b
+  h <- case entry.ocf_data of
+    OcfRecordDataStockHold x -> pure x
+    _ -> abort ("record " <> op.hold_id <> " is not a stock hold")
+  when (h.hold_type /= OcfHoldTypeRegisterSettlement)
+    (abort ("hold " <> op.hold_id <> " is a stop and carries no quantity"))
+  origin <- requireStockIssuance op.origin_issuance_id b
+  let cls = origin.stock_class_id
+  sp <- requireSplit cls op.split_id b
+  requireOnOrAfter sp op.hold_id h.date
+  (_, mode) <- lineageMode cls sp op.origin_issuance_id h.security_id b
+  o <- requireOffset sp mode origin op.origin_offset b
+  e <- requireEpoch cls b
+  -- A record and its open hold on the state move together.
+  forA_ (lookupState h.security_id b) \s -> when (isSome (findHold op.hold_id s))
+    (abort ("hold " <> op.hold_id <> " is open; settle it with SplitUnitsState for security " <> h.security_id))
+  b1 <- useWindow cls op.split_id b
+  settleHold mode sp o origin e.splits h (touched, b1)
+
+splitUnitsState : (Set.Set Text, Book) -> SplitUnitsStateOp -> Update (Set.Set Text, Book)
+splitUnitsState (touched, b) op = do
+  s <- requireState op.security_id b
+  let cls = s.stock_class_id
+  e <- requireEpoch cls b
+  sp <- requireSplit cls op.split_id b
+  unless (s.last_event_date >= sp.date
+          && s.split_epoch == splitsOnOrBefore (splitsWithout sp.split_id e.splits) s.last_event_date)
+    (abort ("security " <> s.security_id <> " is not stale by exactly split " <> sp.split_id <> "; restate it with RestateSetState"))
+  -- A count shows one split is missing, not which: any split dated on or before the state's last
+  -- event passes it. The missing one is the last recorded, since every split recorded before it
+  -- was applied when the state last moved.
+  forA_ (latestRecordedOnOrBefore e.splits s.last_event_date) \missing ->
+    unless (missing.split_id == sp.split_id)
+      (abort ("security " <> s.security_id <> " is missing split " <> missing.split_id <> ", not split " <> sp.split_id))
+  (origin, mode) <- lineageMode cls sp s.origin_transaction_id s.security_id b
+  o <- requireOffset sp mode origin op.offset b
+  -- In the window, settling a state uses the window like any settlement; after it, a state missed
+  -- there is still brought current when nothing it needs is unsettled. Units then move in the
+  -- class, so another split's open window can no longer be withdrawn either.
+  let open = optional False (\w -> w.split_id == sp.split_id) e.split_window
+  b1 <- case e.split_window of
+    Some w | open -> useWindow cls sp.split_id b
+           | otherwise -> useWindow cls w.split_id b
+    None -> pure b
+  s1 <- case mode of
+    SplitScaled -> either abort pure (applyOneAt o sp s)
+    SplitStated -> pure s
+  (touched', b2, holds) <- foldlA (settleOpenHold mode sp o origin open e s) (touched, b1, []) s.holds
+  when (mode == SplitScaled) (requireDateOrder sp e.splits ("security " <> s.security_id) s.last_event_date None)
+  -- A current settlement hold dated before the split keeps its units and epoch, so bringing the
+  -- state current voids it on the register. Readers void it only from the date of a split dated
+  -- after it, so that is refused until such a split's date has come, as RestateSetState refuses it.
+  forA_ s.holds \h ->
+    when (h.hold_type == OcfHoldTypeRegisterSettlement && h.date < sp.date && isCurrentHold s h) do
+      voiding <- filterA (\x -> if x.date > h.date then notAfterLedgerDate x.date else pure False) e.splits
+      when (null voiding)
+        (abort ("settling security " <> s.security_id <> " for split " <> sp.split_id <> " would void settlement hold "
+          <> h.hold_id <> ", which no split dated after it and on or before the ledger date voids; settle the state on or after "
+          <> show sp.date <> ", or withdraw the split and cancel the hold"))
+  b3 <- replaceState (s1 with
+    split_epoch = splitsOnOrBefore e.splits s.last_event_date
+    holds = reverse holds) b2
+  pure (touched', b3)
+
+-- =============================================================================
+-- STEPS
+-- =============================================================================
+
+requireStockIssuance : Text -> Book -> Update StockIssuanceOcfData
+requireStockIssuance objectId b = do
+  entry <- requireRecord objectId b
+  case entry.ocf_data of
+    OcfRecordDataStockIssuance x -> pure x
+    _ -> abort ("record " <> objectId <> " is not a stock issuance")
+
+-- The split, recorded on the class's epoch.
+requireSplit : Text -> Text -> Book -> Update RecordedSplit
+requireSplit cls splitId b = do
+  e <- requireEpoch cls b
+  case filter (\sp -> sp.split_id == splitId) e.splits of
+    sp :: _ -> pure sp
+    [] -> abort ("split " <> splitId <> " is not recorded on stock class " <> cls)
+
+-- A record dated before the split is read pre-split by OCF and scaled by its readers.
+requireOnOrAfter : RecordedSplit -> Text -> Date -> Update ()
+requireOnOrAfter sp objectId d =
+  when (d < sp.date)
+    (abort ("record " <> objectId <> " is dated before split " <> sp.split_id <> " and is never rewritten for it"))
+
+-- Settles in the split's open window. The first settlement marks it converted: units have moved,
+-- so the split is no longer withdrawn.
+useWindow : Text -> Text -> Book -> Update Book
+useWindow cls splitId b = do
+  e <- requireEpoch cls b
+  case e.split_window of
+    Some w | w.split_id == splitId ->
+      if w.converted then pure b else replaceEpoch (e with split_window = Some w with converted = True) b
+    _ -> abort ("split " <> splitId <> "'s window on stock class " <> cls <> " is not open")
+
+-- The stock class of an event's sources. A consolidation may take sources from several classes,
+-- as OCF ties none together, but then neither it nor its result can be settled: a lineage root
+-- comes from another class only, and an event's origins must all be in the split's class.
+singleSourceClass : Text -> EventShape -> Book -> Update Text
+singleSourceClass objectId ev b = do
+  classes <- mapA (\src -> case lookupSecurity src b of
+      Some (OcfRecordDataStockIssuance x) -> pure x.stock_class_id
+      _ -> abort ("record " <> objectId <> "'s source security " <> src <> " has no stock issuance in this write"))
+    ev.sources
+  case classes of
+    c :: rest | all (== c) rest -> pure c
+    _ -> abort ("record " <> objectId <> " has sources in more than one stock class" <> byHand)
+
+-- The units of a security's lineage for a split, from its origin issuance: scaled if the origin
+-- is dated before the split, else as the origin was settled.
+lineageMode : Text -> RecordedSplit -> Text -> Text -> Book -> Update (StockIssuanceOcfData, SplitMode)
+lineageMode cls sp originId sec b = do
+  iss <- requireStockIssuance originId b
+  unless (iss.security_id == sec)
+    (abort ("issuance " <> originId <> " is not the origin of security " <> sec))
+  -- A state stays in its origin issuance's class (`PendingClassAgrees`), and a split's class is
+  -- the first origin's with every source in one class.
+  unless (iss.stock_class_id == cls)
+    (abort ("issuance " <> originId <> " is not in stock class " <> cls))
+  if iss.date < sp.date then pure (iss, SplitScaled)
+  else do
+    settled <- splitUnitsOf originId sp.split_id b
+    case settled of
+      Some mode -> pure (iss, mode)
+      None -> abort ("issuance " <> originId <> " is dated on or after split " <> sp.split_id
+        <> " and its units are not settled yet; settle it first")
+
+-- The offset a lineage's origin was scaled at, reduced (`splitOffset`): the marked one for a scaled
+-- origin dated on or after the split, else 0 (an origin dated before it is a whole lot; a stated one
+-- is not scaled). A given offset is reduced before it is checked, so one the writer did not reduce
+-- names the same mark, and scales every piece the same.
+requireOffset : RecordedSplit -> SplitMode -> StockIssuanceOcfData -> Decimal -> Book -> Update Decimal
+requireOffset sp mode origin o b = case mode of
+  SplitScaled | origin.date >= sp.date -> do
+    when (o < 0.0)
+      (abort ("issuance " <> origin.id <> " takes no negative offset for split " <> sp.split_id))
+    let o' = splitOffset sp o
+    marked <- hasSplitOffset origin.id sp.split_id o' b
+    unless marked
+      (abort ("issuance " <> origin.id <> " was not scaled for split " <> sp.split_id <> " at offset " <> show o'))
+    pure o'
+  _ -> do
+    unless (o == 0.0)
+      (abort ("issuance " <> origin.id <> " takes no offset for split " <> sp.split_id))
+    pure 0.0
+
+-- An offset in a split's partition, kept modulo the split's denominator (`offsetMod`): scaling a
+-- piece reads its offset only modulo it, and a reduced offset never exceeds it, so no sum of the
+-- pieces before an output is formed, however large they are, and every mark and input is in one
+-- form.
+splitOffset : RecordedSplit -> Decimal -> Decimal
+splitOffset sp = offsetMod sp.ratio.denominator
+
+-- A record's quantity in the split's units, which must stay positive.
+scaledQuantity : RecordedSplit -> Text -> Text -> Decimal -> Decimal -> Update Decimal
+scaledQuantity sp objectId field o x = do
+  when (x <= 0.0)
+    (abort ("record " <> objectId <> "'s " <> field <> " is not positive; split " <> sp.split_id <> " cannot rescale it"))
+  let x' = scaleAt sp.ratio o x
+  when (x' <= 0.0)
+    (abort ("split " <> sp.split_id <> " floors " <> field <> " of record " <> objectId
+      <> " to zero; retire the fraction with a record dated before the split, or withdraw the split"))
+  pure x'
+
+-- An issuance's tranches in the split's units at its offset. A schedule of zero tranches vests
+-- nothing and stays one; a schedule that vested something must not vanish, which would leave the
+-- issuance with no vesting.
+scaledVestings : RecordedSplit -> Text -> Decimal -> [OcfVesting] -> Update [OcfVesting]
+scaledVestings sp objectId o ts
+  | all (\t -> t.amount == 0.0) ts = pure ts
+  | any (\t -> t.amount < 0.0) ts =
+      abort ("stock issuance " <> objectId <> " has a negative vesting tranche; split " <> sp.split_id <> " cannot rescale it")
+  | otherwise = case scaleBalanceTranches sp.ratio o ts of
+      [] -> abort ("split " <> sp.split_id <> " floors every vesting tranche of stock issuance " <> objectId <> " to zero")
+      ts' -> pure ts'
+
+-- Whether a split's ratio is a whole number, so that it never floors: f(x + y) = f(x) + f(y).
+wholeSplit : RecordedSplit -> Bool
+wholeSplit sp = wholeRatio sp.ratio
+
+dividedPrice : RecordedSplit -> OcfMonetary -> OcfMonetary
+dividedPrice sp m = m with amount = divRatioHalfEven sp.ratio m.amount
+
+rewriteRecord : Text -> OcfRecordData -> Book -> Update Book
+rewriteRecord objectId d b = do
+  b1 <- removeRecord objectId b
+  (b2, _) <- addRecord d b1
+  pure b2
+
+-- Settles a stock issuance in a mode; a scaled one is rewritten at its offset and the offset marked.
+settleIssuance : SplitMode -> RecordedSplit -> Decimal -> StockIssuanceOcfData -> (Set.Set Text, Book) -> Update (Set.Set Text, Book)
+settleIssuance mode sp o iss (touched, b) = do
+  touched' <- touchRecord iss.id touched b
+  b1 <- case mode of
+    SplitScaled -> do
+      unless (null iss.share_numbers_issued)
+        (abort ("stock issuance " <> iss.id <> " lists share numbers; split " <> sp.split_id <> " cannot rescale them"))
+      e <- requireEpoch iss.stock_class_id b
+      requireDateOrder sp e.splits ("stock issuance " <> iss.id) iss.date (Some iss.share_price.amount)
+      quantity <- scaledQuantity sp iss.id "quantity" o iss.quantity
+      vestings <- scaledVestings sp iss.id o iss.vestings
+      b' <- rewriteRecord iss.id (OcfRecordDataStockIssuance iss with
+        quantity; vestings; share_price = dividedPrice sp iss.share_price) b
+      markSplitOffset iss.id sp.split_id (splitOffset sp o) b'
+    SplitStated -> pure b
+  b2 <- claimSplitUnits mode iss.id sp.split_id b1
+  pure (touched', b2)
+
+-- Settles a settlement hold's record in a mode. A hold takes the first shares of its lot, so it is
+-- scaled at its lot's offset, as a draw of it will be. Settled in the order splits were recorded,
+-- it could exceed what its origin issuance has outstanding with the class's splits applied in date
+-- order, which a placement allows (rule 7). That needs a split dated after this one and recorded
+-- before it with a ratio that floors, which `requireDateOrder` refuses first; the rule 7 check
+-- stays as a backstop.
+settleHold : SplitMode -> RecordedSplit -> Decimal -> StockIssuanceOcfData -> [RecordedSplit] -> StockHoldOcfData
+  -> (Set.Set Text, Book) -> Update (Set.Set Text, Book)
+settleHold mode sp o origin splits h (touched, b) = do
+  touched' <- touchRecord h.id touched b
+  b1 <- case mode of
+    SplitScaled -> do
+      q <- case h.quantity of
+        Some q -> pure q
+        None -> abort ("hold " <> h.id <> " carries no quantity")
+      q' <- scaledQuantity sp h.id "quantity" o q
+      requireDateOrder sp splits ("hold " <> h.id) h.date None
+      let outstanding = outstandingThrough (splitsDatedIn origin.date h.date splits) origin.quantity
+      when (q' > outstandingBound outstanding)
+        (abort ("hold " <> h.id <> " settled for split " <> sp.split_id <> " holds " <> show q' <> ", more than the "
+          <> showOutstanding outstanding <> " shares its origin issuance has outstanding on " <> show h.date <> holdRemedy))
+      rewriteRecord h.id (OcfRecordDataStockHold h with quantity = Some q') b
+    SplitStated -> pure b
+  b2 <- claimSplitUnits mode h.id sp.split_id b1
+  pure (touched', b2)
+
+-- One open hold of a state being settled. A stop carries no quantity, and a settlement hold dated
+-- before the split is void, as the profile reads it once the split's date has come (`splitUnitsState`
+-- refuses to void a current one before then): both stay. One dated on or after it is in the
+-- state's units, so its record is settled with it (inline while the window is open) and it moves
+-- to the split's units, current again if it was current before the split. One an earlier
+-- restatement voided (its units missed another split) is settled the same way, so its record is
+-- not left unsettled, but stays void: its quantity never took that split.
+settleOpenHold : SplitMode -> RecordedSplit -> Decimal -> StockIssuanceOcfData -> Bool -> StockClassEpoch -> StockSecurity
+  -> (Set.Set Text, Book, [OpenHold]) -> OpenHold -> Update (Set.Set Text, Book, [OpenHold])
+settleOpenHold mode sp o origin open e s (touched, b, acc) h
+  | h.hold_type /= OcfHoldTypeRegisterSettlement || h.date < sp.date = pure (touched, b, h :: acc)
+  | otherwise = do
+      settled <- splitUnitsOf h.hold_id sp.split_id b
+      (touched', b') <- case (settled, lookupRecordData h.hold_id b) of
+        (None, Some (OcfRecordDataStockHold x)) | open -> settleHold mode sp o origin e.splits x (touched, b)
+        (None, _) -> abort ("open hold " <> h.hold_id <> " on security " <> s.security_id <> " is not settled for split "
+          <> sp.split_id <> "; give its record while the window is open")
+        -- Defensive: a hold and its state share their origin, which settled in one mode.
+        (Some m, _)
+          | m == mode -> pure (touched, b)
+          | otherwise -> abort ("hold " <> h.hold_id <> " was settled as " <> show m)
+      let quantity = case mode of
+            SplitScaled -> fmap (scaleAt sp.ratio o) h.quantity
+            SplitStated -> h.quantity
+      let current = h.split_epoch == splitsOnOrBefore (splitsWithout sp.split_id e.splits) h.date
+          epoch = if current then splitsOnOrBefore e.splits h.date else h.split_epoch
+      pure (touched', b', (h with quantity; split_epoch = epoch) :: acc)
+
+-- =============================================================================
+-- EVENTS
+-- =============================================================================
+
+-- What a quantity-bearing stock event consumed and wrote.
+data EventShape = EventShape
+  with
+    sources : [Text]
+    date : Date
+    -- The quantity the event took ahead of its balance, if it states one
+    taken : Optional Decimal
+    resulting : [Text]
+    balance : Optional Text
+    transfer : Bool
+    -- Whether the resulting legs partition the source in order (a transfer's, a reissuance's, a
+    -- one-source consolidation's), or stand on their own
+    partitioned : Bool
+
+eventOf : Text -> Text -> OcfRecordData -> Update EventShape
+eventOf splitId objectId d = case d of
+  OcfRecordDataStockTransfer x -> pure EventShape with
+    sources = [x.security_id]; date = x.date; taken = Some x.quantity
+    resulting = x.resulting_security_ids; balance = x.balance_security_id; transfer = True; partitioned = True
+  OcfRecordDataStockCancellation x -> pure (reduction x.security_id x.date x.quantity x.balance_security_id)
+  OcfRecordDataStockRepurchase x -> pure (reduction x.security_id x.date x.quantity x.balance_security_id)
+  OcfRecordDataStockConversion x -> pure EventShape with
+    sources = [x.security_id]; date = x.date; taken = Some x.quantity_converted
+    resulting = x.resulting_security_ids; balance = x.balance_security_id; transfer = False; partitioned = False
+  OcfRecordDataStockReissuance x -> pure EventShape with
+    sources = [x.security_id]; date = x.date; taken = None
+    resulting = x.resulting_security_ids; balance = None; transfer = False; partitioned = True
+  OcfRecordDataStockConsolidation x -> pure EventShape with
+    sources = x.security_ids; date = x.date; taken = None
+    resulting = [x.resulting_security_id]; balance = None; transfer = False; partitioned = length x.security_ids == 1
+  OcfRecordDataVestingAcceleration x -> pure EventShape with
+    sources = [x.security_id]; date = x.date; taken = None
+    resulting = []; balance = None; transfer = False; partitioned = False
+  _ -> abort ("record " <> objectId <> " carries no share quantity for split " <> splitId)
+  where
+    reduction sec date q bal = EventShape with
+      sources = [sec]; date; taken = Some q; resulting = []; balance = bal; transfer = False; partitioned = False
+
+-- What an event wrote: a balance it names but did not write (`markUnwrittenBalance`) is not one
+-- of its outputs.
+writtenShape : Text -> Text -> OcfRecordData -> Book -> Update EventShape
+writtenShape splitId objectId d b = do
+  ev <- eventOf splitId objectId d
+  case ev.balance of
+    None -> pure ev
+    Some _ -> do
+      unwritten <- hasUnwrittenBalance objectId b
+      pure (if unwritten then ev with balance = None else ev)
+
+-- Whether an event record is known to have written the security: one of its outputs, unless a
+-- balance it named but did not write. For a balance the mark is read only when its shard is
+-- given, so refusing a lineage root asks for no input beyond the event; without it the writer's
+-- SDK checks (README, "Completeness check").
+knownWriter : Text -> Text -> OcfRecordData -> Book -> Bool
+knownWriter sec objectId d b
+  | sec `notElem` outputSecurities d = False
+  | sec `elem` resultingSecurities d = True
+  | otherwise = coveredUnwrittenBalance objectId b == Some False
+
+resultingSecurities : OcfRecordData -> [Text]
+resultingSecurities d = case d of
+  OcfRecordDataStockTransfer x -> x.resulting_security_ids
+  OcfRecordDataStockConversion x -> x.resulting_security_ids
+  OcfRecordDataStockReissuance x -> x.resulting_security_ids
+  OcfRecordDataStockConsolidation x -> [x.resulting_security_id]
+  _ -> []
+
+-- The offset of each output (resulting, then balance) from its lineage root, given the source's
+-- and the resulting legs' quantities in the lineage's class (0 for a leg in another class):
+-- partitioning legs follow one another from the source's offset, other resulting legs stand on
+-- their own, and a balance follows what the event took. A transfer's balance follows its legs'
+-- current total, which is what it took: a record dated before an earlier split keeps its quantity
+-- in the old units while that split scaled its legs, so the record's figure would put the balance
+-- at the wrong offset under a later split that floors. Offsets are added modulo the split's
+-- denominator (`splitOffset`), so no running total is formed: nothing requires a reissuance's legs
+-- to sum to its source, and three legs of 6e27 would reach 1.2e28, beyond a Decimal.
+outputOffsets : RecordedSplit -> EventShape -> Decimal -> [Decimal] -> [Decimal]
+outputOffsets sp ev base legs =
+  let add = addOffsetMod sp.ratio.denominator
+      legOffsets = if ev.partitioned then scanOffsets add base legs else map (const 0.0) legs
+      balanceOffset _ = if ev.partitioned then foldl add base legs else add base (fromOptional 0.0 ev.taken)
+  in legOffsets <> map balanceOffset (optionalToList ev.balance)
+
+-- The offset before each leg: the base, then the base plus each prefix of the legs, by `add`.
+scanOffsets : (Decimal -> Decimal -> Decimal) -> Decimal -> [Decimal] -> [Decimal]
+scanOffsets add o xs = case xs of
+  [] -> []
+  x :: rest -> o :: scanOffsets add (add o x) rest
+
+-- The event's own record in the split's units, if it carries a quantity: what it took from the
+-- front of its source, at the source's offset. An acceleration's quantity is of vesting, not a
+-- piece of the lot: it stands on its own (offset 0), and OCF stores any quantity, so one of zero
+-- or less, or one that floors to zero, accelerates nothing and is scaled toward zero like any
+-- other. Each record floors on its own, so several on one lot on vesting terms may sum below its
+-- state's accelerated shares, which are one total scaled whole (`applyOneAt`). On a tranche lot
+-- the state folds them into its schedule, which they could no longer match, so
+-- `splitUnitsEvent` refuses them under a ratio that floors.
+scaledEvent : RecordedSplit -> Decimal -> Text -> OcfRecordData -> Update (Optional OcfRecordData)
+scaledEvent sp o objectId d = case d of
+  OcfRecordDataStockTransfer x -> do
+    q <- scaledQuantity sp objectId "quantity" o x.quantity
+    pure (Some (OcfRecordDataStockTransfer x with quantity = q))
+  OcfRecordDataStockCancellation x -> do
+    q <- scaledQuantity sp objectId "quantity" o x.quantity
+    pure (Some (OcfRecordDataStockCancellation x with quantity = q))
+  OcfRecordDataStockRepurchase x -> do
+    q <- scaledQuantity sp objectId "quantity" o x.quantity
+    pure (Some (OcfRecordDataStockRepurchase x with quantity = q; price = dividedPrice sp x.price))
+  OcfRecordDataStockConversion x -> do
+    q <- scaledQuantity sp objectId "quantity_converted" o x.quantity_converted
+    pure (Some (OcfRecordDataStockConversion x with quantity_converted = q))
+  OcfRecordDataVestingAcceleration x -> do
+    let q = if x.quantity < 0.0 then negate (scaleByRatio sp.ratio (negate x.quantity)) else scaleByRatio sp.ratio x.quantity
+    pure (Some (OcfRecordDataVestingAcceleration x with quantity = q))
+  _ -> pure None
+
+-- The per-share price an event's own record carries, which `scaledEvent` divides.
+eventPrice : OcfRecordData -> Optional Decimal
+eventPrice d = case d of
+  OcfRecordDataStockRepurchase x -> Some x.price.amount
+  _ -> None
+
+-- The securities an event record wrote: its resulting securities, then its balance.
+outputSecurities : OcfRecordData -> [Text]
+outputSecurities d = case d of
+  OcfRecordDataStockTransfer x -> x.resulting_security_ids <> optionalToList x.balance_security_id
+  OcfRecordDataStockCancellation x -> optionalToList x.balance_security_id
+  OcfRecordDataStockRepurchase x -> optionalToList x.balance_security_id
+  OcfRecordDataStockConversion x -> x.resulting_security_ids <> optionalToList x.balance_security_id
+  OcfRecordDataStockReissuance x -> x.resulting_security_ids
+  OcfRecordDataStockConsolidation x -> [x.resulting_security_id]
+  _ -> []

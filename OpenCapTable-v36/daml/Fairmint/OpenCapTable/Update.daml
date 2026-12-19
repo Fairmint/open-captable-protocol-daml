@@ -5,13 +5,18 @@ module Fairmint.OpenCapTable.Update
   ) where
 
 import DA.Action (foldlA, unless, when)
+import DA.Foldable (forA_)
 import qualified DA.Map as Map
-import DA.Optional (isNone)
+import DA.Optional (isNone, optionalToList)
 import Fairmint.OpenCapTable.Apply (ApplyOperation, applyOperation)
 import Fairmint.OpenCapTable.Book
 import Fairmint.OpenCapTable.Events (checkRequirements)
-import Fairmint.OpenCapTable.Restate (Progress(..), RestateOperation, resolvePending, restateOne, startProgress)
+import Fairmint.OpenCapTable.Ids (IdNamespace(..))
+import Fairmint.OpenCapTable.OcfRecords (OcfRecordData(..))
+import Fairmint.OpenCapTable.Restate (Progress(..), RestateOperation, quantityRefs, resolvePending, restateOne, startProgress, unwrittenBalanceOf)
+import Fairmint.OpenCapTable.State (splitsWithout)
 import Fairmint.OpenCapTable.Types.Core (Context)
+import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
 
 -- | One operation of a `CapTable_Update`. The operations run in order on one working set, so a
 -- later one sees what earlier ones wrote; references are checked after the last, so a record may
@@ -24,10 +29,19 @@ data UpdateOperation
     UpdateCorrect RestateOperation
   | -- | Freezes a stock class ahead of recording a split, so no state in it changes until it
     -- unfreezes. Splits come before every stock state change in an update: a state applies a split
-    -- at its next event, by date, so an event written ahead of the split record would miss it.
+    -- at its next event, by date, so an event written ahead of the split record would miss it. A
+    -- freeze also comes before any record written or corrected in the update that carries a
+    -- quantity of its class, and no security that a record written or corrected before the class
+    -- unfreezes names becomes a lot of the class later in the update.
     UpdateFreezeClass Text
-  | -- | Unfreezes a stock class after its split is recorded.
+  | -- | Unfreezes a stock class after its split is recorded, closing the split's window. The SDK
+    -- sends it only once every record and state the split leaves in pre-split units is settled.
     UpdateUnfreezeClass Text
+  | -- | Withdraws the split whose window is open on a stock class (by ID) while no record's units
+    -- have been settled for it: the split leaves the epoch, its record is deleted and its object ID
+    -- released, and the class stays frozen. Exact, as no state has applied the split: the class
+    -- has been frozen since it was recorded. The only way a split record is removed.
+    UpdateWithdrawSplit Text
   deriving (Eq, Show)
 
 -- | Runs every operation on the book the inputs load, checks the references and the whole-write
@@ -37,33 +51,125 @@ update : Context -> BookInputs -> [UpdateOperation] -> Update BookResult
 update ctx inputs operations = do
   when (null operations) (abort "CapTable_Update needs at least one operation")
   b0 <- loadBook ctx inputs
-  p <- foldlA updateOne (startProgress b0) operations
+  (p, refs) <- foldlA updateOne (startProgress b0, []) operations
   book <- endCorrections p
+  forA_ refs (checkFrozenRef book)
   checkRequirements book
   flushBook book
+
+-- A security that a record written or corrected in an update carries quantities on, and that was no
+-- lot of a class when the class froze or unfroze later in the same update.
+data FrozenRef = FrozenRef
+  with
+    record_id : Text
+    security_id : Text
+    stock_class_id : Text
+  deriving (Eq, Show)
+
+-- The freeze and unfreeze read the security's class from the issuance that held its ID at the time.
+-- A delete releasing the ID and a create reusing it later in the update can make it a lot of the
+-- class, whose quantity the record would then carry in units its split's window never settled.
+checkFrozenRef : Book -> FrozenRef -> Update ()
+checkFrozenRef book r = when (lotOfClass r.stock_class_id r.security_id book)
+  (abort ("security " <> r.security_id <> " is a lot of stock class " <> r.stock_class_id
+    <> " at the end of this update but was not while the class was frozen for a split after record "
+    <> r.record_id <> ", which carries its quantities, was written or corrected"))
 
 -- Runs the checks of the corrections since the last other operation, and releases the security
 -- IDs they may.
 endCorrections : Progress -> Update Book
 endCorrections p = foldlA (resolvePending p) p.book p.pending
 
-updateOne : Progress -> UpdateOperation -> Update Progress
-updateOne p op = case op of
-  UpdateCorrect o -> restateOne p o
+updateOne : (Progress, [FrozenRef]) -> UpdateOperation -> Update (Progress, [FrozenRef])
+updateOne (p, refs) op = case op of
+  UpdateCorrect o -> (\x -> (x, refs)) <$> restateOne p o
   _ -> do
     b0 <- endCorrections p
-    b <- case op of
-      UpdateCreate o -> applyOperation b0 o
+    (b, newRefs) <- case op of
+      UpdateCreate o -> withNoRefs <$> applyOperation b0 o
       UpdateFreezeClass cls -> do
         e <- requireEpoch cls b0
         when e.frozen (abort ("stock class " <> cls <> " is already frozen"))
         -- Any state not loaded and left as loaded: created, changed, or created and ended.
         when (any (\slot -> isNone slot.original || slot.archived || slot.dirty) (Map.values b0.states))
           (abort ("freeze stock class " <> cls <> " before any stock state change in this update"))
-        replaceEpoch (e with frozen = True) b0
+        -- A record written or corrected here cannot be settled in this write, and an acceleration
+        -- on an ended lot or a correction changes no state, so one carrying a quantity of the class
+        -- ahead of a freeze and split in the same update would keep its pre-split quantity. A split
+        -- is never settled for another, so an earlier window's split in the update may precede it,
+        -- but not a record that window scaled (a scaled settlement rewrites it): the next split of
+        -- the class goes in a later update. A settlement hold carries its lot's quantity too, and a
+        -- closed one is settled without its state.
+        forA_ (Map.keys b0.created_records) \objectId -> forA_ (lookupRecordData objectId b0) \d -> do
+          let (direct, secs) = freezeRefs d
+              -- A security whose issuance is not in the write (an acceleration on a lot created later
+              -- in the update, or an output a correction deleted, releasing its ID) may be a lot of
+              -- this class, so it is refused: the freeze cannot read its class. A balance a whole
+              -- event named but did not write is no lot of the event, whatever holds its ID.
+              lotClass sec | unwrittenBalanceOf b0 objectId d sec = pure []
+              lotClass sec = case lookupSecurity sec b0 of
+                Some (OcfRecordDataStockIssuance iss) -> pure [iss.stock_class_id]
+                Some _ -> pure []
+                None -> abort ("freeze stock class " <> cls <> " before writing or correcting record " <> objectId
+                  <> " in this update: security " <> sec <> "'s issuance is not in the write, so its stock class is unknown")
+          classes <- concat <$> mapA lotClass secs
+          when (cls `elem` (direct <> classes))
+            (abort ("freeze stock class " <> cls <> " before writing or correcting record " <> objectId
+              <> ", which carries its quantities, in this update; after a window settled it here, freeze in a later update"))
+        -- What each record names is checked again when the update ends (`checkFrozenRef`): a later
+        -- delete and create may move a security ID it names onto a lot of this class.
+        b <- replaceEpoch (e with frozen = True) b0
+        pure (b, frozenRefs cls b0)
       UpdateUnfreezeClass cls -> do
         e <- requireEpoch cls b0
         unless e.frozen (abort ("stock class " <> cls <> " is not frozen"))
-        replaceEpoch (e with frozen = False) b0
-      UpdateCorrect _ -> pure b0
-    pure p with book = b; deleted = Map.empty; pending = []
+        -- A record written while the class was frozen names no lot of it (the write is refused),
+        -- but a security it names may become one once the class unfreezes, just as for a record
+        -- written ahead of the freeze.
+        b <- replaceEpoch (e with frozen = False; split_window = None) b0
+        pure (b, frozenRefs cls b0)
+      UpdateWithdrawSplit cls -> withNoRefs <$> withdrawSplit cls b0
+      UpdateCorrect _ -> pure (b0, [])
+    pure ((p with book = b; deleted = Map.empty; pending = []), refs <> newRefs)
+  where
+    withNoRefs b = (b, [])
+
+-- Each security that a record written or corrected so far in the update carries quantities on and
+-- that is no lot of stock class `cls` now, to be checked again when the update ends.
+frozenRefs : Text -> Book -> [FrozenRef]
+frozenRefs cls b =
+  [ FrozenRef with record_id = objectId; security_id = sec; stock_class_id = cls
+  | objectId <- Map.keys b.created_records
+  , d <- optionalToList (lookupRecordData objectId b)
+  , sec <- snd (freezeRefs d)
+  , not (unwrittenBalanceOf b objectId d sec)
+  , not (lotOfClass cls sec b) ]
+
+lotOfClass : Text -> Text -> Book -> Bool
+lotOfClass cls sec b = case lookupSecurity sec b of
+  Some (OcfRecordDataStockIssuance iss) -> iss.stock_class_id == cls
+  _ -> False
+
+-- The stock classes a record names and the securities whose lots it carries quantities of, as a
+-- freeze reads them.
+freezeRefs : OcfRecordData -> ([Text], [Text])
+freezeRefs d = case d of
+  OcfRecordDataStockClassSplit _ -> ([], [])
+  OcfRecordDataStockHold h | h.hold_type == OcfHoldTypeRegisterSettlement -> ([], [h.security_id])
+  _ -> quantityRefs d
+
+withdrawSplit : Text -> Book -> Update Book
+withdrawSplit cls b0 = do
+  e <- requireEpoch cls b0
+  w <- case e.split_window of
+    None -> abort ("stock class " <> cls <> " has no split window to withdraw")
+    Some w -> pure w
+  when w.converted
+    (abort ("split " <> w.split_id <> "'s window has settled units; it can no longer be withdrawn"))
+  entry <- requireRecord w.split_id b0
+  case entry.ocf_data of
+    OcfRecordDataStockClassSplit sp | sp.stock_class_id == cls -> pure ()
+    _ -> abort ("record " <> w.split_id <> " is not a split of stock class " <> cls)
+  b1 <- replaceEpoch (e with splits = splitsWithout w.split_id e.splits; split_window = None) b0
+  b2 <- removeRecord w.split_id b1
+  releaseId IdNamespaceObject w.split_id b2

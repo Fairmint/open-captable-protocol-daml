@@ -15,7 +15,7 @@ import DA.List (dedup)
 import DA.Optional (optionalToList)
 import Fairmint.OpenCapTable.Types.ObjectType (OcfObjectType(..))
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.State (maxTranchesPerSecurity)
+import Fairmint.OpenCapTable.State (SplitWindow(..), maxTranchesPerSecurity)
 
 -- | A reference a record makes, checked after the write's last operation against the final
 -- working set, so a batch may reference a record it creates later. Definitions edited or deleted
@@ -24,7 +24,7 @@ import Fairmint.OpenCapTable.State (maxTranchesPerSecurity)
 --
 -- The register checks only the references it uses: a security's stakeholder, its stock class and
 -- vesting terms, a plan's classes, the security an instrument record is on, a trigger an exercise
--- or conversion names and the split a reissuance names. OCF has no referential integrity, so the
+-- or conversion names and the split a reissuance names (which must also be past withdrawal). OCF has no referential integrity, so the
 -- references the register only stores (a document's related objects, a financing's issuances, a
 -- valuation's class, legends, conversion targets, an issuance's plan, a capitalization definition,
 -- a vesting record's condition) are the SDK's to check.
@@ -40,6 +40,10 @@ data Requirement
     -- in the write must show the lot is gone, since without keys the ledger cannot tell an ended
     -- lot from one the writer left out.
     RequireStatelessOrEnded with label : Text; security_id : Text; stateless_types : [OcfObjectType]
+  | -- | A split with this object ID exists and can no longer be withdrawn: its class's epoch is in
+    -- the write and has no window open on it with nothing settled. A withdrawal deletes the split
+    -- record and cannot find the records naming it, so none may name it while it could be withdrawn.
+    RequireFinalSplit with label : Text; split_id : Text
   deriving (Eq, Ord, Show)
 
 -- | How requirements see the working set.
@@ -49,6 +53,9 @@ data Lookups = Lookups
     security : Text -> Optional OcfRecordData
     -- Whether a record in the working set consumed (ended) the security's lot
     consumed : Text -> Bool
+    -- The open split window of a stock class's epoch, by class ID; None when the epoch is not in
+    -- the write
+    split_window : Text -> Optional (Optional SplitWindow)
 
 issuanceObjectTypes : [OcfObjectType]
 issuanceObjectTypes =
@@ -166,7 +173,8 @@ requirementsOf d = dedup $ case d of
   OcfRecordDataStockPlan x -> map (stockClassRef ("Stock plan " <> x.id <> " stock class")) x.stock_class_ids
   OcfRecordDataStockPlanPoolAdjustment x -> [stockPlanRef "Stock plan pool adjustment" x.stock_plan_id]
   OcfRecordDataStockPlanReturnToPool x -> [stockPlanRef "Stock plan return to pool" x.stock_plan_id]
-  OcfRecordDataStockReissuance _ -> []
+  OcfRecordDataStockReissuance x ->
+    map (\sp -> RequireFinalSplit with label = "Stock reissuance " <> x.id <> " split"; split_id = sp) (optionalToList x.split_transaction_id)
   OcfRecordDataStockRepurchase _ -> []
   OcfRecordDataStockRetraction _ -> []
   OcfRecordDataStockTransfer _ -> []
@@ -216,6 +224,17 @@ checkRequirement l r = case r of
         if trigger_id `elem` map (.trigger_id) c.conversion_triggers then pure ()
         else Left (label <> " trigger not found: " <> trigger_id)
       _ -> Left (label <> " security not found: " <> security_id)
+  RequireFinalSplit with label; split_id ->
+    case l.record split_id of
+      Some (OcfRecordDataStockClassSplit sp) -> case l.split_window sp.stock_class_id of
+        None -> Left (label <> " " <> split_id <> ": give the epoch of stock class " <> sp.stock_class_id
+          <> " to show the split can no longer be withdrawn")
+        Some (Some w) | w.split_id == split_id && not w.converted ->
+          Left (label <> " " <> split_id <> ": its window on stock class " <> sp.stock_class_id
+            <> " is open with nothing settled, so it can still be withdrawn; name it once the class unfreezes or the window settles units")
+        Some _ -> pure ()
+      Some d -> Left (label <> " " <> split_id <> " is a " <> show (recordObjectType d) <> ", not one of " <> show [OcfObjectTypeTxStockClassSplit])
+      None -> Left (label <> " not found: " <> split_id)
   RequireStatelessOrEnded with label; security_id; stateless_types ->
     case l.security security_id of
       Some d | recordObjectType d `elem` stateless_types -> pure ()

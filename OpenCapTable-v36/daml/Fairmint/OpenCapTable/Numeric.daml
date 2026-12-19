@@ -1,8 +1,17 @@
 -- The shared floor function and the other quantity arithmetic the ledger, the SDK and apiv2 must compute identically.
 module Fairmint.OpenCapTable.Numeric
   ( floorMulDiv
+  , floorMulDivAt
   , scaleByRatio
+  , scaleByRatioAt
+  , scaleByRatioWithin
+  , maxDecimal
+  , offsetMod
+  , addOffsetMod
   , mulHalfEven
+  , divRatioHalfEven
+  , wholeRatio
+  , sameWholeRatio
   ) where
 
 import qualified DA.Numeric as N
@@ -13,9 +22,10 @@ import Fairmint.OpenCapTable.Types.Stock (OcfRatio(..))
 -- it, so it never overstates a quantity, and shared test vectors pin it.
 --
 -- It works in units of 10^-10 held as `Numeric 0` integers, where x·a/b = X·A/B units. It splits
--- X = qX·B + rX and computes ⌊rX·A/B⌋ by long multiplication over base-10^9 digits of A, so every
--- intermediate stays below 2·B·10^9. It is exact for any b below 5·10^18 in value, and aborts,
--- failing closed, when x < 0, a < 0 or b <= 0, or when the result itself exceeds a Decimal.
+-- X = qX·B + rX and computes ⌊rX·A/B⌋ by binary long multiplication over the bits of A, reducing
+-- modulo B at every step, so no intermediate exceeds the larger of A, B and the result. It is
+-- exact for every Decimal operand, and aborts, failing closed, when x < 0, a < 0 or b <= 0, or
+-- when the result itself exceeds a Decimal.
 floorMulDiv : Decimal -> Decimal -> Decimal -> Decimal
 floorMulDiv x a b
   | x < 0.0 || a < 0.0 = error "floorMulDiv: negative operand"
@@ -26,11 +36,135 @@ floorMulDiv x a b
           bUnits = toUnits b
           qx = floorDivUnits xUnits bUnits
           rx = xUnits - qx * bUnits
-      in fromUnits (qx * aUnits + mulDivFloor rx aUnits bUnits)
+      in fromUnits (qx * aUnits + fst (mulDivFloorRest rx aUnits bUnits))
+
+-- | ⌊(o + x) · a / b⌋ − ⌊o · a / b⌋ at scale 10, computed exactly without forming o + x or either
+-- floored total, which can exceed a Decimal although the difference fits (2 · (o + x) under 2:1
+-- with o = x = 4.5e27). In units, with O = qO·B + rO and X = qX·B + rX, the difference is
+-- qX·A + ⌊(rO + rX)·A/B⌋ − ⌊rO·A/B⌋; when rO + rX reaches B, its floor is A + ⌊(rO + rX − B)·A/B⌋.
+-- Each added term is non-negative, so no partial sum exceeds the result, and the two floors use
+-- `mulDivFloorRest`, bounded as in `floorMulDiv`. At o = 0 it is `floorMulDiv`. It aborts, failing
+-- closed, on the same operands as `floorMulDiv`, when o < 0, and when the result exceeds a Decimal.
+floorMulDivAt : Decimal -> Decimal -> Decimal -> Decimal -> Decimal
+floorMulDivAt o x a b
+  | o < 0.0 || x < 0.0 || a < 0.0 = error "floorMulDivAt: negative operand"
+  | b <= 0.0 = error "floorMulDivAt: non-positive divisor"
+  | otherwise =
+      let oUnits = toUnits o
+          xUnits = toUnits x
+          aUnits = toUnits a
+          bUnits = toUnits b
+          ro = oUnits - floorDivUnits oUnits bUnits * bUnits
+          qx = floorDivUnits xUnits bUnits
+          rx = xUnits - qx * bUnits
+          below = fst (mulDivFloorRest ro aUnits bUnits)
+          rest =
+            if rx >= bUnits - ro
+              then (aUnits - below) + fst (mulDivFloorRest (rx - (bUnits - ro)) aUnits bUnits)
+              else fst (mulDivFloorRest (ro + rx) aUnits bUnits) - below
+      in fromUnits (qx * aUnits + rest)
 
 -- | Scales a quantity by a split ratio (numerator / denominator), flooring at scale 10.
 scaleByRatio : OcfRatio -> Decimal -> Decimal
 scaleByRatio r q = floorMulDiv q r.numerator r.denominator
+
+-- | `scaleByRatio` when its result fits a Decimal, None when it exceeds one (`floorMulDivWithin`),
+-- for a bound that may lie beyond a Decimal although every record compared with it fits.
+scaleByRatioWithin : OcfRatio -> Decimal -> Optional Decimal
+scaleByRatioWithin r q = floorMulDivWithin q r.numerator r.denominator
+
+-- | The largest Decimal.
+maxDecimal : Decimal
+maxDecimal = 9999999999999999999999999999.9999999999
+
+-- | ⌊x · a / b⌋ (`floorMulDiv`) when it fits a Decimal, None when it exceeds one. It never forms
+-- the out-of-range product: with X = qX·B + rX, the result is qX·A + ⌊rX·A/B⌋ and the floor is
+-- below A, so it compares qX with ⌊(max − floor) / A⌋ before multiplying. It aborts, failing
+-- closed, on the operands `floorMulDiv` refuses.
+floorMulDivWithin : Decimal -> Decimal -> Decimal -> Optional Decimal
+floorMulDivWithin x a b
+  | x < 0.0 || a < 0.0 = error "floorMulDivWithin: negative operand"
+  | b <= 0.0 = error "floorMulDivWithin: non-positive divisor"
+  | otherwise =
+      let xUnits = toUnits x
+          aUnits = toUnits a
+          bUnits = toUnits b
+          qx = floorDivUnits xUnits bUnits
+          rx = xUnits - qx * bUnits
+          rest = fst (mulDivFloorRest rx aUnits bUnits)
+          room = toUnits maxDecimal - rest
+      in if qx == 0.0 || aUnits == 0.0 || qx <= floorDivUnits room aUnits
+           then Some (fromUnits (qx * aUnits + rest))
+           else None
+
+-- | The shares from o to o + x of a quantity scaled by a split ratio: f(o + x) − f(o), where f is
+-- `scaleByRatio` (`floorMulDivAt`).
+scaleByRatioAt : OcfRatio -> Decimal -> Decimal -> Decimal
+scaleByRatioAt r o x = floorMulDivAt o x r.numerator r.denominator
+
+-- | An offset reduced modulo a split's denominator `b`: o − ⌊o / b⌋ · b, in [0, b). `floorMulDivAt`
+-- reads its offset only modulo b (f(o + x) − f(o) is the same for o and o + b), so an offset kept
+-- reduced scales every piece the same and never exceeds b, which a Decimal holds. It never forms
+-- the quotient's product beyond o. It aborts, failing closed, when o < 0 or b <= 0.
+offsetMod : Decimal -> Decimal -> Decimal
+offsetMod b o
+  | o < 0.0 = error "offsetMod: negative offset"
+  | b <= 0.0 = error "offsetMod: non-positive divisor"
+  | otherwise =
+      let oUnits = toUnits o
+          bUnits = toUnits b
+      in fromUnits (oUnits - floorDivUnits oUnits bUnits * bUnits)
+
+-- | (o + x) modulo `b` (`offsetMod`), without forming o + x: both are reduced first, and their sum
+-- wraps by subtracting b − x, so no intermediate reaches b. It aborts on the same operands as
+-- `offsetMod`.
+addOffsetMod : Decimal -> Decimal -> Decimal -> Decimal
+addOffsetMod b o x =
+  let o' = offsetMod b o
+      x' = offsetMod b x
+  in if o' >= b - x' then o' - (b - x') else o' + x'
+
+-- | Whether a ratio is a whole number (numerator a multiple of denominator), so that scaling by it
+-- never floors. It tests the remainder in units of 10^-10 and never forms the quotient, which can
+-- exceed an Int or a Decimal although every quantity scaled by the ratio fits. A non-positive
+-- ratio is not whole.
+wholeRatio : OcfRatio -> Bool
+wholeRatio r
+  | r.numerator <= 0.0 || r.denominator <= 0.0 = False
+  | otherwise =
+      let n = toUnits r.numerator
+          d = toUnits r.denominator
+      in n - floorDivUnits n d * d == 0.0
+
+-- | Whether two ratios are the same whole number, so that dividing by one and then the other is
+-- the same function in either order. It compares their quotients in `Numeric 0`, which always fit.
+sameWholeRatio : OcfRatio -> OcfRatio -> Bool
+sameWholeRatio r s =
+  wholeRatio r && wholeRatio s
+    && floorDivUnits (toUnits r.numerator) (toUnits r.denominator) == floorDivUnits (toUnits s.numerator) (toUnits s.denominator)
+
+-- | A per-share price in a split's new units: p · denominator / numerator at scale 10, rounded
+-- half-even, computed exactly for every Decimal ratio and price, with intermediates bounded as in
+-- `floorMulDiv`. The total a price times a quantity gives stays the same when the quantity is
+-- scaled by the ratio, so a split divides prices and keeps cost bases.
+divRatioHalfEven : OcfRatio -> Decimal -> Decimal
+divRatioHalfEven r p
+  | r.numerator <= 0.0 || r.denominator <= 0.0 = error "divRatioHalfEven: non-positive ratio"
+  | p < 0.0 = negate (divRatioHalfEven r (negate p))
+  | otherwise =
+      let pUnits = toUnits p
+          dUnits = toUnits r.denominator
+          nUnits = toUnits r.numerator
+          qp = floorDivUnits pUnits nUnits
+          rp = pUnits - qp * nUnits
+          (q, rest) = mulDivFloorRest rp dUnits nUnits
+          floored = qp * dUnits + q
+          -- The exact remainder of p · d over n is rest (< n): round up past half, and at half to
+          -- even. It compares rest with n − rest rather than doubling rest, which could overflow.
+          roundUp = rest > nUnits - rest || (rest == nUnits - rest && isOdd floored)
+      in fromUnits (if roundUp then floored + 1.0 else floored)
+  where
+    isOdd n = n - 2.0 * floorDivUnits n 2.0 == 1.0
 
 -- | a · b at scale 10, rounded half-even, as Daml multiplies `Numeric 10` values. A settlement's
 -- buyer cost basis is the share price times the quantity drawn, computed this way, as the trade
@@ -44,30 +178,33 @@ toUnits = N.shift
 fromUnits : Numeric 0 -> Decimal
 fromUnits = N.shift
 
--- ⌊r · a / b⌋ for 0 <= r < b, a >= 0, by long multiplication over the base-10^9 digits of `a`,
--- most significant first. After each digit, (q, rest) hold ⌊r · p / b⌋ and r · p − q · b for the
--- prefix p of `a` read so far, so rest < b and each step's t = rest · 10^9 + r · digit < 2 · b · 10^9.
-mulDivFloor : Numeric 0 -> Numeric 0 -> Numeric 0 -> Numeric 0
-mulDivFloor r a b = fst (foldl step (0.0, 0.0) (digitsOf a))
+-- ⌊r · a / b⌋ and r · a − ⌊r · a / b⌋ · b for 0 <= r < b, a >= 0, by binary long multiplication
+-- over the bits of `a`, most significant first. After each bit, (q, rest) hold ⌊r · p / b⌋ and
+-- r · p − q · b for the prefix p of `a` read so far, so rest < b. Doubling rest and adding r are
+-- done modulo b without forming 2 · rest or rest + r when either would reach b, so every
+-- intermediate stays below b, and q never exceeds the final quotient, which is below a.
+mulDivFloorRest : Numeric 0 -> Numeric 0 -> Numeric 0 -> (Numeric 0, Numeric 0)
+mulDivFloorRest r a b = foldl step (0.0, 0.0) (bitsOf a [])
   where
-    step (q, rest) digit =
-      let t = rest * digitBase + r * digit
-          qt = floorDivUnits t b
-      in (q * digitBase + qt, t - qt * b)
+    step (q, rest) bit =
+      let (q2, rest2) = addMod (q * 2.0, rest) rest
+      in if bit == 1.0 then addMod (q2, rest2) r else (q2, rest2)
+    -- (q, rest) + x over b, for rest < b and 0 <= x < b.
+    addMod (q, rest) x =
+      if rest >= b - x then (q + 1.0, rest - (b - x)) else (q, rest + x)
 
-digitBase : Numeric 0
-digitBase = 1000000000.0
-
--- The base-10^9 digits of n >= 0, most significant first.
-digitsOf : Numeric 0 -> [Numeric 0]
-digitsOf n
-  | n < digitBase = [n]
+-- The bits of n >= 0, most significant first, prepended to acc.
+bitsOf : Numeric 0 -> [Numeric 0] -> [Numeric 0]
+bitsOf n acc
+  | n == 0.0 = acc
   | otherwise =
-      let high = floorDivUnits n digitBase
-      in digitsOf high <> [n - high * digitBase]
+      let half = floorDivUnits n 2.0
+      in bitsOf half ((n - half * 2.0) :: acc)
 
--- ⌊n / d⌋ for n >= 0 and d > 0. `N.div` rounds half-even, so the result is at most one too high.
+-- ⌊n / d⌋ for n >= 0 and d > 0. `N.div` rounds half-even, so its result r is at most one too
+-- high. The test compares (r − 1) · d with n − d rather than r · d with n, because r · d can
+-- exceed the `Numeric 0` range when n is near its top.
 floorDivUnits : Numeric 0 -> Numeric 0 -> Numeric 0
 floorDivUnits n d =
   let r = N.div @0 n d
-  in if r * d > n then r - 1.0 else r
+  in if (r - 1.0) * d > n - d then r - 1.0 else r

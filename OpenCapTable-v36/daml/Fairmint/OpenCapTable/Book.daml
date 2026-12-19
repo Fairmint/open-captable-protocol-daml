@@ -32,10 +32,28 @@ module Fairmint.OpenCapTable.Book
   -- ids
   , claimId
   , releaseId
+  , coveredSecurityClaim
   , markHoldHistory
   , hasHoldHistory
   , markSettlementHistory
   , hasSettlementHistory
+  , markClassSettlementHistory
+  , hasClassSettlementHistory
+  , splitClaim
+  , splitUnitsOf
+  , claimSplitUnits
+  , splitOffsetId
+  , markSplitOffset
+  , hasSplitOffset
+  , markUnwrittenBalance
+  , hasUnwrittenBalance
+  , coveredUnwrittenBalance
+  , releaseUnwrittenBalance
+  , markWrittenOutput
+  , hasWrittenOutput
+  , releaseWrittenOutput
+  , markRetiredOutput
+  , coveredRetiredOutput
   , holdHistoryEndId
   , markHoldHistoryEnd
   , releaseHoldHistoryEnd
@@ -71,11 +89,17 @@ data BookInputs = BookInputs
   with
     -- Stock states the write consumes or reads
     states : [ContractId StockSecurity]
-    -- Epochs of the classes whose stock states the write creates or changes, or whose splits it
-    -- records. The first settlement hold placement or draw in a class on a date consumes its
-    -- epoch (`settlement_holds_through`), so after `CapTable_PlaceHolds` or `CapTable_Settle`
-    -- with settlement holds a caller refetches the class's epoch, and a write in the class built
-    -- on the old one fails and is rebuilt
+    -- Epochs of the classes whose stock states the write creates or changes, whose splits it
+    -- records, withdraws or settles units for, or whose deletion it performs, and of the class of
+    -- every record a correction edits or deletes: a stock issuance (its old and new class, and
+    -- the class of the result of a consolidation that consumed it if the edit changes its class), an
+    -- event or acceleration on a stock security or an event that wrote one (resulting or
+    -- balance), a split; of the class of the ended lot an acceleration with no state in the
+    -- write is on; and of the class of the split a reissuance written or edited here names, which
+    -- shows the split can no longer be withdrawn. Acceptances and vesting starts and events need none. Only a freeze, an
+    -- unfreeze, a split, its withdrawal, the first unit settlement of a split window and a class
+    -- delete replace an epoch, so a write built on an epoch fetched before any number of
+    -- placements, draws or other events stays valid
     epochs : [ContractId StockClassEpoch]
     -- The shards that cover the IDs the write claims or releases, and the shards that cover
     -- these marks, which is how a write learns of hold records it was not given, so their absence
@@ -88,9 +112,44 @@ data BookInputs = BookInputs
     --   security whose stock issuance it edits to a smaller quantity, another class or an earlier
     --   date without the security's state among the inputs, held before or not;
     -- * the end mark (`markHoldHistoryEnd`) a writer-chosen terminal over a state with hold
-    --   history writes, and a recreate of such a state releases
+    --   history writes, and a recreate of such a state releases;
+    -- * the class settlement history mark (`markClassSettlementHistory`) of the class of each
+    --   security on which it places a first settlement hold, and of each class it deletes;
+    -- * for each split unit settlement (`SplitUnits*`): the split unit claims
+    --   (`claimSplitUnits`) of every record it settles and of every origin issuance dated on or
+    --   after the split whose units it reads (an open hold's record too, for a state), and the
+    --   split offset mark (`markSplitOffset`) of every issuance it scales and of the origin of
+    --   every state it scales whose origin is dated on or after the split;
+    -- * the unwritten balance mark (`markUnwrittenBalance`) of each whole stock event that names a
+    --   balance it does not write, and of each stock event naming a balance that a split unit
+    --   settlement reads (`SplitUnitsEvent`, `written_by`) or a restatement deletes; a correction
+    --   of an event without its named balance's issuance among the inputs gives it to show the
+    --   balance was not written. A lineage root without `written_by` reads it when given, to
+    --   refuse a balance the event did write, and needs none;
+    -- * the written output mark (`markWrittenOutput`) of each security a stock event writes under a
+    --   writer-chosen issuance ID, of each security whose stock issuance a restatement deletes, and
+    --   of each security a stock event a restatement deletes names as its output;
+    -- * the retired output mark (`markRetiredOutput`) of each security whose stock issuance a
+    --   restatement deletes with its state ended here while the event that wrote it stays; a
+    --   correction of a record on a security whose issuance a restatement deleted gives it, or the
+    --   shard covering the released security ID, in place of that issuance to show it has no lot
     shards : [ContractId OcfIdShard]
-    -- OCF records the write's references point at, and the records a restatement edits or deletes
+    -- OCF records the write's references point at, and the records a restatement edits or deletes.
+    -- A correction of an issuance, a stock event or an acceleration also needs the issuance of
+    -- each security the record consumes, is on (an acceleration's grant or warrant too) or wrote
+    -- (its resulting and balance securities; for a balance a whole event only named, the shard
+    -- covering its unwritten balance mark instead; for a security whose issuance a restatement
+    -- deleted with its state, the shard covering its released ID or retired output mark), which is
+    -- how the write learns its stock class. An issuance edit that changes its class also needs its security's state among
+    -- `states`, or the record that consumed the lot here, and for a consolidation that record's
+    -- resulting issuance. A delete of a stock issuance whose security carries a written output mark
+    -- also needs the event that wrote it, with the issuances of the securities that event consumed
+    -- and wrote, as for a correction of the event.
+    -- A split unit settlement also needs the records it settles, the origin issuance of each
+    -- security it reads, every output issuance of an event it settles (of any class; not a balance
+    -- the event only named), the event a derived-ID lineage root names in `written_by` with its
+    -- sources' issuances, and, for a state, the records of its open settlement holds not yet
+    -- settled for the split
     records : [OcfRecordCid]
   deriving (Eq, Show)
 
@@ -379,6 +438,7 @@ removeRecord objectId b = do
 -- from an absent one in the records and reads that name it.
 claimId : IdNamespace -> Text -> Book -> Update Book
 claimId ns id b = do
+  requireWriterNamespace ns
   when (id == "") (abort "an empty ID cannot be claimed")
   when (isDerivedForm b.context id)
     (abort ("ID " <> id <> " has this cap table's derived form and cannot be claimed"))
@@ -388,6 +448,13 @@ claimId ns id b = do
   when (Set.member hash slot.claimed)
     (abort ((if ns == IdNamespaceSecurity then "security ID" else "ID") <> " already used: " <> id))
   insertHash prefix slot hash b
+
+-- Writers name object and security IDs only; every other namespace holds the register's own marks
+-- and split claims, which no writer may forge or release.
+requireWriterNamespace : IdNamespace -> Update ()
+requireWriterNamespace ns =
+  unless (ns == IdNamespaceObject || ns == IdNamespaceSecurity)
+    (abort ("the " <> namespaceTag ns <> " namespace holds the register's own marks"))
 
 -- | Marks a security at its first hold. A write is not given the states and records it leaves
 -- out, and a terminal event archives a state, so the mark is how a later write learns the
@@ -409,6 +476,143 @@ markSettlementHistory = markSecurity IdNamespaceSettlementHistory "settlement hi
 -- | Whether a settlement hold was ever placed on the security (`markSettlementHistory`).
 hasSettlementHistory : Text -> Book -> Update Bool
 hasSettlementHistory = hasSecurityMark IdNamespaceSettlementHistory "settlement history"
+
+-- | Marks a stock class at its first settlement hold. Never released: its lots' hold records name
+-- the class, so a class with the mark is never deleted.
+markClassSettlementHistory : Text -> Book -> Update Book
+markClassSettlementHistory cls = markKey IdNamespaceClassSettlementHistory ("the class settlement history mark of stock class " <> cls) cls
+
+-- | Whether a settlement hold was ever placed in the stock class (`markClassSettlementHistory`).
+hasClassSettlementHistory : Text -> Book -> Update Bool
+hasClassSettlementHistory cls = hasKey IdNamespaceClassSettlementHistory ("the class settlement history mark of stock class " <> cls) cls
+
+-- | The key of a record's split unit claim: the record's object ID and the split's.
+splitClaim : Text -> Text -> Text
+splitClaim objectId splitId = encodeFields [objectId, splitId]
+
+-- | How a record was settled for a split, if it was (`claimSplitUnits`).
+splitUnitsOf : Text -> Text -> Book -> Update (Optional SplitMode)
+splitUnitsOf objectId splitId b = do
+  let key = splitClaim objectId splitId
+      what = "the split units of record " <> objectId <> " for split " <> splitId
+  scaled <- hasKey IdNamespaceSplitScaled what key b
+  stated <- hasKey IdNamespaceSplitStated what key b
+  pure (if scaled then Some SplitScaled else if stated then Some SplitStated else None)
+
+-- | Records that a record's units were settled for a split, once: a record settled either way is
+-- refused. Never released.
+claimSplitUnits : SplitMode -> Text -> Text -> Book -> Update Book
+claimSplitUnits mode objectId splitId b = do
+  settled <- splitUnitsOf objectId splitId b
+  when (isSome settled)
+    (abort ("record " <> objectId <> " is already settled for split " <> splitId))
+  let ns = case mode of
+        SplitScaled -> IdNamespaceSplitScaled
+        SplitStated -> IdNamespaceSplitStated
+      hash = claimHash ns (splitClaim objectId splitId)
+  (prefix, slot) <- coveringShard (hashBitList hash) ("the split units of record " <> objectId <> " for split " <> splitId) b
+  insertHash prefix slot hash b
+
+-- | The key of an issuance's split offset mark: its object ID, the split's ID and the offset.
+splitOffsetId : Text -> Text -> Decimal -> Text
+splitOffsetId objectId splitId offset = encodeFields [objectId, splitId, show offset]
+
+-- | Records the offset at which an issuance was scaled for a split: the shares of its source that
+-- came before it in its event's partition, in pre-split units (0 for a lineage root). Its state is
+-- scaled at the same offset, so the two agree. Never released.
+markSplitOffset : Text -> Text -> Decimal -> Book -> Update Book
+markSplitOffset objectId splitId offset =
+  markKey IdNamespaceSplitOffset ("the split offset of record " <> objectId <> " for split " <> splitId) (splitOffsetId objectId splitId offset)
+
+-- | Whether an issuance was scaled for a split at this offset (`markSplitOffset`).
+hasSplitOffset : Text -> Text -> Decimal -> Book -> Update Bool
+hasSplitOffset objectId splitId offset =
+  hasKey IdNamespaceSplitOffset ("the split offset of record " <> objectId <> " for split " <> splitId) (splitOffsetId objectId splitId offset)
+
+-- | Marks a whole stock event that names a balance security it did not write, which OCF allows
+-- and does not resolve. A split unit settlement of the event reads it, so that the named security
+-- is not taken for the event's output (`SplitUnitsEvent`, `written_by`).
+markUnwrittenBalance : Text -> Book -> Update Book
+markUnwrittenBalance eventId =
+  markKey IdNamespaceUnwrittenBalance ("the unwritten balance mark of record " <> eventId) eventId
+
+-- | Whether a stock event named a balance it did not write (`markUnwrittenBalance`).
+hasUnwrittenBalance : Text -> Book -> Update Bool
+hasUnwrittenBalance eventId =
+  hasKey IdNamespaceUnwrittenBalance ("the unwritten balance mark of record " <> eventId) eventId
+
+-- | `hasUnwrittenBalance` when a shard in the write covers the mark, else None.
+coveredUnwrittenBalance : Text -> Book -> Optional Bool
+coveredUnwrittenBalance eventId b =
+  let hash = claimHash IdNamespaceUnwrittenBalance eventId
+      bits = hashBitList hash
+  in fmap (\(_, slot) -> Set.member hash slot.claimed) (coveringFrom (T.implode (take 8 bits)) (drop 8 bits) b.shards)
+
+-- | Releases the mark of a deleted event, if it has one, so a new record under its ID starts clean.
+releaseUnwrittenBalance : Text -> Book -> Update Book
+releaseUnwrittenBalance eventId b = do
+  let hash = claimHash IdNamespaceUnwrittenBalance eventId
+  (prefix, slot) <- coveringShard (hashBitList hash) ("the unwritten balance mark of record " <> eventId) b
+  if not (Set.member hash slot.claimed) then pure b else do
+    b1 <- archiveShardOriginal slot b
+    pure b1 with
+      shards = Map.insert prefix (ShardSlot with original = None; claimed = Set.delete hash slot.claimed) b1.shards
+
+-- | Marks a security a stock event wrote under a writer-chosen issuance ID, which a restatement may
+-- delete (a derived one it never does). The event's split unit settlement reads every output's
+-- issuance, so the mark is how a delete of that issuance learns its writer exists without being
+-- given it (`RestateDelete`). It stays while the event does, and while it stays a delete of the
+-- issuance keeps the security ID claimed, for good (`markRetiredOutput`), so no other record
+-- writes that security while the event's settlement reads it as its own output (the check below
+-- is a backstop). Released when the event is deleted (`releaseWrittenOutput`).
+markWrittenOutput : Text -> Book -> Update Book
+markWrittenOutput sec b = do
+  marked <- hasWrittenOutput sec b
+  when marked
+    (abort ("security " <> sec <> " is the output of a stock event that stays; delete that event to write it again"))
+  markSecurity IdNamespaceWrittenOutput "written output" sec b
+
+-- | Whether a kept stock event wrote the security under a writer-chosen issuance ID (`markWrittenOutput`).
+hasWrittenOutput : Text -> Book -> Update Bool
+hasWrittenOutput = hasSecurityMark IdNamespaceWrittenOutput "written output"
+
+-- | Releases the written output mark of a security a deleted event wrote, if it has one.
+releaseWrittenOutput : Text -> Book -> Update Book
+releaseWrittenOutput sec b = do
+  let hash = claimHash IdNamespaceWrittenOutput sec
+  (prefix, slot) <- coveringShard (hashBitList hash) ("the written output mark of security " <> sec) b
+  if not (Set.member hash slot.claimed) then pure b else do
+    b1 <- archiveShardOriginal slot b
+    pure b1 with
+      shards = Map.insert prefix (ShardSlot with original = None; claimed = Set.delete hash slot.claimed) b1.shards
+
+-- | Marks a security whose issuance a restatement deleted with its ended state while the stock
+-- event that wrote it (`markWrittenOutput`) stays. That event's split unit settlement reads its
+-- outputs by security ID, so the ID stays claimed for good rather than released: no other record
+-- writes the security and is scaled as the event's output. The mark shows instead that the
+-- security has no lot (`refuseFrozenClass`). Never released: the ID never is.
+markRetiredOutput : Text -> Book -> Update Book
+markRetiredOutput = markSecurity IdNamespaceRetiredOutput "retired output"
+
+-- | Whether a security is retired (`markRetiredOutput`), when a shard in the write covers its mark,
+-- else None.
+coveredRetiredOutput : Text -> Book -> Optional Bool
+coveredRetiredOutput sec b =
+  let hash = claimHash IdNamespaceRetiredOutput sec
+      bits = hashBitList hash
+  in fmap (\(_, slot) -> Set.member hash slot.claimed) (coveringFrom (T.implode (take 8 bits)) (drop 8 bits) b.shards)
+
+markKey : IdNamespace -> Text -> Text -> Book -> Update Book
+markKey ns what key b = do
+  let hash = claimHash ns key
+  (prefix, slot) <- coveringShard (hashBitList hash) what b
+  if Set.member hash slot.claimed then pure b else insertHash prefix slot hash b
+
+hasKey : IdNamespace -> Text -> Text -> Book -> Update Bool
+hasKey ns what key b = do
+  let hash = claimHash ns key
+  (_, slot) <- coveringShard (hashBitList hash) what b
+  pure (Set.member hash slot.claimed)
 
 markSecurity : IdNamespace -> Text -> Text -> Book -> Update Book
 markSecurity ns what sec b = do
@@ -459,9 +663,20 @@ insertHash prefix slot hash b = do
     shards = foldl (\m (p, c) -> Map.insert p (ShardSlot with original = None; claimed = c) m)
       (Map.delete prefix b1.shards) parts
 
+-- | Whether a security ID is claimed, when a shard in the write covers its claim, else None. Every
+-- issuance claims its security ID and a stock issuance's is released only with its deletion and
+-- its ended state, so an unclaimed writer-chosen ID has no issuance and no lot. A derived ID is
+-- never claimed, so this shows nothing for one.
+coveredSecurityClaim : Text -> Book -> Optional Bool
+coveredSecurityClaim sec b =
+  let hash = claimHash IdNamespaceSecurity sec
+      bits = hashBitList hash
+  in fmap (\(_, slot) -> Set.member hash slot.claimed) (coveringFrom (T.implode (take 8 bits)) (drop 8 bits) b.shards)
+
 -- | Releases the ID of a record a restatement deletes. Shards never merge.
 releaseId : IdNamespace -> Text -> Book -> Update Book
 releaseId ns id b = do
+  requireWriterNamespace ns
   let hash = claimHash ns id
   (prefix, slot) <- coveringShard (hashBitList hash) ("the ID " <> id) b
   unless (Set.member hash slot.claimed) (abort ("ID " <> id <> " is not claimed"))
