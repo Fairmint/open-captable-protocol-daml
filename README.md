@@ -120,9 +120,10 @@ complete before it unfreezes.
      that security as an output. Such a deletion keeps the output's security ID claimed for good and
      marks it `retired_output`, so no other record writes that security and is scaled as the event's
      output. Once C is unfrozen, the event is corrected with the shard covering that mark in place
-     of the issuance; the deletion itself needs the shards covering both marks. A deletion that did
-     not end the lot's state here (the lot was consumed) or whose state an event derived an ID from
-     marks nothing, so a correction of the event stays refused.
+     of the issuance; the deletion itself needs the shards covering both marks. Such an output that
+     a record consumed keeps its issuance while the event and that record both stay: the record
+     still reads the lot. Delete either with it; deleted with the record, the output is retired the
+     same way.
 
    The register does not check that a lineage still sums after a correction. An ended source is not
    on the ledger to read, so it takes as written an edit of an event's quantity, of its balance's
