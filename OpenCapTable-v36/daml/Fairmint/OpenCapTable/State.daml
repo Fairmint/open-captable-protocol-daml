@@ -47,7 +47,10 @@ data OpenHold = OpenHold
     hold_type : OcfHoldType
     -- The settlement ID, or the stop's case or order reference
     reference : Text
-    -- The class's splits dated on or before the hold's date
+    -- The TX_STOCK_HOLD's date
+    date : Date
+    -- The units its quantity is in: the class's splits dated on or before its date that the
+    -- quantity reflects
     split_epoch : Int
     -- Some (> 0) iff REGISTER_SETTLEMENT
     quantity : Optional Decimal
@@ -90,7 +93,8 @@ template StockSecurity
     last_event_date : Date
     -- The OCF record that created this security
     origin_transaction_id : Text
-    -- > 0, in the units of the splits it has applied
+    -- > 0, in the units of the class's splits dated on or before last_event_date that it reflects
+    -- (split_epoch)
     quantity : Decimal
     -- Security-level events so far
     seq : Int
@@ -248,7 +252,8 @@ findHold holdId s = case filter (\h -> h.hold_id == holdId) s.holds of
 -- STOCK CLASS EPOCH
 -- =============================================================================
 
--- | A split recorded on a class's epoch.
+-- | A split recorded on a class's epoch. An epoch keeps its splits in date order; splits that
+-- share a date keep the order they were recorded in.
 data RecordedSplit = RecordedSplit
   with
     -- The TX_STOCK_CLASS_SPLIT
@@ -256,26 +261,29 @@ data RecordedSplit = RecordedSplit
     date : Date
     -- New shares per old share; numerator and denominator > 0
     ratio : OcfRatio
+    -- Its place in the order the class's splits were recorded: one more than the highest recorded
+    -- before it. A state stale by one split is missing the latest recorded one dated on or before
+    -- its last event, which the date order alone cannot tell (`SplitUnitsState`).
+    recorded : Int
   deriving (Eq, Show)
 
--- | The class's split list and freeze flag, kept apart from its `StockClass` so that a class edit
--- does not fail trades in flight. Every write that creates or changes a stock state in the class
--- fetches it; a freeze, a split, an unfreeze and the class's deletion consume it, so exactly one
--- is active per class. The first settlement hold placement or draw in the class on a new date
--- consumes it too, to raise `settlement_holds_through`: on a traded class, once a trading day, so
--- a write in flight that fetched the old epoch then fails and is rebuilt (`BookInputs.epochs`).
+-- | The class's split list, freeze flag and open split window, kept apart from its `StockClass`
+-- so that a class edit does not fail trades in flight. Every write that creates or changes a stock
+-- state in the class fetches it. Only the class's creation, a freeze, an unfreeze, recording or
+-- withdrawing a split, the first unit settlement of a split window and the class's deletion
+-- consume it, so exactly one is active per class. Placements, cancellations, draws and every other
+-- event only fetch it, so a write built on any earlier epoch of an unfrozen class stays valid until
+-- the next freeze.
 template StockClassEpoch
   with
     context : Context
     stock_class_id : Text
     frozen : Bool
-    -- Dates strictly increase (two splits on one date are recorded as one; see `applySplitRecord`);
-    -- at most 64
+    -- In date order, splits on one date in the order recorded; at most 64
     splits : [RecordedSplit]
-    -- The date of the class's latest settlement hold placement or draw, if any. Hold records are
-    -- never restated, and a split dated on or before one would change the units its quantity is
-    -- read in or void a trade that settled, so no split is dated on or before it.
-    settlement_holds_through : Optional Date
+    -- The split whose window is open. Set when a split is recorded and cleared by
+    -- UpdateUnfreezeClass; only a frozen class has one.
+    split_window : Optional SplitWindow
   where
     signatory context.issuer, context.system_operator, context.transfer_agent
 
@@ -287,20 +295,49 @@ template StockClassEpoch
         kind = "STOCK_CLASS_EPOCH"
         key = stock_class_id
 
+-- | A split's window: from the split's record until the class unfreezes. The class is frozen
+-- throughout, so every record of the class dated on or after the split that exists while the
+-- window is open was written before the split.
+data SplitWindow = SplitWindow
+  with
+    split_id : Text
+    -- True once a record's units were settled for the split in the window; withdrawing the split
+    -- (`UpdateWithdrawSplit`) needs False
+    converted : Bool
+  deriving (Eq, Show)
+
+-- | How a record dated on or after a split, written before it, is settled for it: its figures were
+-- in pre-split units and are scaled, or already stated post-split shares and stand.
+data SplitMode = SplitScaled | SplitStated
+  deriving (Eq, Show)
+
 validateStockClassEpoch : StockClassEpoch -> Bool
 validateStockClassEpoch e =
   e.stock_class_id /= "" &&
   length e.splits <= maxSplitsPerClass &&
   unique (map (.split_id) e.splits) &&
+  unique (map (.recorded) e.splits) &&
   all (\s -> s.split_id /= "" && s.ratio.numerator > 0.0 && s.ratio.denominator > 0.0) e.splits &&
-  strictlyIncreasing (map (.date) e.splits)
+  nonDecreasing (map (.date) e.splits) &&
+  optional True (\w -> e.frozen && w.split_id `elem` map (.split_id) e.splits) e.split_window
 
-strictlyIncreasing : Ord a => [a] -> Bool
-strictlyIncreasing xs = and (zipWith (<) xs (drop 1 xs))
+nonDecreasing : Ord a => [a] -> Bool
+nonDecreasing xs = and (zipWith (<=) xs (drop 1 xs))
 
--- | The number of the class's splits dated on or before a date.
+-- | The number of the class's splits dated on or before a date: a prefix, as the list is in date
+-- order.
 splitsOnOrBefore : [RecordedSplit] -> Date -> Int
 splitsOnOrBefore splits d = length (takeWhile (\s -> s.date <= d) splits)
+
+-- | The latest recorded of the splits dated on or before a date, if any.
+latestRecordedOnOrBefore : [RecordedSplit] -> Date -> Optional RecordedSplit
+latestRecordedOnOrBefore splits d = case filter (\s -> s.date <= d) splits of
+  [] -> None
+  x :: xs -> Some (foldl (\a s -> if s.recorded > a.recorded then s else a) x xs)
+
+-- | The class's splits without one.
+splitsWithout : Text -> [RecordedSplit] -> [RecordedSplit]
+splitsWithout splitId = filter (\s -> s.split_id /= splitId)
 
 -- =============================================================================
 -- ID SHARDS
