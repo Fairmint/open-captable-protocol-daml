@@ -2,7 +2,7 @@
 module OpenCapTable.TestHolds where
 
 import DA.Assert ((===))
-import DA.Foldable (forA_, mapA_)
+import DA.Foldable (forA_)
 import DA.List (sort)
 import qualified DA.Map as Map
 import qualified DA.Date as D
@@ -100,6 +100,8 @@ test_holds_settlement_lots_one_stakeholder_one_class = do
   rs <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" holdDay [a, a2]
   length rs === 2
 
+-- The 50-lot bound is a call's, not a trade's: the lots past it are held by a second call under the
+-- same settlement ID, and the trade settles and cancels in several calls too.
 test_holds_at_most_fifty_lots : Script ()
 test_holds_at_most_fifty_lots = do
   env <- standardBook
@@ -109,6 +111,19 @@ test_holds_at_most_fifty_lots = do
   placeHoldsFails env "at most 50 lots" OcfHoldTypeRegisterSettlement "T-1" holdDay lots
   rs <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" holdDay (take 50 lots)
   length rs === 50
+  rest <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" holdDay (drop 50 lots)
+  length rest === 1
+  let holds = rs <> rest
+      cancels = map (\h -> CancelHold with security_id = h.security_id; hold_id = h.hold_id; reason_text = "trade reduced") holds
+  buyer <- SettleBuyerExisting <$> stakeholderCidOf env "SH-B"
+  cancelHoldsFails env "at most 50 holds" holdDay cancels
+  settleFails env "at most 50 lots" "T-1" holdDay buyer (map SettleCancel cancels)
+  draws <- mapA (\h -> SettleDraw <$> drawLot env h.security_id 1.0 1.0 []) holds
+  r1 <- settle env "T-1" holdDay buyer (take 30 draws)
+  r2 <- settle env "T-1" holdDay buyer (take 20 (drop 30 draws))
+  r1.quantity + r2.quantity === 50.0
+  _ <- cancelHolds env holdDay (drop 50 cancels)
+  (.holds) <$> stateOf env "S-M51" >>= (=== [])
 
 test_holds_vested_shares_only : Script ()
 test_holds_vested_shares_only = do
@@ -170,11 +185,23 @@ test_holds_stops_stack_and_lift = do
   _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" holdDay [lot']
   pure ()
 
-test_holds_cap_of_32 : Script ()
-test_holds_cap_of_32 = do
+-- A lot takes any number of stops: a cap would refuse a court order on a lot others already stop.
+test_holds_stops_not_capped : Script ()
+test_holds_stops_not_capped = do
   env <- heldBook
-  mapA_ (\i -> placeStops env ("CASE-" <> show i) holdDay ["S-A2"]) [1 .. 32]
-  placeStopsFails env "already carries 32 holds" "CASE-33" holdDay ["S-A2"]
+  _ <- placeStops env "CASE-1" holdDay ["S-A2"]
+  -- Only a first hold reads the shards, for its marks; leaving them out keeps the script's trace small.
+  forA_ [2 .. 33] \i -> do
+    lot <- stopLot env "S-A2"
+    inputs <- allInputs env
+    placeHoldsWith env (inputs with shards = []; records = []) OcfHoldTypeStopTransfer ("CASE-" <> show i) holdDay [lot]
+  s <- stateOf env "S-A2"
+  map (.reference) s.holds === map (\i -> "CASE-" <> show i) [1 .. 33]
+  -- Their references stay distinct, and the last one lifts like any other.
+  placeStopsFails env "already open" "CASE-33" holdDay ["S-A2"]
+  [h] <- pure (filter (\h -> h.reference == "CASE-33") s.holds)
+  _ <- cancelHolds env holdDay [CancelHold with security_id = "S-A2"; hold_id = h.hold_id; reason_text = "lifted"]
+  length . (.holds) <$> stateOf env "S-A2" >>= (=== 32)
 
 test_holds_cancel_checks : Script ()
 test_holds_cancel_checks = do
