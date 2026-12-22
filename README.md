@@ -117,10 +117,12 @@ complete before it unfreezes.
      whose issuance is dated on or after Ds, when that issuance is stated, or is scaled at an offset
      other than 0 under a ratio that is not a whole number: S applies to the record, or to the
      result, on its own, so it would no longer read in its source's units. The register refuses the
-     issuance's settlement only when such a record, with its result's issuance for a consolidation
-     or reissuance, is among the inputs, so this check is the SDK's. A retraction, an acceptance, a
-     vesting start or event, and a consolidation or reissuance with no result in C carry no quantity
-     of C, so they do not stop the settlement, whatever their date;
+     issuance's settlement for each but an acceleration, by the inputs step 3 asks for. They do not
+     date an acceleration, which takes no shares, so it is refused only when it is among the inputs,
+     and the check for one left out is the SDK's: it would read in other units than its lot, though
+     no share count would change. A retraction, an acceptance, a vesting start or event, and a
+     consolidation or reissuance with no result in C carry no quantity of C, so they do not stop the
+     settlement, whatever their date;
    - a quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div_at` vectors);
    - a scaled record (a settlement hold's included) or state that already took another split of C
      recorded before S and dated after Ds, on or before the record's date or the state's
@@ -200,6 +202,15 @@ complete before it unfreezes.
       lot that never moved, while each acceleration record floors on its own, so several can sum up
       to 10^-10 each below it. The TA's next snapshot counts the state's total; the register refuses
       one below it.
+
+   An issuance settled as stated, or as scaled at an offset other than 0 under a ratio that is not a
+   whole number, needs its lot's fate among the inputs, whether a root or an event's output: its
+   active state, or the record that consumed it. If that record is a consolidation or reissuance
+   dated before Ds, give each resulting security's issuance too, or the shard covering its retired
+   output mark. Without one the settlement aborts, since an event dated before Ds and left out would
+   let the lot's shares double unseen. A state or record the window already settled serves as well.
+   A lot with neither, whose consuming record a correction deleted without recreating its state,
+   cannot be settled so: check for one in step 2.
 
    The offsets these take are the ones the register marked when it scaled the origin issuance
    (`split_offset`; 0 for an origin dated before Ds or stated). Offsets are kept modulo S's ratio

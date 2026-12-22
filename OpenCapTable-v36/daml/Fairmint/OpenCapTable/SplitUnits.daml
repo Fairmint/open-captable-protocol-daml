@@ -48,7 +48,7 @@ import DA.Action (filterA, foldlA, unless, void, when)
 import DA.Foldable (forA_)
 import DA.List (head)
 import qualified DA.Map as Map
-import DA.Optional (fromOptional, isSome, optionalToList)
+import DA.Optional (fromOptional, isNone, isSome, optionalToList)
 import qualified DA.Set as Set
 import Fairmint.OpenCapTable.Book
 import Fairmint.OpenCapTable.Events (notAfterLedgerDate)
@@ -57,6 +57,7 @@ import Fairmint.OpenCapTable.Numeric (addOffsetMod, divRatioHalfEven, offsetMod,
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.OCF.StockHold (StockHoldOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
+import Fairmint.OpenCapTable.References (consumedOn, consumedSecurities)
 import Fairmint.OpenCapTable.Splits (applyOneAt, outstandingBound, outstandingThrough, scaleAt, scaleBalanceTranches, showOutstanding, splitsDatedIn)
 import Fairmint.OpenCapTable.State
 import Fairmint.OpenCapTable.Types.Monetary (OcfMonetary(..))
@@ -551,11 +552,23 @@ settleIssuance mode sp o iss (touched, b) = do
 -- agrees with the issuance only when its figures were pre-split too and it is scaled at offset 0 or
 -- by a ratio that never floors. A consolidation or reissuance carries no quantity, but a result it
 -- wrote in the class dated before the split is read on its own too, and holds the source's shares; one
--- dated on or after it is settled with the event (`splitUnitsEvent`). The register sees only the
--- records among the inputs, so the writer's SDK checks the rest (README, "Writer procedure", step 2).
+-- dated on or after it is settled with the event (`splitUnitsEvent`).
+--
+-- The register sees only the records among the inputs. Such an event left out would let a stated lot
+-- of 100 stand while the split doubles what it became to 200, so the inputs must show what became of
+-- the lot: its active state, since every event that takes a lot's shares ends it, or the record that
+-- consumed it, whose date is then checked. A consolidation or reissuance dated before the split also
+-- needs each result's issuance, or the mark that a correction retired it. An acceleration takes no
+-- shares and neither proof dates one, so the writer's SDK checks for it (README, "Writer procedure",
+-- step 2).
 requireEarlierEventsRead : SplitMode -> RecordedSplit -> Decimal -> StockIssuanceOcfData -> Book -> Update ()
 requireEarlierEventsRead mode sp o iss b =
   unless (mode == SplitScaled && (o == 0.0 || wholeSplit sp)) do
+    let consumers = filter (\(_, entry) -> iss.security_id `elem` consumedSecurities entry.ocf_data) (Map.toList b.records)
+    when (isNone (lookupState iss.security_id b) && null consumers)
+      (abort ("stock issuance " <> iss.id <> " needs security " <> iss.security_id
+        <> "'s active state or the record that consumed it among the inputs, to show no event dated before split "
+        <> sp.split_id <> " took its shares"))
     forA_ (Map.toList b.records) \(objectId, entry) -> do
       let quantityOn = case entry.ocf_data of
             OcfRecordDataVestingAcceleration x -> Some ([x.security_id], x.date)
@@ -569,6 +582,11 @@ requireEarlierEventsRead mode sp o iss b =
       forA_ quantityOn \(secs, d) -> when (iss.security_id `elem` secs && d < sp.date)
         (abort ("record " <> objectId <> " is dated before split " <> sp.split_id <> " and is on security " <> iss.security_id
           <> ", whose issuance is dated on or after it, so the split would apply to the record in other units than to the issuance" <> byHand))
+    forA_ consumers \(objectId, entry) -> when (optional False (< sp.date) (consumedOn entry.ocf_data)) do
+      forA_ (resultingSecurities entry.ocf_data) \sec ->
+        when (isNone (lookupSecurity sec b) && coveredRetiredOutput sec b /= Some True)
+          (abort ("record " <> objectId <> ", dated before split " <> sp.split_id <> ", needs the issuance of its resulting security "
+            <> sec <> " among the inputs, or the shard covering its retired output mark, to show its class and date"))
   where
     resultReadBefore d = any (\sec -> case lookupSecurity sec b of
       Some (OcfRecordDataStockIssuance x) -> x.stock_class_id == iss.stock_class_id && x.date < sp.date
