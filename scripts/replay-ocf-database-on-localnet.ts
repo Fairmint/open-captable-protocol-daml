@@ -25,6 +25,7 @@ import {
   escapeWorkflowCommand,
   groupRowsByPortal,
   hashIdentifier,
+  listSchemaFailures,
   parseReplayOptions,
   preparePortal,
   renderReplayMarkdown,
@@ -680,6 +681,34 @@ function buildReport(params: {
   };
 }
 
+interface BookReport {
+  violations: ReadonlyArray<Record<string, unknown>>;
+}
+
+/** The whole-book check of SDK 0.10 and later, or `undefined` when the installed SDK has none. */
+function loadBookValidator(): ((input: unknown[]) => BookReport) | undefined {
+  const sdk = require('@open-captable-protocol/canton') as { validateOcfBook?: (input: unknown[]) => BookReport };
+  return sdk.validateOcfBook;
+}
+
+/**
+ * Lists every defect of a portal's source data in the replay log, because the replay itself stops at the first one. The
+ * lines hold real identifiers, so they belong in the encrypted log only.
+ */
+function logSourceFindings(rows: DatabaseOcfRow[], validateBook: ReturnType<typeof loadBookValidator>): void {
+  const entry: Record<string, unknown> = {
+    portal: rows[0].portalId,
+    objects: rows.length,
+    schemaFailures: listSchemaFailures(rows),
+  };
+  try {
+    entry['violations'] = validateBook?.(rows.map((row) => row.data)).violations;
+  } catch (error) {
+    entry['validatorError'] = String(error);
+  }
+  console.log(`[ocf-source-findings] ${JSON.stringify(entry)}`);
+}
+
 async function run(options: ReplayOptions): Promise<ReplayReport> {
   const startedAt = new Date();
   const results: PortalReplayResult[] = [];
@@ -698,6 +727,9 @@ async function run(options: ReplayOptions): Promise<ReplayReport> {
 
     const groupedRows = groupRowsByPortal(rows);
     portalCount = groupedRows.size;
+    // Before the ledger work, so the findings are complete even when the replay runs out of time.
+    const validateBook = loadBookValidator();
+    for (const portalRows of groupedRows.values()) logSourceFindings(portalRows, validateBook);
     const context = await initializeReplayLedger((meter) => {
       trafficMeter = meter;
     });
@@ -716,6 +748,7 @@ async function run(options: ReplayOptions): Promise<ReplayReport> {
           durationMs: Date.now() - portalStartedAt,
           success: true,
         });
+        console.log(`[ocf-replay-passed] portal=${portalRows[0].portalId} objects=${portalRows.length}`);
       } catch (error) {
         const failure = toReplayFailure(portalAlias, error);
         results.push({
@@ -734,7 +767,7 @@ async function run(options: ReplayOptions): Promise<ReplayReport> {
           internalFailure.causeExcerpt,
         ].filter((part): part is string => typeof part === 'string' && part.length > 0);
         // Raw diagnostics (portal UUID, real object IDs, upstream excerpts) go only to the
-        // replay log, which CI publishes as the ocf-replay-raw-log-* artifact. They must
+        // replay log, which leaves the runner only encrypted (ocf-replay-raw-log-*). They must
         // never reach public reports, step summaries, or workflow annotations.
         console.error(
           `[ocf-replay-failure] portal=${portalRows[0].portalId} alias=${internalFailure.portalAlias} ` +

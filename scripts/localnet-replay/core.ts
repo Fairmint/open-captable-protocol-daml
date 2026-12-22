@@ -374,6 +374,29 @@ function schemaIssueSummary(issues: Array<{ path: PropertyKey[]; message: string
   return lines.join('; ');
 }
 
+export interface SchemaFailure {
+  id: unknown;
+  objectType: unknown;
+  issues: string[];
+}
+
+/** Every object that fails the strict OCF schema, not only the first. Holds real identifiers. */
+export function listSchemaFailures(rows: DatabaseOcfRow[]): SchemaFailure[] {
+  return rows.flatMap(({ data }) => {
+    const { id, object_type: objectType } = (data ?? {}) as Record<string, unknown>;
+    let issues: string[];
+    try {
+      const result = getOcfSchema(objectType as string).safeParse(data);
+      issues = result.success
+        ? []
+        : result.error.issues.map((issue) => `${issue.path.map(String).join('.') || '/'}: ${issue.message}`);
+    } catch (error) {
+      issues = [causeExcerpt(error)];
+    }
+    return issues.length > 0 ? [{ id, objectType, issues }] : [];
+  });
+}
+
 function prepareRow(row: DatabaseOcfRow, portalAlias: string): PreparedOcfObject {
   const data = requireRecord(row.data, portalAlias);
   const objectId = data['id'];
