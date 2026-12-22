@@ -24,6 +24,8 @@ interface DerivedIdVector {
 
 interface ClaimHashVector {
   namespace: string;
+  /** For a composite ID, the fields whose encoding it is; an ID claimed per OCF object type starts with the type. */
+  fields?: string[];
   id: string;
   encoding: string;
   hash: string;
@@ -124,6 +126,9 @@ const NAMESPACES: Record<string, string> = {
   written_output: 'IdNamespaceWrittenOutput',
   retired_output: 'IdNamespaceRetiredOutput',
 };
+
+/** The namespaces whose ID is an object's: (OCF object_type, object ID). */
+const OBJECT_NAMESPACES = ['object', 'unwritten_balance'];
 
 /** Per field: its UTF-8 byte length in decimal, ":", then the field. */
 export function encodeFields(fields: string[]): string {
@@ -236,6 +241,10 @@ function check(vectors: Vectors): string[] {
   }
   for (const v of vectors.claim_hashes) {
     if (!NAMESPACES[v.namespace]) errors.push(`claim hash ${v.id}: unknown namespace ${v.namespace}`);
+    if (OBJECT_NAMESPACES.includes(v.namespace) && v.fields?.length !== 2)
+      errors.push(`claim hash ${v.id}: needs the fields [object_type, object_id]`);
+    if (v.fields && encodeFields(v.fields) !== v.id)
+      errors.push(`claim hash ${v.id}: fields encode to ${encodeFields(v.fields)}`);
     const encoding = encodeFields([v.namespace, v.id]);
     if (encoding !== v.encoding) errors.push(`claim hash ${v.id}: encoding ${encoding} != ${v.encoding}`);
     const hash = sha256(encoding);
@@ -297,6 +306,13 @@ export function renderDaml(vectors: Vectors): string {
   });
   const first = vectors.derived_ids[0];
   const claims = vectors.claim_hashes.flatMap((v) => [
+    ...(v.fields && OBJECT_NAMESPACES.includes(v.namespace)
+      ? [
+          `  fmap (\\t -> objectClaimId (ObjectKey t ${damlText(v.fields[1])})) (ocfObjectTypeFromValue ${damlText(v.fields[0])}) === Some ${damlText(v.id)}`,
+        ]
+      : v.fields
+        ? [`  encodeFields [${v.fields.map(damlText).join(', ')}] === ${damlText(v.id)}`]
+        : []),
     `  claimHash ${NAMESPACES[v.namespace]} ${damlText(v.id)} === ${damlText(v.hash)}`,
     `  T.take 8 (hashBits (claimHash ${NAMESPACES[v.namespace]} ${damlText(v.id)})) === ${damlText(v.shard_prefix_8)}`,
   ]);
@@ -339,6 +355,7 @@ export function renderDaml(vectors: Vectors): string {
     'import Fairmint.OpenCapTable.Ids',
     'import Fairmint.OpenCapTable.Numeric (addOffsetMod, divRatioHalfEven, floorMulDiv, floorMulDivAt, offsetMod, sameWholeRatio, wholeRatio)',
     'import Fairmint.OpenCapTable.Types.Core (Context(..))',
+    'import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), ocfObjectTypeFromValue)',
     'import Fairmint.OpenCapTable.Types.Stock (OcfRatio(..))',
     '',
     'contextFor : Party -> Party -> Party -> Text -> Context',

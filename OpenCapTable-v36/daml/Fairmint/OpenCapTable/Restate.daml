@@ -18,7 +18,7 @@ import DA.List (dedup)
 import DA.Optional (isNone, isSome, optionalToList)
 import qualified DA.Map as Map
 import qualified DA.Set as Set
-import Fairmint.OpenCapTable.Types.ObjectType (OcfObjectType(..))
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
 import Fairmint.OpenCapTable.Book
 import Fairmint.OpenCapTable.Events (assertNotAfterLedgerDate, checkRequirementIn, notAfterLedgerDate)
 import Fairmint.OpenCapTable.Ids
@@ -82,7 +82,7 @@ data RestateOperation
     -- its released security ID; for a balance a whole event only named, the shard covering its
     -- unwritten balance mark. Acceptances and vesting starts and events need neither.
     RestateEdit OcfRecordData
-  | -- | Deletes a record (in the inputs) by object ID and releases its object ID. A stock
+  | -- | Deletes a record (in the inputs) by object type and ID and releases its object ID. A stock
     -- issuance's lot must end in the same restatement, or the record that consumed it must be among
     -- the inputs or deleted with it. A consumer that stays is checked as if corrected: while a class
     -- it carries a quantity of is frozen for a split the issuance stays, so the write gives the
@@ -92,7 +92,7 @@ data RestateOperation
     -- write gives the shard that covers the security's hold history mark to show it has none. A
     -- stock event that names a balance releases its unwritten balance mark, if it has one
     -- (`markUnwrittenBalance`), so the write gives the shard that covers it.
-    RestateDelete Text
+    RestateDelete ObjectKey
   | -- | Replaces a security's state with its successor, or recreates the state of a security whose
     -- consuming record this restatement deletes. By the end of the restatement the state holds its
     -- origin issuance's quantity, brought through the class's splits since, for its stakeholder, in
@@ -140,10 +140,10 @@ data Progress = Progress
     -- the book as loaded, before the first operation
     loaded : Book
     book : Book
-    -- object IDs edited or deleted so far: each at most once
-    touched : Set.Set Text
+    -- the records edited or deleted so far: each at most once
+    touched : Set.Set ObjectKey
     -- the data of every record deleted
-    deleted : Map Text OcfRecordData
+    deleted : Map ObjectKey OcfRecordData
     -- the securities those records consumed
     deleted_consumed : Set.Set Text
     pending : [Pending]
@@ -172,9 +172,9 @@ nextRun b p = p with book = b; deleted = Map.empty; deleted_consumed = Set.empty
 
 -- Marks a record edited or deleted. Each is corrected at most once per write, and never one the
 -- write created: a create carries the record's final data.
-touch : Text -> Progress -> Update Progress
-touch objectId p = do
-  touched <- touchRecord objectId p.touched p.book
+touch : ObjectKey -> Progress -> Update Progress
+touch key p = do
+  touched <- touchRecord key p.touched p.book
   pure p with touched
 
 -- Whether an edit changes only a split's comments.
@@ -193,8 +193,9 @@ namedBalanceOf d = case d of
   _ -> None
 
 -- Records a package choice wrote (derived IDs), splits and holds are never restated.
-refuseProtected : Context -> Text -> OcfRecordData -> Update ()
-refuseProtected ctx objectId d = do
+refuseProtected : Context -> OcfRecordData -> Update ()
+refuseProtected ctx d = do
+  let objectId = (recordKey d).object_id
   when (isDerivedForm ctx objectId)
     (abort ("record " <> objectId <> " was written by a register choice and is never restated; correct it with a new record"))
   case recordObjectType d of
@@ -207,19 +208,18 @@ restateOne : Progress -> RestateOperation -> Update Progress
 restateOne p op = case op of
   RestateEdit d -> do
     let ctx = p.book.context
-        objectId = (recordView ctx d).object_id
-    p1 <- touch objectId p
-    old <- requireRecord objectId p1.book
+        key = recordKey d
+        objectId = key.object_id
+    p1 <- touch key p
+    old <- requireRecord key p1.book
     -- An edit keeps the securities a record is on, or moves a vesting record between grants, which
     -- have no class: only an issuance's own class can change.
-    refuseFrozenClass p1 objectId old.ocf_data
+    refuseFrozenClass p1 old.ocf_data
     case d of
-      OcfRecordDataStockIssuance _ -> refuseFrozenClass p1 objectId d
+      OcfRecordDataStockIssuance _ -> refuseFrozenClass p1 d
       _ -> pure ()
     -- A split's comments may be corrected: they change nothing the epoch or a state holds.
-    unless (splitCommentsOnly old.ocf_data d) (refuseProtected ctx objectId old.ocf_data)
-    unless (recordObjectType old.ocf_data == recordObjectType d)
-      (abort ("an edit keeps record " <> objectId <> "'s type"))
+    unless (splitCommentsOnly old.ocf_data d) (refuseProtected ctx old.ocf_data)
     when (old.ocf_data == d) (abort ("edit of record " <> objectId <> " changes nothing"))
     -- Which lots a stock event ended is the evidence a later issuance delete relies on, and a
     -- vesting record or acceptance was checked against its security only when written.
@@ -284,14 +284,14 @@ restateOne p op = case op of
               unless (splitsOnOrBefore e.splits n.date == splitsOnOrBefore e.splits o.date)
                 (refuse " may not move earlier across a split of its class")
       _ -> pure ()
-    b1 <- removeRecord objectId p1.book
+    b1 <- removeRecord key p1.book
     b2 <- if oldSec /= newSec
       then do
         b' <- case oldSec of
-          Some s -> releaseId IdNamespaceSecurity s b1
+          Some s -> releaseSecurityId s b1
           None -> pure b1
         case newSec of
-          Some s -> claimId IdNamespaceSecurity s b'
+          Some s -> claimSecurityId s b'
           None -> pure b'
       else pure b1
     -- An edit checks only the references the old record did not make.
@@ -311,12 +311,13 @@ restateOne p op = case op of
           else [])
       _ -> pure []
     pure p1 with book = addRequirements (added <> moved) b3; pending = lotCheck <> p1.pending
-  RestateDelete objectId -> do
+  RestateDelete key -> do
     let ctx = p.book.context
-    p1 <- touch objectId p
-    old <- requireRecord objectId p1.book
-    refuseProtected ctx objectId old.ocf_data
-    refuseFrozenClass p1 objectId old.ocf_data
+        objectId = key.object_id
+    p1 <- touch key p
+    old <- requireRecord key p1.book
+    refuseProtected ctx old.ocf_data
+    refuseFrozenClass p1 old.ocf_data
     when (recordObjectType old.ocf_data == OcfObjectTypeIssuer)
       (abort "the issuer record is never deleted; tear the book down instead")
     b1 <- case old.ocf_data of
@@ -331,30 +332,30 @@ restateOne p op = case op of
         when e.frozen (abort ("stock class " <> objectId <> " is frozen for a split"))
         removeEpoch objectId p1.book
       _ -> pure p1.book
-    b2 <- removeRecord objectId b1
+    b2 <- removeRecord key b1
     -- The securities the event wrote are no longer its outputs, so their issuances leave its
     -- settlement: release their written output marks, but not that of a balance it only named,
     -- which another event may have written. A whole event may name one of its resulting
     -- securities as that balance too: it wrote that one, so its mark is released.
-    onlyNamed <- if isSome (namedBalanceOf old.ocf_data) then hasUnwrittenBalance objectId b2 else pure False
+    onlyNamed <- if isSome (namedBalanceOf old.ocf_data) then hasUnwrittenBalance key b2 else pure False
     let outputs = outputSecurities old.ocf_data
         namedOnly sec = onlyNamed && namedBalanceOf old.ocf_data == Some sec && length (filter (== sec) outputs) == 1
         wrote = filter (not . namedOnly) (dedup outputs)
     b2a <- foldlA (flip releaseWrittenOutput) b2 wrote
-    b2' <- if isSome (namedBalanceOf old.ocf_data) then releaseUnwrittenBalance objectId b2a else pure b2a
-    b3 <- releaseId IdNamespaceObject objectId b2'
+    b2' <- if isSome (namedBalanceOf old.ocf_data) then releaseUnwrittenBalance key b2a else pure b2a
+    b3 <- releaseObjectId key b2'
     -- A stock issuance's security ID waits for the end of the restatement; a warrant's,
     -- convertible's or equity compensation's, which has no state, is released now.
     (b4, pending) <- case (old.ocf_data, issuanceSecurityId old.ocf_data) of
       (OcfRecordDataStockIssuance iss, _) ->
         pure (b3, (PendingIssuanceGone with object_id = objectId; security_id = iss.security_id) :: p1.pending)
       (_, Some s) -> do
-        b' <- releaseId IdNamespaceSecurity s b3
+        b' <- releaseSecurityId s b3
         pure (b', p1.pending)
       (_, None) -> pure (b3, p1.pending)
     pure p1 with
       book = b4
-      deleted = Map.insert objectId old.ocf_data p1.deleted
+      deleted = Map.insert key old.ocf_data p1.deleted
       deleted_consumed = foldr Set.insert p1.deleted_consumed (consumedSecurities old.ocf_data)
       pending
   RestateSetState r -> do
@@ -461,15 +462,15 @@ restateOne p op = case op of
         -- A state is recreated only on an origin issuance the write still holds, and an origin the
         -- write holds is the stock issuance of this security: an ID deleted and written again in
         -- the update names another record.
-        case lookupRecordData r.origin_transaction_id b of
+        case lookupRecordData (stockIssuanceKey r.origin_transaction_id) b of
           Some (OcfRecordDataStockIssuance iss) | iss.security_id == r.security_id -> pure ()
           Some _ -> abort ("record " <> r.origin_transaction_id <> " is not the stock issuance of security " <> r.security_id)
-          None -> when (isSome (lookupRecord r.origin_transaction_id p.loaded))
+          None -> when (isSome (lookupRecord (stockIssuanceKey r.origin_transaction_id) p.loaded))
             (abort ("security " <> r.security_id <> "'s origin issuance " <> r.origin_transaction_id <> " is deleted in this write"))
         -- A recreated state names the issuance that carries its security, when the write has it.
-        forA_ (Map.lookup r.security_id b.securities) \issuanceId ->
-          unless (issuanceId == r.origin_transaction_id)
-            (abort ("security " <> r.security_id <> "'s origin is issuance " <> issuanceId <> ", not " <> r.origin_transaction_id))
+        forA_ (Map.lookup r.security_id b.securities) \issuanceKey ->
+          unless (issuanceKey == stockIssuanceKey r.origin_transaction_id)
+            (abort ("security " <> r.security_id <> "'s origin is issuance " <> issuanceKey.object_id <> ", not " <> r.origin_transaction_id))
         -- Its settlement history decides what rule 7 lets an edit of its issuance do.
         settled <- if held then hasSettlementHistory r.security_id b0 else pure False
         b' <- addState (base with seq = n; settlement_history = settled) b0
@@ -506,7 +507,7 @@ restateOne p op = case op of
 resolvePending : Progress -> Book -> Pending -> Update Book
 resolvePending p book pending = case pending of
   PendingEnd with security_id; origin_transaction_id ->
-    case Map.lookup origin_transaction_id p.deleted of
+    case Map.lookup (stockIssuanceKey origin_transaction_id) p.deleted of
       Some (OcfRecordDataStockIssuance iss) | iss.security_id == security_id -> pure book
       _ -> abort ("a restatement ends security " <> security_id <> "'s state only with the deletion of its origin issuance " <> origin_transaction_id)
   PendingLotAgrees with security_id; issuance_required -> lotAgrees book security_id issuance_required
@@ -524,8 +525,8 @@ resolvePending p book pending = case pending of
     -- a frozen class, and only the result's class is read, so the edit needs only its issuance.
     when class_changed $ forA_ (consumersOf security_id book) \consumer ->
       when (length (consumedSecurities consumer.ocf_data) > 1) do
-        let consumerId = (recordView book.context consumer.ocf_data).object_id
-        refuseFrozenClassesAs (p with book) consumerId
+        let consumerId = (recordKey consumer.ocf_data).object_id
+        refuseFrozenClassesAs (p with book)
           ("stock issuance " <> object_id <> ", which consolidation " <> consumerId <> " consumed, does not change class")
           ("moving stock issuance " <> object_id <> " to another class while consolidation " <> consumerId <> ", which consumed it, stays,")
           consumer.ocf_data ([], outputSecurities consumer.ocf_data)
@@ -561,7 +562,7 @@ resolvePending p book pending = case pending of
     case Map.lookup security_id p.ended of
       Some derived
         | written -> markRetiredOutput security_id book
-        | not derived && not (isDerivedForm book.context security_id) -> releaseId IdNamespaceSecurity security_id book
+        | not derived && not (isDerivedForm book.context security_id) -> releaseSecurityId security_id book
         | otherwise -> pure book
       None -> case consumersOf security_id book of
         -- A consumer this restatement deletes shows it too, unless the state is recreated here.
@@ -570,7 +571,7 @@ resolvePending p book pending = case pending of
            | otherwise -> abort ("a restatement deletes stock issuance " <> object_id <> " only with the end of security "
               <> security_id <> "'s state, or with the record that consumed it among its inputs or deleted with it")
         consumer :: _ -> do
-          let consumerId = (recordView book.context consumer.ocf_data).object_id
+          let consumerId = (recordKey consumer.ocf_data).object_id
           -- The consumer still reads the lot, so no retired output mark may show it has none: that
           -- would take the lot's class off the consumer's frozen-class check. Without the mark, the
           -- writer's correction would need the issuance for good, and its settlement too.
@@ -584,7 +585,7 @@ resolvePending p book pending = case pending of
           -- root naming it (`written_by`), reads its sources' issuances. So while a class the
           -- consumer carries a quantity of is frozen, the issuance stays, as the consumer would if
           -- deleted with it (a settlement may already have run, and the split stay for good).
-          refuseFrozenClassAs (p with book) consumerId
+          refuseFrozenClassAs (p with book)
             ("stock issuance " <> object_id <> ", which record " <> consumerId <> " consumed, is not deleted")
             ("deleting stock issuance " <> object_id <> " while record " <> consumerId <> ", which consumed it, stays,")
             consumer.ocf_data
@@ -602,12 +603,13 @@ keptWriterAllows p book objectId sec = do
   written <$ when written do
     let candidates = filter (\(_, e) -> sec `notElem` consumedSecurities e.ocf_data) (recordsNaming sec book)
         onlyNamed d = namedBalanceOf d == Some sec && length (filter (== sec) (outputSecurities d)) == 1
-        status (wid, e)
+        status (writer, e)
           | not (onlyNamed e.ocf_data) = Some True
-          | otherwise = fmap not (coveredUnwrittenBalance wid book)
+          | otherwise = fmap not (coveredUnwrittenBalance writer book)
         checked = filter (\c -> status c /= Some False) candidates
-    forA_ checked \(wid, e) ->
-      refuseFrozenClassAs (p with book) wid
+    forA_ checked \(writer, e) -> do
+      let wid = writer.object_id
+      refuseFrozenClassAs (p with book)
         ("stock issuance " <> objectId <> ", which record " <> wid <> " wrote, is not deleted")
         ("deleting stock issuance " <> objectId <> " while record " <> wid <> ", which wrote it, stays,")
         e.ocf_data
@@ -623,7 +625,7 @@ keptWriterAllows p book objectId sec = do
 lotAgrees : Book -> Text -> Bool -> Update Book
 lotAgrees book sec issuanceRequired = case lookupState sec book of
   None -> pure book
-  Some st -> case lookupRecordData st.origin_transaction_id book of
+  Some st -> case lookupRecordData (stockIssuanceKey st.origin_transaction_id) book of
     Some (OcfRecordDataStockIssuance iss) | iss.security_id == sec -> do
       unless (iss.stock_class_id == st.stock_class_id)
         (abort ("security " <> sec <> "'s state is in stock class " <> st.stock_class_id <> " and its origin issuance "
@@ -663,27 +665,28 @@ lotAgrees book sec issuanceRequired = case lookupState sec book of
 -- class is never deleted), and its epoch is gone. A stock issuance deleted while the record that
 -- consumed or wrote it stays, or moved to another class while a consolidation that consumed it
 -- stays, is checked through that record (`resolvePending`), which reads it.
-refuseFrozenClass : Progress -> Text -> OcfRecordData -> Update ()
-refuseFrozenClass p objectId =
-  refuseFrozenClassAs p objectId ("record " <> objectId <> " is not corrected") ("a correction of record " <> objectId)
+refuseFrozenClass : Progress -> OcfRecordData -> Update ()
+refuseFrozenClass p d =
+  refuseFrozenClassAs p ("record " <> objectId <> " is not corrected") ("a correction of record " <> objectId) d
+  where objectId = (recordKey d).object_id
 
 -- The same check, naming what it refuses and what needs the inputs it reads.
-refuseFrozenClassAs : Progress -> Text -> Text -> Text -> OcfRecordData -> Update ()
-refuseFrozenClassAs p objectId refused needer d = refuseFrozenClassesAs p objectId refused needer d (quantityRefs d)
+refuseFrozenClassAs : Progress -> Text -> Text -> OcfRecordData -> Update ()
+refuseFrozenClassAs p refused needer d = refuseFrozenClassesAs p refused needer d (quantityRefs d)
 
 -- The same check over the given classes and the classes of the given securities of record `d`.
-refuseFrozenClassesAs : Progress -> Text -> Text -> Text -> OcfRecordData -> ([Text], [Text]) -> Update ()
-refuseFrozenClassesAs p objectId refused needer d (direct, secs) = do
+refuseFrozenClassesAs : Progress -> Text -> Text -> OcfRecordData -> ([Text], [Text]) -> Update ()
+refuseFrozenClassesAs p refused needer d (direct, secs) = do
   classes <- (direct <>) . concat <$> mapA securityClass secs
   forA_ (filter (not . deletedClass) (dedup classes)) \cls -> do
     e <- requireEpoch cls p.book
     when e.frozen
       (abort ("stock class " <> cls <> " is frozen for a split, so " <> refused))
   where
-    deletedClass cls = case Map.lookup cls p.deleted of
+    deletedClass cls = case Map.lookup (ObjectKey with object_type = OcfObjectTypeStockClass; object_id = cls) p.deleted of
       Some (OcfRecordDataStockClass _) -> True
       _ -> False
-    securityClass sec | unwrittenBalanceOf p.book objectId d sec = pure []
+    securityClass sec | unwrittenBalanceOf p.book d sec = pure []
     securityClass sec = case optional (lookupSecurity sec p.loaded) Some (lookupSecurity sec p.book) of
       Some (OcfRecordDataStockIssuance x) -> pure [x.stock_class_id]
       Some _ -> pure []
@@ -701,14 +704,14 @@ refuseFrozenClassesAs p objectId refused needer d (direct, secs) = do
             <> " not a lot of a stock class frozen for a split"))
         pure []
 
--- | Whether security `sec` is a balance the whole event `objectId` named but did not write, as the
+-- | Whether security `sec` is a balance the whole event `d` named but did not write, as the
 -- shard covering its unwritten balance mark shows: no lot of the event, and it may not exist; an
 -- issuance given under its ID is another lot's, so the mark is read first. Only for an ID the event
 -- names for nothing else: its source or a resulting security under it is its lot.
-unwrittenBalanceOf : Book -> Text -> OcfRecordData -> Text -> Bool
-unwrittenBalanceOf book objectId d sec = namedBalanceOf d == Some sec && sec `notElem` consumedSecurities d
+unwrittenBalanceOf : Book -> OcfRecordData -> Text -> Bool
+unwrittenBalanceOf book d sec = namedBalanceOf d == Some sec && sec `notElem` consumedSecurities d
   && length (filter (== sec) (outputSecurities d)) == 1
-  && coveredUnwrittenBalance objectId book == Some True
+  && coveredUnwrittenBalance (recordKey d) book == Some True
 
 -- | What a record carries quantities of: the stock classes it names, and the securities whose
 -- lots it is on, consumed or wrote. Acceptances and vesting starts and events carry none.
