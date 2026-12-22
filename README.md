@@ -116,7 +116,8 @@ complete before it unfreezes.
      other than 0 under a ratio that is not a whole number: S applies to the record on its own, so
      it would no longer read in its source's units. The register refuses the issuance's settlement
      only when such a record is among the inputs, so this check is the SDK's;
-   - a quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div_at` vectors);
+   - a positive quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div_at`
+     vectors);
    - a scaled record (a settlement hold's included) or state that already took another split of C
      recorded before S and dated after Ds, on or before the record's date or the state's
      `last_event_date`, when either ratio is not a whole number: settlement would apply S after that
