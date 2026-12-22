@@ -4,6 +4,7 @@ module Fairmint.OpenCapTable.Restate
   , StateRestatement(..)
   , Progress(..)
   , startProgress
+  , nextRun
   , restateOne
   , resolvePending
   , quantityRefs
@@ -118,7 +119,7 @@ data RestateOperation
 
 -- Checks that need the whole write, run after its last operation.
 data Pending
-  = PendingEnd with security_id : Text; origin_transaction_id : Text; derived_ids : Bool
+  = PendingEnd with security_id : Text; origin_transaction_id : Text
   | PendingRecreate with security_id : Text
   | PendingIssuanceGone with object_id : Text; security_id : Text
     -- A state keeps its origin issuance's class, which corrections and split settlements read as
@@ -143,14 +144,31 @@ data Progress = Progress
     touched : Set.Set Text
     -- the data of every record deleted
     deleted : Map Text OcfRecordData
+    -- the securities those records consumed
+    deleted_consumed : Set.Set Text
     pending : [Pending]
+    -- the securities whose state `RestateEndState` ended, with whether an event derived an ID from it
+    ended : Map Text Bool
     -- securities whose state the write recreated: kept for the whole write, whose later runs see
     -- the recreated state, not one from the ledger
     recreated : Set.Set Text
 
 -- | The progress of a write that has run no operation yet on the loaded book.
 startProgress : Book -> Progress
-startProgress b = Progress with loaded = b; book = b; touched = Set.empty; deleted = Map.empty; pending = []; recreated = Set.empty
+startProgress b = Progress with
+  loaded = b
+  book = b
+  touched = Set.empty
+  deleted = Map.empty
+  deleted_consumed = Set.empty
+  pending = []
+  ended = Map.empty
+  recreated = Set.empty
+
+-- | The progress after a run of corrections ended on `b`, for the next run: only what holds for the
+-- whole write stays.
+nextRun : Book -> Progress -> Progress
+nextRun b p = p with book = b; deleted = Map.empty; deleted_consumed = Set.empty; pending = []; ended = Map.empty
 
 -- Marks a record edited or deleted. Each is corrected at most once per write, and never one the
 -- write created: a create carries the record's final data.
@@ -337,7 +355,11 @@ restateOne p op = case op of
         b' <- releaseId IdNamespaceSecurity s b3
         pure (b', p1.pending)
       (_, None) -> pure (b3, p1.pending)
-    pure p1 with book = b4; deleted = Map.insert objectId old.ocf_data p1.deleted; pending
+    pure p1 with
+      book = b4
+      deleted = Map.insert objectId old.ocf_data p1.deleted
+      deleted_consumed = foldr Set.insert p1.deleted_consumed (consumedSecurities old.ocf_data)
+      pending
   RestateSetState r -> do
     let b = p.book
     e <- requireEpoch r.stock_class_id b
@@ -428,7 +450,7 @@ restateOne p op = case op of
           (abort ("recreated security " <> r.security_id <> " has hold history and needs a hold event date"))
         unless (held || isNone r.hold_events_through)
           (abort ("recreated security " <> r.security_id <> " has no hold history, so it takes no hold event date"))
-        forA_ (Map.values b.records) \entry -> forA_ (holdEventOn r.security_id entry.ocf_data) \d -> do
+        forA_ (recordsOn r.security_id b) \(_, entry) -> forA_ (holdEventDate entry.ocf_data) \d -> do
           unless (optional False (d <=) r.hold_events_through)
             (abort ("recreated security " <> r.security_id <> " needs a hold event date on or after its hold record dated " <> show d))
           when (d < r.issue_date)
@@ -470,7 +492,10 @@ restateOne p op = case op of
     when (isSome s.hold_events_through)
       (abort ("security " <> sec <> " has hold history, so a restatement never ends it; its hold records name it"))
     b' <- endState sec p.book
-    pure p with book = b'; pending = (PendingEnd with security_id = sec; origin_transaction_id = s.origin_transaction_id; derived_ids = s.derived_ids) :: p.pending
+    pure p with
+      book = b'
+      pending = (PendingEnd with security_id = sec; origin_transaction_id = s.origin_transaction_id) :: p.pending
+      ended = Map.insert sec s.derived_ids p.ended
   SplitUnitsIssuance o -> settled (splitUnitsIssuance (p.touched, p.book) o)
   SplitUnitsEvent o -> settled (splitUnitsEvent (p.touched, p.book) o)
   SplitUnitsHold o -> settled (splitUnitsHold (p.touched, p.book) o)
@@ -491,8 +516,8 @@ resolvePending p book pending = case pending of
   PendingLotShown with object_id; security_id; class_changed -> do
     -- Without keys a state not among the inputs is not seen, so it would stay as it was. A
     -- consumer deleted in this restatement was among the inputs too.
-    unless (isSome (lookupState security_id book) || any (consumes security_id . (.ocf_data)) (Map.values book.records)
-        || any (consumes security_id) (Map.values p.deleted))
+    unless (isSome (lookupState security_id book) || not (null (consumersOf security_id book))
+        || Set.member security_id p.deleted_consumed)
       (abort ("an edit changes stock issuance " <> object_id <> "'s quantity, stakeholder, class or date only with security "
         <> security_id <> "'s active state, or the record that consumed it, among the inputs"))
     -- A lot a consolidation wrote in another class is settled as a lineage root naming it, which
@@ -500,7 +525,7 @@ resolvePending p book pending = case pending of
     -- result is frozen, its sources keep their classes. Nothing else is at stake: an edit into or
     -- out of a frozen class is refused already, so the one source of any other event stays out of
     -- a frozen class, and only the result's class is read, so the edit needs only its issuance.
-    when class_changed $ forA_ (filter (consumes security_id . (.ocf_data)) (Map.values book.records)) \consumer ->
+    when class_changed $ forA_ (consumersOf security_id book) \consumer ->
       when (length (consumedSecurities consumer.ocf_data) > 1) do
         let consumerId = (recordView book.context consumer.ocf_data).object_id
         refuseFrozenClassesAs (p with book) consumerId
@@ -509,7 +534,7 @@ resolvePending p book pending = case pending of
           consumer.ocf_data ([], outputSecurities consumer.ocf_data)
     pure book
   PendingRecreate with security_id ->
-    if any (consumes security_id) (Map.values p.deleted) then pure book
+    if Set.member security_id p.deleted_consumed then pure book
     else abort ("a restatement recreates security " <> security_id <> "'s state only with the deletion of the record that consumed it")
   PendingIssuanceGone with object_id; security_id -> do
     -- Hold records are never restated and name the security, so its issuance stays. A state shows
@@ -536,14 +561,14 @@ resolvePending p book pending = case pending of
     -- The retired output mark then shows the security has no lot (`markRetiredOutput`), whatever
     -- keeps its ID from being written again (its claim, or a derived ID's source and seq), so that
     -- the event can still be corrected.
-    case concatMap (endedAt security_id) p.pending of
-      derived :: _
+    case Map.lookup security_id p.ended of
+      Some derived
         | written -> markRetiredOutput security_id book
         | not derived && not (isDerivedForm book.context security_id) -> releaseId IdNamespaceSecurity security_id book
         | otherwise -> pure book
-      [] -> case filter (consumes security_id . (.ocf_data)) (Map.values book.records) of
+      None -> case consumersOf security_id book of
         -- A consumer this restatement deletes shows it too, unless the state is recreated here.
-        [] | any (consumes security_id) (Map.values p.deleted) && not (Set.member security_id p.recreated) ->
+        [] | Set.member security_id p.deleted_consumed && not (Set.member security_id p.recreated) ->
               if written then markRetiredOutput security_id book else pure book
            | otherwise -> abort ("a restatement deletes stock issuance " <> object_id <> " only with the end of security "
               <> security_id <> "'s state, or with the record that consumed it among its inputs or deleted with it")
@@ -578,8 +603,7 @@ keptWriterAllows : Progress -> Book -> Text -> Text -> Update Bool
 keptWriterAllows p book objectId sec = do
   written <- hasWrittenOutput sec book
   written <$ when written do
-    let names d = sec `elem` outputSecurities d && sec `notElem` consumedSecurities d
-        candidates = filter (names . (.ocf_data) . snd) (Map.toList book.records)
+    let candidates = filter (\(_, e) -> sec `notElem` consumedSecurities e.ocf_data) (recordsNaming sec book)
         onlyNamed d = namedBalanceOf d == Some sec && length (filter (== sec) (outputSecurities d)) == 1
         status (wid, e)
           | not (onlyNamed e.ocf_data) = Some True
@@ -625,12 +649,6 @@ lotAgrees book sec issuanceRequired = case lookupState sec book of
     _ | issuanceRequired -> abort ("a restatement recreates security " <> sec <> "'s state, or changes its quantity,"
           <> " stakeholder, class or units or moves it back, only with its origin issuance " <> st.origin_transaction_id <> " among the inputs")
       | otherwise -> pure book
-
--- Whether the state this restatement ended for the security had derived IDs, if it ended one.
-endedAt : Text -> Pending -> [Bool]
-endedAt sec pending = case pending of
-  PendingEnd with security_id; derived_ids -> if security_id == sec then [derived_ids] else []
-  _ -> []
 
 -- A split window's completeness check lists the records of its class by when their contracts were
 -- created, and a correction creates its record's contract again, after the split's record. So
@@ -706,16 +724,6 @@ quantityRefs d = case d of
   OcfRecordDataVestingEvent _ -> ([], [])
   _ -> ([], dedup (consumedSecurities d <> optionalToList (subjectSecurity d) <> outputSecurities d))
 
--- The security a vesting record or a stock acceptance is on: checked against its state or issuance
--- when written, and named by no requirement an edit would re-check.
-subjectSecurity : OcfRecordData -> Optional Text
-subjectSecurity d = case d of
-  OcfRecordDataVestingStart x -> Some x.security_id
-  OcfRecordDataVestingEvent x -> Some x.security_id
-  OcfRecordDataVestingAcceleration x -> Some x.security_id
-  OcfRecordDataStockAcceptance x -> Some x.security_id
-  _ -> None
-
 isVestingRecord : OcfRecordData -> Bool
 isVestingRecord d = case d of
   OcfRecordDataVestingStart _ -> True
@@ -733,13 +741,9 @@ settledSecurity sec b = case lookupState sec b of
   Some st -> pure st.settlement_history
   None -> hasSettlementHistory sec b
 
--- The date of a hold record on the security.
-holdEventOn : Text -> OcfRecordData -> Optional Date
-holdEventOn sec d = case d of
-  OcfRecordDataStockHold x | x.security_id == sec -> Some x.date
-  OcfRecordDataStockHoldCancellation x | x.security_id == sec -> Some x.date
+-- The date of a hold record.
+holdEventDate : OcfRecordData -> Optional Date
+holdEventDate d = case d of
+  OcfRecordDataStockHold x -> Some x.date
+  OcfRecordDataStockHoldCancellation x -> Some x.date
   _ -> None
-
--- Whether a stock record consumed (ended) the security.
-consumes : Text -> OcfRecordData -> Bool
-consumes sec d = sec `elem` consumedSecurities d
