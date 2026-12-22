@@ -2,8 +2,7 @@
  * OCF record dispatch generator.
  *
  * Generates `Fairmint/OpenCapTable/OcfRecords.daml`: the `OcfRecordData` and `OcfRecordCid` sums over every OCF record
- * template, and the functions that create, fetch, archive and view any of them. The register's anchor and its writes
- * are hand-written source; only this 51-way dispatch is generated.
+ * template, and the functions that create, fetch, archive and view any of them.
  *
  * One naming rule, no overrides: each template `X` in `OCF/X.daml` has the fields `context : Context` and `ocf_data :
  * XOcfData`, and its `OcfObject` instance names its object type (`object_type = ocfObjectTypeValue OcfObjectType...`).
@@ -33,7 +32,7 @@ export interface RecordType {
   object_type: string;
 }
 
-/** Reads one OCF module and checks it follows the naming rule. */
+/** Reads one OCF module; throws unless it follows the naming rule. */
 export function parseRecordType(name: string, source: string): RecordType {
   const dataType = `${name}OcfData`;
   const template = new RegExp(
