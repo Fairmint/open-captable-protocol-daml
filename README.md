@@ -211,8 +211,9 @@ set is complete before it unfreezes.
       reaches; the register marked it (`unwritten_output`, keyed by the event's object ID and the
       security ID): leave it out of the outputs, whatever issuance holds that ID now. OCF also lets
       a conversion or reissuance repeat a resulting security: it is one output, listed once, at its
-      first place. Give the shard covering the `unwritten_balance` mark of every event that names a
-      balance, and the `unwritten_output` mark of each resulting security of a conversion or
+      first place. A written balance named as a result too, a transfer's included, is listed once,
+      as the balance. Give the shard covering the `unwritten_balance` mark of every event that names
+      a balance, and the `unwritten_output` mark of each resulting security of a conversion or
       reissuance;
    3. closed settlement holds: `SplitUnitsHold`;
    4. live states: `SplitUnitsState`, which settles their open holds dated on or after Ds with them
