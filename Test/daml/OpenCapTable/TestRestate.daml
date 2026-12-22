@@ -8,8 +8,9 @@ import Daml.Script
 
 import Fairmint.OpenCapTable.CapTable
 import Fairmint.OpenCapTable.Apply (ApplyOperation(..))
+import Fairmint.OpenCapTable.Book (unwrittenOutputId)
 import Fairmint.OpenCapTable.Update (UpdateOperation(..))
-import Fairmint.OpenCapTable.Ids (DerivedRole(..))
+import Fairmint.OpenCapTable.Ids (DerivedRole(..), IdNamespace(..))
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.Restate (RestateOperation(..), StateRestatement(..))
 import Fairmint.OpenCapTable.State
@@ -17,9 +18,13 @@ import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
 import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
 import Fairmint.OpenCapTable.OCF.Stakeholder (OcfName(..))
 import Fairmint.OpenCapTable.OCF.StockAcceptance (StockAcceptanceOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockConversion (StockConversionOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockRetraction (StockRetractionOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..))
 import OpenCapTable.Harness
-import OpenCapTable.StockHelpers (recordSplit)
+import OpenCapTable.StockHelpers (eventDate, recordSplit, warrantIssuance)
+import OpenCapTable.TestHolds (withoutShardOf)
 
 test_restate_edit_record : Script ()
 test_restate_edit_record = do
@@ -470,3 +475,72 @@ test_restate_security_id_released_without_derived_ids = do
   _ <- restateOps env [RestateDelete "ISS-S-A1", RestateEndState "S-A1"]
   applyRecordsFails env "security ID already used: S-A1" [OcfRecordDataStockIssuance (issuance "S-A1" "SH-A" "CLS-A" 600.0 d2024)]
 
+-- A conversion may name a warrant that a correction later deletes, freeing its security ID for
+-- another event's stock output. The conversion never wrote that lot: neither its presence among the
+-- inputs nor its deletion lets the lot's issuance go while the event that wrote it stays.
+test_restate_delete_keeps_the_mark_of_a_security_the_event_only_named : Script ()
+test_restate_delete_keeps_the_mark_of_a_security_the_event_only_named = do
+  env <- standardBook
+  ended <- stateOf env "S-A1"
+  _ <- applyOps env
+    [ ApplyRecord (OcfRecordDataWarrantIssuance (warrantIssuance "W-1" "SH-A"))
+    , convertInto ["W-1", "S-N", "W-1"] [issuance "S-N" "SH-A" "CLS-A" 600.0 eventDate] ]
+  _ <- restateOps env [RestateDelete "ISS-W-1"]
+  let t = StockTransferOcfData with
+        id = "TR-2"; date = eventDate; security_id = "S-A2"; quantity = 400.0
+        resulting_security_ids = ["W-1"]; balance_security_id = None
+        comments = []; consideration_text = None
+      gone = map UpdateCorrect [RestateEndState "W-1", RestateDelete "ISS-W-LOT"]
+      refusedWithout id = do
+        inputs <- allInputs env
+        cid <- recordCidOf env id
+        updateWithFails env (inputs with records = filter (/= cid) inputs.records) "was written by a stock event that stays" gone
+  _ <- applyOps env [ApplyStockTransfer with
+    transfer = t; resulting = [(issuance "W-1" "SH-B" "CLS-A" 400.0 eventDate) with id = "ISS-W-LOT"]; balance = None]
+  refusedWithout "TR-2"
+  let conv = "CONV-1"
+  inputs <- allInputs env >>= withoutShardOf env IdNamespaceUnwrittenOutput (unwrittenOutputId conv "S-N")
+  updateWithFails env inputs "no shard in this write covers the unwritten output mark of record CONV-1 for security S-N"
+    [UpdateCorrect (RestateDelete conv)]
+  _ <- restateOps env
+    [ RestateDelete conv
+    , RestateSetState (restatementOf ended) with seq = Some (ended.seq + 1) ]
+  refusedWithout "TR-2"
+  -- What the conversion did write is released with it.
+  _ <- restateOps env [RestateEndState "S-N", RestateDelete "ISS-S-N"]
+  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "S-N" "SH-A" "CLS-A" 1.0 d2024) with id = "ISS-NEW")]
+  pure ()
+
+-- A deleted conversion leaves nothing behind: written again under its ID with stock in the warrant's
+-- place, it is that lot's writer, and its deletion releases the lot. A repeated result is one lot.
+test_restate_conversion_written_again_with_stock : Script ()
+test_restate_conversion_written_again_with_stock = do
+  env <- standardBook
+  ended <- stateOf env "S-A1"
+  let deleted = RestateDelete "CONV-1"
+      recreated n = RestateSetState (restatementOf ended) with seq = Some n
+  _ <- applyOps env
+    [ApplyRecord (OcfRecordDataWarrantIssuance (warrantIssuance "W-1" "SH-A")), convertInto ["W-1"] []]
+  _ <- restateOps env [deleted, RestateDelete "ISS-W-1", recreated 1]
+  _ <- applyOps env [convertInto ["W-1", "W-1"] [(issuance "W-1" "SH-A" "CLS-A" 600.0 eventDate) with id = "ISS-W-LOT"]]
+  -- An edit keeps the names, repeats included.
+  let ApplyStockConversion with conversion = c = convertInto ["W-1", "W-1"] []
+  restateOpsFails env "an edit cannot change the securities record CONV-1 wrote"
+    [RestateEdit (OcfRecordDataStockConversion c with resulting_security_ids = ["W-1"])]
+  _ <- restateOps env [RestateEdit (OcfRecordDataStockConversion c with comments = ["fixed"])]
+  let gone = [RestateEndState "W-1", RestateDelete "ISS-W-LOT"]
+  inputs <- allInputs env
+  writer <- recordCidOf env "CONV-1"
+  updateWithFails env (inputs with records = filter (/= writer) inputs.records)
+    "was written by a stock event that stays" (map UpdateCorrect gone)
+  _ <- restateOps env ([deleted, recreated 2] <> gone)
+  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "W-1" "SH-A" "CLS-A" 1.0 d2024) with id = "ISS-NEW")]
+  (.quantity) <$> stateOf env "S-A1" >>= (=== 600.0)
+
+convertInto : [Text] -> [StockIssuanceOcfData] -> ApplyOperation
+convertInto names resulting = ApplyStockConversion with
+  conversion = StockConversionOcfData with
+    id = "CONV-1"; date = eventDate; quantity_converted = 600.0; security_id = "S-A1"; comments = []
+    resulting_security_ids = names; balance_security_id = None
+  resulting
+  balance = None

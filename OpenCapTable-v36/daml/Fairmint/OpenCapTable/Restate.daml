@@ -8,7 +8,7 @@ module Fairmint.OpenCapTable.Restate
   , restateOne
   , resolvePending
   , quantityRefs
-  , unwrittenBalanceOf
+  , onlyNamedBy
   ) where
 
 import DA.Action (filterA, foldlA, unless, when)
@@ -79,8 +79,8 @@ data RestateOperation
     -- (`refuseFrozenClass`), so a correction of a stock issuance, an event or acceleration on a stock
     -- security, an event that wrote one or a split gives its class's epoch, and the issuance of each
     -- security it is on or wrote, or for one whose issuance a correction deleted, the shard covering
-    -- its released security ID; for a balance a whole event only named, the shard covering its
-    -- unwritten balance mark. Acceptances and vesting starts and events need neither.
+    -- its released security ID; for a security an event only named, the shard covering its
+    -- unwritten balance or output mark. Acceptances and vesting starts and events need neither.
     RestateEdit OcfRecordData
   | -- | Deletes a record (in the inputs) by object ID and releases its object ID. A stock
     -- issuance's lot must end in the same restatement, or the record that consumed it must be among
@@ -91,7 +91,8 @@ data RestateOperation
     -- `resolvePending`). An issuance whose security has hold history is never deleted, and the
     -- write gives the shard that covers the security's hold history mark to show it has none. A
     -- stock event that names a balance releases its unwritten balance mark, if it has one
-    -- (`markUnwrittenBalance`), so the write gives the shard that covers it.
+    -- (`markUnwrittenBalance`), so the write gives the shard that covers it, and for a conversion or
+    -- reissuance the shard that covers the unwritten output mark of each resulting security.
     RestateDelete Text
   | -- | Replaces a security's state with its successor, or recreates the state of a security whose
     -- consuming record this restatement deletes. By the end of the restatement the state holds its
@@ -182,15 +183,6 @@ splitCommentsOnly : OcfRecordData -> OcfRecordData -> Bool
 splitCommentsOnly old new = case (old, new) of
   (OcfRecordDataStockClassSplit o, OcfRecordDataStockClassSplit n) -> (o with comments = n.comments) == n
   _ -> False
-
--- The balance security a stock event names, written or not.
-namedBalanceOf : OcfRecordData -> Optional Text
-namedBalanceOf d = case d of
-  OcfRecordDataStockTransfer x -> x.balance_security_id
-  OcfRecordDataStockCancellation x -> x.balance_security_id
-  OcfRecordDataStockRepurchase x -> x.balance_security_id
-  OcfRecordDataStockConversion x -> x.balance_security_id
-  _ -> None
 
 -- Records a package choice wrote (derived IDs), splits and holds are never restated.
 refuseProtected : Context -> Text -> OcfRecordData -> Update ()
@@ -336,15 +328,18 @@ restateOne p op = case op of
       _ -> pure p1.book
     b2 <- removeRecord objectId b1
     -- The securities the event wrote are no longer its outputs, so their issuances leave its
-    -- settlement: release their written output marks, but not that of a balance it only named,
-    -- which another event may have written. A whole event may name one of its resulting
+    -- settlement: release their written output marks, but not that of a balance or a result it only
+    -- named, which another event may have written. A whole event may name one of its resulting
     -- securities as that balance too: it wrote that one, so its mark is released.
-    onlyNamed <- if isSome (namedBalanceOf old.ocf_data) then hasUnwrittenBalance objectId b2 else pure False
-    let outputs = outputSecurities old.ocf_data
-        namedOnly sec = onlyNamed && namedBalanceOf old.ocf_data == Some sec && length (filter (== sec) outputs) == 1
-        wrote = filter (not . namedOnly) (dedup outputs)
+    let balance = namedBalanceOf old.ocf_data
+    unwrittenBalance <- if isSome balance then hasUnwrittenBalance objectId b2 else pure False
+    unwritten <- filterA (\sec -> hasUnwrittenOutput objectId sec b2) (dedup (anyInstrumentResults old.ocf_data))
+    let namedOnly = Set.fromList (unwritten
+          <> filter (`notElem` resultingSecurities old.ocf_data) (if unwrittenBalance then optionalToList balance else []))
+        wrote = filter (\sec -> not (Set.member sec namedOnly)) (dedup (outputSecurities old.ocf_data))
     b2a <- foldlA (flip releaseWrittenOutput) b2 wrote
-    b2' <- if isSome (namedBalanceOf old.ocf_data) then releaseUnwrittenBalance objectId b2a else pure b2a
+    b2b <- foldlA (flip (releaseUnwrittenOutput objectId)) b2a unwritten
+    b2' <- if unwrittenBalance then releaseUnwrittenBalance objectId b2b else pure b2b
     b3 <- releaseId IdNamespaceObject objectId b2'
     -- A stock issuance's security ID waits for the end of the restatement; a warrant's,
     -- convertible's or equity compensation's, which has no state, is released now.
@@ -594,30 +589,27 @@ resolvePending p book pending = case pending of
           pure book
 
 -- When a kept stock event wrote the security whose issuance this restatement deletes, checks no
--- class it carries a quantity of is frozen, and returns whether one did (its mark). A balance a
--- whole event only named is no lot of it when the shard covering its unwritten balance mark shows
--- so; without that shard the event is checked too but not taken for the writer, which must then be
--- among the inputs. An event that consumed the security never wrote it, even when it names it as
+-- class it carries a quantity of is frozen, and returns whether one did (its mark). A balance or a
+-- result an event only named is no lot of it when the shard covering that mark shows so; without
+-- that shard the event is checked too but not taken for the writer, which must then be among the
+-- inputs. An event that consumed the security never wrote it, even when it names it as
 -- its balance, so it is no candidate: it is checked as the lot's consumer (`resolvePending`).
 keptWriterAllows : Progress -> Book -> Text -> Text -> Update Bool
 keptWriterAllows p book objectId sec = do
   written <- hasWrittenOutput sec book
   written <$ when written do
     let candidates = filter (\(_, e) -> sec `notElem` consumedSecurities e.ocf_data) (recordsNaming sec book)
-        onlyNamed d = namedBalanceOf d == Some sec && length (filter (== sec) (outputSecurities d)) == 1
-        status (wid, e)
-          | not (onlyNamed e.ocf_data) = Some True
-          | otherwise = fmap not (coveredUnwrittenBalance wid book)
-        checked = filter (\c -> status c /= Some False) candidates
+        wrote (wid, e) = fmap not (coveredNamedOnly wid e.ocf_data sec book)
+        checked = filter (\c -> wrote c /= Some False) candidates
     forA_ checked \(wid, e) ->
       refuseFrozenClassAs (p with book) wid
         ("stock issuance " <> objectId <> ", which record " <> wid <> " wrote, is not deleted")
         ("deleting stock issuance " <> objectId <> " while record " <> wid <> ", which wrote it, stays,")
         e.ocf_data
-    unless (any (\c -> status c == Some True) candidates)
+    unless (any (\c -> wrote c == Some True) candidates)
       (abort ("stock issuance " <> objectId <> " was written by a stock event that stays; a restatement deletes it only"
-        <> " with that event among its inputs (for an event that named security " <> sec <> " as a balance, with the"
-        <> " shard covering its unwritten balance mark), or deleted with it"))
+        <> " with that event among its inputs (for a conversion, a reissuance or an event that named security " <> sec
+        <> " as its balance, with the shard covering its unwritten output or balance mark), or deleted with it"))
 
 -- Whether a security's state still holds what its origin issuance gives it (`PendingLotAgrees`).
 -- Vesting is left to the SDK: accelerations and snapshots change the state's alone. Without keys a
@@ -661,8 +653,8 @@ lotAgrees book sec issuanceRequired = case lookupState sec book of
 -- covering its security ID shows the ID unclaimed, or the shard covering its retired output mark
 -- shows the mark: a correction deleted that issuance with its state and released the ID, or kept
 -- it claimed for the event that wrote it (`resolvePending`), so the security has no lot. A balance
--- a whole event only named is no lot of the event when the shard covering its unwritten balance
--- mark shows it, whatever issuance holds that ID. A class this restatement deleted was not frozen (a frozen
+-- or a result an event only named is no lot of the event when the shard covering that mark shows it,
+-- whatever issuance holds that ID. A class this restatement deleted was not frozen (a frozen
 -- class is never deleted), and its epoch is gone. A stock issuance deleted while the record that
 -- consumed or wrote it stays, or moved to another class while a consolidation that consumed it
 -- stays, is checked through that record (`resolvePending`), which reads it.
@@ -686,7 +678,7 @@ refuseFrozenClassesAs p objectId refused needer d (direct, secs) = do
     deletedClass cls = case Map.lookup cls p.deleted of
       Some (OcfRecordDataStockClass _) -> True
       _ -> False
-    securityClass sec | unwrittenBalanceOf p.book objectId d sec = pure []
+    securityClass sec | onlyNamedBy p.book objectId d sec = pure []
     securityClass sec = case optional (lookupSecurity sec p.loaded) Some (lookupSecurity sec p.book) of
       Some (OcfRecordDataStockIssuance x) -> pure [x.stock_class_id]
       Some _ -> pure []
@@ -700,18 +692,16 @@ refuseFrozenClassesAs p objectId refused needer d (direct, secs) = do
           (abort (needer <> " needs security " <> sec
             <> "'s issuance among its inputs, the shard covering its security ID to show the ID is unclaimed"
             <> " or the shard covering its retired output mark,"
-            <> " or for a balance it only named the shard covering its unwritten balance mark, to show it is"
+            <> " or for a security it only named the shard covering its unwritten balance or output mark, to show it is"
             <> " not a lot of a stock class frozen for a split"))
         pure []
 
--- | Whether security `sec` is a balance the whole event `objectId` named but did not write, as the
--- shard covering its unwritten balance mark shows: no lot of the event, and it may not exist; an
--- issuance given under its ID is another lot's, so the mark is read first. Only for an ID the event
--- names for nothing else: its source or a resulting security under it is its lot.
-unwrittenBalanceOf : Book -> Text -> OcfRecordData -> Text -> Bool
-unwrittenBalanceOf book objectId d sec = namedBalanceOf d == Some sec && sec `notElem` consumedSecurities d
-  && length (filter (== sec) (outputSecurities d)) == 1
-  && coveredUnwrittenBalance objectId book == Some True
+-- | Whether the event `d`, record `objectId`, named security `sec` as a balance or a result and did not
+-- write it, as the shard covering that mark shows: no lot of the event, and it may not exist; an
+-- issuance given under its ID is another record's, so the mark is read first. The event's source is
+-- its lot.
+onlyNamedBy : Book -> Text -> OcfRecordData -> Text -> Bool
+onlyNamedBy book objectId d sec = sec `notElem` consumedSecurities d && coveredNamedOnly objectId d sec book == Some True
 
 -- | What a record carries quantities of: the stock classes it names, and the securities whose
 -- lots it is on, consumed or wrote. Acceptances and vesting starts and events carry none.

@@ -45,7 +45,7 @@ module Fairmint.OpenCapTable.SplitUnits
 
 import DA.Action (filterA, foldlA, unless, void, when)
 import DA.Foldable (forA_)
-import DA.List (head)
+import DA.List (dedup, head)
 import qualified DA.Map as Map
 import DA.Optional (catOptionals, fromOptional, isNone, isSome, optionalToList)
 import qualified DA.Set as Set
@@ -56,7 +56,7 @@ import Fairmint.OpenCapTable.Numeric (addOffsetMod, divRatioHalfEven, offsetMod,
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.OCF.StockHold (StockHoldOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
-import Fairmint.OpenCapTable.References (consumedOn, outputSecurities)
+import Fairmint.OpenCapTable.References (anyInstrumentResults, consumedOn, outputSecurities, resultingSecurities)
 import Fairmint.OpenCapTable.Splits (applyOneAt, outstandingBound, outstandingThrough, scaleAt, scaleBalanceTranches, showOutstanding, splitsDatedIn)
 import Fairmint.OpenCapTable.State
 import Fairmint.OpenCapTable.Types.Monetary (OcfMonetary(..))
@@ -208,7 +208,7 @@ splitUnitsIssuance (touched, b) op = do
       entry <- requireRecord w.record_id b
       unless (iss.security_id `elem` outputSecurities entry.ocf_data) ownClass
       ev <- writtenShape op.split_id w.record_id entry.ocf_data b
-      let roles = zipWith (\sec i -> (sec, (DerivedRoleResultingIssuance, i))) ev.resulting [0 .. length ev.resulting - 1]
+      let roles = [(sec, (DerivedRoleResultingIssuance, i)) | (Some sec, i) <- zip ev.resulting [0 .. length ev.resulting - 1]]
             <> map (\sec -> (sec, (DerivedRoleBalanceIssuance, 0))) (optionalToList ev.balance)
       (role, index) <- case lookup iss.security_id roles of
         Some r -> pure r
@@ -245,13 +245,13 @@ splitUnitsEvent (touched, b) op = do
     m :: rest | all (== m) rest -> pure m
     _ -> abort ("consolidation " <> id <> " mixes units for split " <> sp.split_id <> byHand)
   -- Every output the record names must be given, so its class is known; those of another class
-  -- are another lineage's, and one of another instrument (a conversion's or a reissuance's) is in
-  -- none, as the split of a stock class does not reach it.
-  outputs <- mapA (\sec -> case lookupSecurity sec b of
-      Some (OcfRecordDataStockIssuance x) -> pure (Some x)
-      Some _ -> pure None
-      None -> abort ("record " <> id <> "'s output security " <> sec <> " has no issuance in this write"))
-    (ev.resulting <> optionalToList ev.balance)
+  -- are another lineage's.
+  outputs <- mapA (\out -> case out of
+      None -> pure None
+      Some sec -> case lookupSecurity sec b of
+        Some (OcfRecordDataStockIssuance x) -> pure (Some x)
+        _ -> abort ("record " <> id <> "'s output security " <> sec <> " has no issuance in this write"))
+    (ev.resulting <> map Some (optionalToList ev.balance))
   let inClass = filter (\x -> x.stock_class_id == cls) (catOptionals outputs)
   when (ev.transfer && length inClass /= length outputs)
     (abort ("transfer " <> id <> " crosses classes" <> byHand))
@@ -559,9 +559,9 @@ settleIssuance mode sp o iss (touched, b) = do
 -- of 100 stand while the split doubles what it became to 200, so the inputs must show what became of
 -- the lot: its active state, since every event that takes a lot's shares ends it, or the record that
 -- consumed it, whose date is then checked. A consolidation or reissuance dated before the split also
--- needs each result's issuance, or the mark that a correction retired it. An acceleration takes no
--- shares and neither proof dates one, so the writer's SDK checks for it (README, "Writer procedure",
--- step 2).
+-- needs each result's issuance, or the mark that a correction retired it or that the event only named
+-- it. An acceleration takes no shares and neither proof dates one, so the writer's SDK checks for it
+-- (README, "Writer procedure", step 2).
 requireEarlierEventsRead : SplitMode -> RecordedSplit -> Decimal -> StockIssuanceOcfData -> Book -> Update ()
 requireEarlierEventsRead mode sp o iss b =
   unless (mode == SplitScaled && (o == 0.0 || wholeSplit sp)) do
@@ -577,8 +577,8 @@ requireEarlierEventsRead mode sp o iss b =
             OcfRecordDataStockCancellation x -> Some x.date
             OcfRecordDataStockRepurchase x -> Some x.date
             OcfRecordDataStockConversion x -> Some x.date
-            OcfRecordDataStockConsolidation x | resultReadBefore entry.ocf_data -> Some x.date
-            OcfRecordDataStockReissuance x | resultReadBefore entry.ocf_data -> Some x.date
+            OcfRecordDataStockConsolidation x | resultReadBefore objectId entry.ocf_data -> Some x.date
+            OcfRecordDataStockReissuance x | resultReadBefore objectId entry.ocf_data -> Some x.date
             _ -> None
       forA_ quantityDate \d -> when (d < sp.date)
         (abort ("record " <> objectId <> " is dated before split " <> sp.split_id <> " and is on security " <> iss.security_id
@@ -586,11 +586,11 @@ requireEarlierEventsRead mode sp o iss b =
     forA_ consumers \entry -> when (optional False (< sp.date) (consumedOn entry.ocf_data)) do
       let objectId = (recordView b.context entry.ocf_data).object_id
       forA_ (resultingSecurities entry.ocf_data) \sec ->
-        when (isNone (lookupSecurity sec b) && coveredRetiredOutput sec b /= Some True)
+        when (knownWriter sec objectId entry.ocf_data b && isNone (lookupSecurity sec b) && coveredRetiredOutput sec b /= Some True)
           (abort ("record " <> objectId <> ", dated before split " <> sp.split_id <> ", needs the issuance of its resulting security "
-            <> sec <> " among the inputs, or the shard covering its retired output mark, to show its class and date"))
+            <> sec <> " among the inputs, or the shard covering its retired or unwritten output mark, to show its class and date"))
   where
-    resultReadBefore d = any (\sec -> case lookupSecurity sec b of
+    resultReadBefore objectId d = any (\sec -> knownWriter sec objectId d b && case lookupSecurity sec b of
       Some (OcfRecordDataStockIssuance x) -> x.stock_class_id == iss.stock_class_id && x.date < sp.date
       _ -> False) (resultingSecurities d)
 
@@ -659,7 +659,8 @@ data EventShape = EventShape
     date : Date
     -- The quantity the event took ahead of its balance, if it states one
     taken : Optional Decimal
-    resulting : [Text]
+    -- By place, None where the name is no output of its own (`writtenShape`)
+    resulting : [Optional Text]
     balance : Optional Text
     transfer : Bool
     -- Whether the resulting legs partition the source in order (a transfer's, a reissuance's, a
@@ -670,54 +671,55 @@ eventOf : Text -> Text -> OcfRecordData -> Update EventShape
 eventOf splitId objectId d = case d of
   OcfRecordDataStockTransfer x -> pure EventShape with
     sources = [x.security_id]; date = x.date; taken = Some x.quantity
-    resulting = x.resulting_security_ids; balance = x.balance_security_id; transfer = True; partitioned = True
+    resulting; balance = x.balance_security_id; transfer = True; partitioned = True
   OcfRecordDataStockCancellation x -> pure (reduction x.security_id x.date x.quantity x.balance_security_id)
   OcfRecordDataStockRepurchase x -> pure (reduction x.security_id x.date x.quantity x.balance_security_id)
   OcfRecordDataStockConversion x -> pure EventShape with
     sources = [x.security_id]; date = x.date; taken = Some x.quantity_converted
-    resulting = x.resulting_security_ids; balance = x.balance_security_id; transfer = False; partitioned = False
+    resulting; balance = x.balance_security_id; transfer = False; partitioned = False
   OcfRecordDataStockReissuance x -> pure EventShape with
     sources = [x.security_id]; date = x.date; taken = None
-    resulting = x.resulting_security_ids; balance = None; transfer = False; partitioned = True
+    resulting; balance = None; transfer = False; partitioned = True
   OcfRecordDataStockConsolidation x -> pure EventShape with
     sources = x.security_ids; date = x.date; taken = None
-    resulting = [x.resulting_security_id]; balance = None; transfer = False; partitioned = length x.security_ids == 1
+    resulting; balance = None; transfer = False; partitioned = length x.security_ids == 1
   OcfRecordDataVestingAcceleration x -> pure EventShape with
     sources = [x.security_id]; date = x.date; taken = None
-    resulting = []; balance = None; transfer = False; partitioned = False
+    resulting; balance = None; transfer = False; partitioned = False
   _ -> abort ("record " <> objectId <> " carries no share quantity for split " <> splitId)
   where
+    resulting = map Some (resultingSecurities d)
     reduction sec date q bal = EventShape with
-      sources = [sec]; date; taken = Some q; resulting = []; balance = bal; transfer = False; partitioned = False
+      sources = [sec]; date; taken = Some q; resulting; balance = bal; transfer = False; partitioned = False
 
--- What an event wrote: a balance it names but did not write (`markUnwrittenBalance`) is not one
--- of its outputs.
+-- What an event wrote. A balance or a resulting security it names but did not write
+-- (`markUnwrittenBalance`, `markUnwrittenOutput`) is not one of its outputs, whatever holds that
+-- security ID now. A result named again, or named as the written balance too, is one output, at its
+-- first place or as the balance.
 writtenShape : Text -> Text -> OcfRecordData -> Book -> Update EventShape
 writtenShape splitId objectId d b = do
   ev <- eventOf splitId objectId d
-  case ev.balance of
-    None -> pure ev
-    Some _ -> do
-      unwritten <- hasUnwrittenBalance objectId b
-      pure (if unwritten then ev with balance = None else ev)
+  unwrittenBalance <- if isSome ev.balance then hasUnwrittenBalance objectId b else pure False
+  unwritten <- filterA (\sec -> hasUnwrittenOutput objectId sec b) (dedup (anyInstrumentResults d))
+  let balance = if unwrittenBalance then None else ev.balance
+  pure ev with balance; resulting = firstPlaces (Set.fromList (unwritten <> optionalToList balance)) ev.resulting
 
--- Whether an event record is known to have written the security: one of its outputs, unless a
--- balance it named but did not write. For a balance the mark is read only when its shard is
--- given, so refusing a lineage root asks for no input beyond the event; without it the writer's
--- SDK checks (README, "Completeness check").
+-- The names with None in place of those in `seen` and of each repeat.
+firstPlaces : Set.Set Text -> [Optional Text] -> [Optional Text]
+firstPlaces seen names = case names of
+  Some sec :: rest | not (Set.member sec seen) -> Some sec :: firstPlaces (Set.insert sec seen) rest
+  _ :: rest -> None :: firstPlaces seen rest
+  [] -> []
+
+-- Whether an event record is taken to have written the security: one of its outputs, unless one it
+-- only named. The marks are read only when their shard is given, so refusing a lineage root asks for
+-- no input beyond the event; without it a resulting security counts as written and a balance does
+-- not, and the writer's SDK checks (README, "Completeness check").
 knownWriter : Text -> Text -> OcfRecordData -> Book -> Bool
 knownWriter sec objectId d b
   | sec `notElem` outputSecurities d = False
-  | sec `elem` resultingSecurities d = True
-  | otherwise = coveredUnwrittenBalance objectId b == Some False
-
-resultingSecurities : OcfRecordData -> [Text]
-resultingSecurities d = case d of
-  OcfRecordDataStockTransfer x -> x.resulting_security_ids
-  OcfRecordDataStockConversion x -> x.resulting_security_ids
-  OcfRecordDataStockReissuance x -> x.resulting_security_ids
-  OcfRecordDataStockConsolidation x -> [x.resulting_security_id]
-  _ -> []
+  | sec `elem` resultingSecurities d = coveredNamedOnly objectId d sec b /= Some True
+  | otherwise = coveredNamedOnly objectId d sec b == Some False
 
 -- The offset of each output (resulting, then balance) from its lineage root, given the source's
 -- and the resulting legs' quantities in the lineage's class (0 for a leg in another class or instrument):
