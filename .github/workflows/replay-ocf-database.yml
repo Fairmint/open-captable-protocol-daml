@@ -44,8 +44,10 @@ jobs:
         env:
           TARGET_SHA: ${{ inputs.target_sha }}
           SDK_REF: ${{ inputs.sdk_ref }}
-          PORTAL_ID: ${{ inputs.portal_id }}
+          REPORT_PREFIX: ${{ inputs.report_prefix }}
         run: |
+          # Not through env: the logs are public and show the env of every step.
+          PORTAL_ID=$(jq -r '.inputs.portal_id // ""' "$GITHUB_EVENT_PATH")
           if [ -n "$SDK_REF" ] && ! [[ "$SDK_REF" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::sdk_ref must be an exact lowercase 40-character Git commit SHA when provided."
             exit 1
@@ -59,6 +61,25 @@ jobs:
           fi
           if [ -n "$PORTAL_ID" ] && ! [[ "$PORTAL_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
             echo "::error::portal_id must be a UUID when provided."
+            exit 1
+          fi
+          if [ -n "$REPORT_PREFIX" ] && ! [[ "$REPORT_PREFIX" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+            echo "::error::report_prefix must be one path component of letters, digits, dots, dashes and underscores."
+            exit 1
+          fi
+
+      # GitHub also serves commits that exist only in a fork. No step of the replay job may run their code.
+      - name: Require a commit from a branch of this repository
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -euo pipefail
+          repo="$RUNNER_TEMP/branches.git"
+          git init --quiet --bare "$repo"
+          git -C "$repo" fetch --quiet --filter=tree:0 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" '+refs/heads/*:refs/heads/*'
+          git -C "$repo" rev-list --branches > "$RUNNER_TEMP/branch-commits"
+          if ! grep -qxF "$TARGET_SHA" "$RUNNER_TEMP/branch-commits"; then
+            echo "::error::target_sha $TARGET_SHA is not reachable from a branch of this repository."
             exit 1
           fi
 
@@ -77,10 +98,15 @@ jobs:
       CANTON_DEBUG: 'false'
       DISABLE_FILE_LOGGER: 'true'
       OCP_REPLAY_REPORT_DIR: ${{ inputs.report_prefix != '' && format('artifacts/ocf-localnet-replay/{0}', inputs.report_prefix) || 'artifacts/ocf-localnet-replay' }}
-      OCP_REPLAY_PORTAL_ID: ${{ inputs.portal_id }}
       OCP_REPLAY_SDK_REF: ${{ inputs.sdk_ref }}
 
     steps:
+      - name: Read and mask the portal filter
+        run: |
+          portal_id=$(jq -r '.inputs.portal_id // ""' "$GITHUB_EVENT_PATH")
+          if [ -n "$portal_id" ]; then echo "::add-mask::$portal_id"; fi
+          echo "OCP_REPLAY_PORTAL_ID=$portal_id" >> "$GITHUB_ENV"
+
       - name: Checkout contracts
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
@@ -98,14 +124,14 @@ jobs:
             echo "::error::Checked out $actual_sha instead of requested $TARGET_SHA."
             exit 1
           fi
-          # GitHub also serves commits that exist only in a fork. Their code must not see the database.
-          git fetch --quiet --unshallow --filter=blob:none origin '+refs/heads/*:refs/remotes/origin/*'
-          if [ -z "$(git for-each-ref --contains "$TARGET_SHA" --count=1 refs/remotes/origin)" ]; then
-            echo "::error::target_sha $TARGET_SHA is not reachable from a branch of this repository."
-            exit 1
-          fi
           echo "OCP_REPLAY_TARGET_SHA=$actual_sha" >> "$GITHUB_ENV"
           echo "Tested contract SHA: \`$actual_sha\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check that the replay log can be encrypted
+        run: |
+          set -euo pipefail
+          echo trial | openssl cms -encrypt -binary -aes-256-cbc -outform DER \
+            -out /dev/null scripts/localnet-replay/replay-log-recipient.pem
 
       - name: Setup Git LFS
         run: |
@@ -148,8 +174,10 @@ jobs:
             echo "No libs/splice submodule at this target_sha; skipping"
           fi
 
+      # Both caches are only restored. A run from main would save what the tested commit left there for the
+      # publish workflow and for later replays.
       - name: Restore Daml SDK cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.dpm
           key: dpm-sdk-${{ runner.os }}-${{ steps.package-json.outputs.hash }}-${{ hashFiles('**/daml.yaml') }}
@@ -183,12 +211,6 @@ jobs:
           fi
           echo "$HOME/.dpm/bin" >> "$GITHUB_PATH"
 
-      - name: Build selected contracts and bindings
-        run: npm run codegen
-
-      - name: Test replay planner and generated package
-        run: npm run verify-package
-
       # Replays an unpublished SDK commit without publishing it. The SDK is built and packed exactly as
       # `npm publish` would ship it, then installed over the pinned devDependency. Runs before any database
       # secret is exposed to a step, and only ever fetches the public SDK repository.
@@ -221,6 +243,12 @@ jobs:
           echo "OCP_REPLAY_SDK_SHA=$actual_sdk_sha" >> "$GITHUB_ENV"
           echo "Replayed candidate SDK: \`Fairmint/ocp-canton-sdk@$actual_sdk_sha\` (package version $installed, not published)" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Build selected contracts and bindings
+        run: npm run codegen
+
+      - name: Test replay planner and generated package
+        run: npm run verify-package
+
       - name: Validate environment-scoped database secret
         env:
           OCP_REPLAY_DATABASE_URL: ${{ secrets.OCP_REPLAY_DATABASE_URL }}
@@ -231,7 +259,7 @@ jobs:
           fi
 
       - name: Restore LocalNet asset cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/fairmint/canton-localnet
           key: canton-localnet-${{ runner.os }}-${{ steps.package-json.outputs.hash }}-${{ env.CANTON_LOCALNET_QUICKSTART_REF }}
@@ -275,27 +303,20 @@ jobs:
         if: failure() && steps.replay.outcome == 'skipped'
         run: ./node_modules/.bin/canton-dev-tools diagnostics || true
 
-      # The replay log intentionally omits customer identifiers and payload values; this step
-      # derives a payload-free per-portal failure table from the ::error workflow commands.
-      # Raw upstream diagnostics and portal/object identifiers leave the runner only in the encrypted log.
+      # The report and the job summary are public. The raw log names real portals and objects, so only
+      # whole lines of the replay script's own form count, and only these fields are copied from them:
+      #   ::error title=OCP LocalNet replay (<phase>)::<message> [portal=<alias> validator=<name|none> object=<alias|none>]
+      # The aliases are HMAC digests of one run.
       - name: Extract sanitized per-portal failure summary from replay log
         if: always()
         run: |
-          set +e
           mkdir -p "$OCP_REPLAY_REPORT_DIR"
-          # Per-phase counts (unchanged posture).
-          grep -oE '::error title=OCP LocalNet replay \([a-z-]+\)' "$RUNNER_TEMP/ocf-replay.log" \
-            | sort | uniq -c | sort -rn \
-            > "$OCP_REPLAY_REPORT_DIR/failure-phases.txt" || true
-          # Per-portal rows published by the replay script as
-          # ::error title=OCP LocalNet replay (<phase>)::<message> [portal=<alias> validator=<name|none> object=<alias|none>]
-          # where <alias> values are per-run HMAC digests. This stays payload-free; upstream
-          # excerpts and real identifiers are only in the encrypted log.
-          grep -oE '::error title=OCP LocalNet replay \([a-z-]+\)::[^[]*\[portal=[^]]+\]' "$RUNNER_TEMP/ocf-replay.log" \
-            | sed -E 's/^::error title=OCP LocalNet replay \(([a-z-]+)\)::([^[]*) \[portal=([^ ]+) validator=([^ ]+) object=[^ ]+\]/\2 | \1 | \3 | \4/' \
-            | sort -u \
-            > "$OCP_REPLAY_REPORT_DIR/failure-portals.txt" || true
-          set -e
+          log="$RUNNER_TEMP/ocf-replay.log"
+          [ -f "$log" ] || exit 0
+          sed -nE 's/^::error title=OCP LocalNet replay \(([a-z-]{1,40})\)::[^[]* \[portal=(portal-[0-9a-f]+) validator=([A-Za-z0-9_.]{1,80}) object=(none|object-[0-9a-f]+)\]$/\2 \1 \3/p' "$log" \
+            | sort -u > "$OCP_REPLAY_REPORT_DIR/failure-portals.txt"
+          cut -d' ' -f2 "$OCP_REPLAY_REPORT_DIR/failure-portals.txt" | sort | uniq -c | sort -rn \
+            > "$OCP_REPLAY_REPORT_DIR/failure-phases.txt"
 
       # This repository is public, so anyone signed in to GitHub can download its artifacts. Only the holder of the
       # private key of replay-log-recipient.pem can read the log:
@@ -326,16 +347,10 @@ jobs:
             {
               echo '### OCF replay failures (sanitized; detail in the encrypted ocf-replay-raw-log artifact)'
               echo ''
-              echo '| portal alias | phase | validator / function | message |'
-              echo '|---|---|---|---|'
-              while IFS= read -r row; do
-                message="${row%% | *}"
-                row="${row#* | }"
-                phase="${row%% | *}"
-                row="${row#* | }"
-                portal="${row%% | *}"
-                validator="${row#* | }"
-                echo "| \`${portal}\` | ${phase} | ${validator} | ${message} |"
+              echo '| portal alias | phase | validator / function |'
+              echo '|---|---|---|'
+              while read -r portal phase validator; do
+                echo "| \`${portal}\` | ${phase} | ${validator} |"
               done < "$OCP_REPLAY_REPORT_DIR/failure-portals.txt"
               echo ''
             } >> "$GITHUB_STEP_SUMMARY"
