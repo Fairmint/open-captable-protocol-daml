@@ -24,7 +24,9 @@ module Fairmint.OpenCapTable.SplitUnits
 --   was (`SplitUnitsIssuance`), or an event's output that takes its event's units
 --   (`SplitUnitsEvent`); what is derived from it takes the same. An event dated before the split
 --   stays, read pre-split, but its outputs dated on or after it were written in its units and are
---   scaled.
+--   scaled. OCF lets an event predate its own security's issuance, so a split may fall between
+--   them: the issuance is then settled only as units in which the event still reads right
+--   (`requireEarlierEventsRead`).
 -- * Once only. A settled record is claimed in `split_scaled` or `split_stated` under (its ID, the
 --   split's ID); no writer can claim there, and no record is settled twice.
 -- * Conservation. A source's quantity is partitioned in order by its event: the event's quantity
@@ -381,6 +383,8 @@ splitUnitsState (touched, b) op = do
   -- A current settlement hold dated before the split keeps its units and epoch, so bringing the
   -- state current voids it on the register. Readers void it only from the date of a split dated
   -- after it, so that is refused until such a split's date has come, as RestateSetState refuses it.
+  -- A backstop: no event dates a lot with an open hold after the ledger date (Events,
+  -- `requireHoldsInReach`), so a split such a state is missing has come.
   forA_ s.holds \h ->
     when (h.hold_type == OcfHoldTypeRegisterSettlement && h.date < sp.date && isCurrentHold s h) do
       voiding <- filterA (\x -> if x.date > h.date then notAfterLedgerDate x.date else pure False) e.splits
@@ -526,6 +530,7 @@ rewriteRecord objectId d b = do
 settleIssuance : SplitMode -> RecordedSplit -> Decimal -> StockIssuanceOcfData -> (Set.Set Text, Book) -> Update (Set.Set Text, Book)
 settleIssuance mode sp o iss (touched, b) = do
   touched' <- touchRecord iss.id touched b
+  requireEarlierEventsRead mode sp o iss b
   b1 <- case mode of
     SplitScaled -> do
       unless (null iss.share_numbers_issued)
@@ -540,6 +545,26 @@ settleIssuance mode sp o iss (touched, b) = do
     SplitStated -> pure b
   b2 <- claimSplitUnits mode iss.id sp.split_id b1
   pure (touched', b2)
+
+-- A quantity-bearing event dated before the split stays as written, and OCF scales it for the split
+-- on its own, as f(x). If the issuance of the security it is on is dated on or after the split, that
+-- agrees with the issuance only when its figures were pre-split too and it is scaled at offset 0 or
+-- by a ratio that never floors. The register sees only the events among the inputs, so the writer's
+-- SDK checks the rest (README, "Writer procedure", step 2).
+requireEarlierEventsRead : SplitMode -> RecordedSplit -> Decimal -> StockIssuanceOcfData -> Book -> Update ()
+requireEarlierEventsRead mode sp o iss b =
+  unless (mode == SplitScaled && (o == 0.0 || wholeSplit sp)) do
+    forA_ (Map.toList b.records) \(objectId, entry) -> do
+      let quantityOn = case entry.ocf_data of
+            OcfRecordDataVestingAcceleration x -> Some (x.security_id, x.date)
+            OcfRecordDataStockTransfer x -> Some (x.security_id, x.date)
+            OcfRecordDataStockCancellation x -> Some (x.security_id, x.date)
+            OcfRecordDataStockRepurchase x -> Some (x.security_id, x.date)
+            OcfRecordDataStockConversion x -> Some (x.security_id, x.date)
+            _ -> None
+      forA_ quantityOn \(sec, d) -> when (sec == iss.security_id && d < sp.date)
+        (abort ("record " <> objectId <> " is dated before split " <> sp.split_id <> " and is on security " <> iss.security_id
+          <> ", whose issuance is dated on or after it, so the split would apply to the record in other units than to the issuance" <> byHand))
 
 -- Settles a settlement hold's record in a mode. A hold takes the first shares of its lot, so it is
 -- scaled at its lot's offset, as a draw of it will be. Settled in the order splits were recorded,
