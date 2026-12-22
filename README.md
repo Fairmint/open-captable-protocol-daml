@@ -134,11 +134,15 @@ set is complete before it unfreezes.
    - a scaled acceleration dated on or after Ds on a lot that vests by tranches, under a ratio that
      is not a whole number (the lot's state folds it into its schedule, scaled as one, which could
      vest 10^-10 more by its date than the scaled issuance tranches and acceleration records);
-   - a transfer, cancellation, repurchase, conversion or acceleration dated before Ds on a security
+   - a transfer, cancellation, repurchase, conversion or acceleration dated before Ds, or a
+     consolidation or reissuance dated before Ds with a result in C dated before Ds, on a security
      whose issuance is dated on or after Ds, when that issuance is stated, or is scaled at an offset
-     other than 0 under a ratio that is not a whole number: S applies to the record on its own, so
-     it would no longer read in its source's units. The register refuses the issuance's settlement
-     only when such a record is among the inputs, so this check is the SDK's;
+     other than 0 under a ratio that is not a whole number: S applies to the record, or to the
+     result, on its own, so it would no longer read in its source's units. The register refuses the
+     issuance's settlement only when such a record, with its result's issuance for a consolidation
+     or reissuance, is among the inputs, so this check is the SDK's. A retraction, an acceptance, a
+     vesting start or event, and a consolidation or reissuance with no result in C carry no quantity
+     of C, so they may take any date;
    - a positive quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div_at`
      vectors);
    - a scaled record (a settlement hold's included) or state that already took another split of C
