@@ -37,7 +37,7 @@ import Fairmint.OpenCapTable.OCF.VestingAcceleration (VestingAccelerationOcfData
 import Fairmint.OpenCapTable.OCF.VestingTerms (OcfVestingTrigger(..))
 import OpenCapTable.EquityFixtures (acceleration, accelerationRecord, ecRecord, option, startCondition, stockOnTerms, terms, termsRecord, termsWith, vestingEvent, vestingStart)
 import OpenCapTable.Harness
-import OpenCapTable.StockHelpers (recordDataOf)
+import OpenCapTable.StockHelpers (recordDataOf, warrantIssuance)
 import OpenCapTable.TestHolds (withoutShardOf)
 
 sid : Text
@@ -661,7 +661,7 @@ test_split_units_writer_input_refusals = do
   out <- recordCidOf env "ISS-S-T1"
   inputs <- allInputs env
   updateWithFails env (inputs with records = filter (/= out) inputs.records)
-    "record TR-1's output security S-T1 has no stock issuance in this write"
+    "record TR-1's output security S-T1 has no issuance in this write"
     [UpdateCorrect (unitsEvent "TR-1" [("ISS-S-A1", 0.0)] ["ISS-S-T1"])]
 
 -- =============================================================================
@@ -1153,6 +1153,31 @@ test_split_units_scale_at_offset_never_forms_the_scaled_total = do
   qs === [2.0 * leg, 2.0 * leg]
   mapA (fmap (.quantity) . stateOf env) ["S-QR1", "S-QR2"] >>= (=== qs)
 
+-- A reissuance may also yield another instrument's security, which no split of the class reaches: its
+-- settlement leaves that leg out, at no offset, once its issuance shows what it is.
+test_split_units_reissuance_into_a_warrant_and_stock : Script ()
+test_split_units_reissuance_into_a_warrant_and_stock = do
+  env <- standardBook
+  let r = StockReissuanceOcfData with
+        id = "REISS-W"; date = later; security_id = "S-A1"; comments = []
+        resulting_security_ids = ["S-R1", "W-R", "S-R2"]; reason_text = None; split_transaction_id = None
+      settled = unitsEvent "REISS-W" [("ISS-S-A1", 0.0)] ["ISS-S-R1", "ISS-S-R2"]
+  _ <- applyOps env
+    [ ApplyRecord (OcfRecordDataWarrantIssuance (warrantIssuance "W-R" "SH-A"))
+    , ApplyStockReissuance with
+        reissuance = r
+        resulting = [issuance "S-R1" "SH-A" "CLS-A" 100.0 later, issuance "S-R2" "SH-A" "CLS-A" 500.0 later] ]
+  openSplit env 1.0 3.0 splitDate
+  warrant <- recordCidOf env "ISS-W-R"
+  inputs <- allInputs env
+  updateWithFails env (inputs with records = filter (/= warrant) inputs.records)
+    "record REISS-W's output security W-R has no issuance in this write" [UpdateCorrect settled]
+  _ <- restateOps env [settled, unitsState "S-R1" 0.0, unitsState "S-R2" 100.0]
+  closeSplit env
+  qs <- mapA (fmap (.quantity) . issuanceData env) ["ISS-S-R1", "ISS-S-R2"]
+  qs === [33.3333333333, 166.6666666667]
+  mapA (fmap (.quantity) . stateOf env) ["S-R1", "S-R2"] >>= (=== qs)
+
 -- Only the offsets a leg starts at are added up: nothing requires a reissuance's legs to sum to its
 -- source, and two legs of 6e27 total 1.2e28, beyond a Decimal, though each offset fits and each leg
 -- settles to 3e27 under 1:2. The total, needed only for a balance, is never formed.
@@ -1392,7 +1417,7 @@ test_split_units_event_whose_output_a_correction_deleted = do
   _ <- restateOps env [RestateEndState "S-P", RestateDelete "ISS-S-P"]
   marked env "CAN-1" >>= (=== False)
   openSplit env 2.0 1.0 splitDate
-  restateOpsFails env "output security S-P has no stock issuance in this write" [unitsEvent "CAN-1" [("ISS-S-A1", 0.0)] []]
+  restateOpsFails env "output security S-P has no issuance in this write" [unitsEvent "CAN-1" [("ISS-S-A1", 0.0)] []]
   restateOpsFails env "stock class CLS-A is frozen for a split, so record CAN-1 is not corrected"
     [RestateEdit (OcfRecordDataStockCancellation cancel with comments = ["corrected"])]
   _ <- updateOps env [UpdateWithdrawSplit "CLS-A", UpdateUnfreezeClass "CLS-A"]
@@ -1710,6 +1735,32 @@ test_split_units_window_refuses_corrections_of_a_cross_class_writer = do
   closeSplit env
   _ <- restateOps env [RestateEdit (OcfRecordDataStockConversion c with comments = ["fixed"])]
   pure ()
+
+-- A stock output's derived IDs count its place among all the securities its event names, other
+-- instruments' included, so its settlement as a lineage root derives the same ones.
+test_split_units_written_by_counts_every_named_output : Script ()
+test_split_units_written_by_counts_every_named_output = do
+  env <- standardBook
+  _ <- applyRecords env
+    [ OcfRecordDataStockClass (stockClass "CLS-B")
+    , OcfRecordDataStockIssuance (issuance "S-B1" "SH-B" "CLS-B" 100.0 d2024)
+    , OcfRecordDataWarrantIssuance (warrantIssuance "W-R" "SH-B") ]
+  let issuanceAt = derived env "S-B1" 0 DerivedRoleResultingIssuance
+      securityAt = derived env "S-B1" 0 DerivedRoleResultingSecurity
+      convertInto i = ApplyStockConversion with
+        conversion = StockConversionOcfData with
+          id = "CONV-1"; date = later; quantity_converted = 100.0; security_id = "S-B1"; comments = []
+          resulting_security_ids = ["W-R", securityAt i]; balance_security_id = None
+        resulting = [(issuance "S-AC" "SH-B" "CLS-A" 50.0 later) with id = issuanceAt i; security_id = securityAt i]
+        balance = None
+  applyOpsFails env "has this cap table's derived form and cannot be claimed" [convertInto 0]
+  _ <- applyOps env [convertInto 1]
+  withSplit env 2.0 1.0 splitDate
+    [ SplitUnitsIssuance SplitUnitsIssuanceOp with
+        split_id = sid; issuance_id = issuanceAt 1; mode = SplitScaled
+        written_by = Some SplitUnitsWriter with record_id = "CONV-1"; source_seq = 0
+    , unitsState (securityAt 1) 0.0 ]
+  (.quantity) <$> stateOf env (securityAt 1) >>= (=== 100.0)
 
 -- A consumed issuance deleted while its consumer stays is the source that consumer's settlement,
 -- and a lineage root naming it (`written_by`), read. So while a class the consumer carries a

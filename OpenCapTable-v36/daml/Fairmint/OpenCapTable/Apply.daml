@@ -8,6 +8,7 @@ import DA.Action (foldlA, unless, when)
 import DA.Foldable (forA_)
 import DA.List (dedup, head)
 import DA.Optional (fromOptional)
+import qualified DA.Text as T
 import Fairmint.OpenCapTable.Types.ObjectType (OcfObjectType(..))
 import Fairmint.OpenCapTable.Book
 import Fairmint.OpenCapTable.Events
@@ -27,6 +28,10 @@ import Fairmint.OpenCapTable.VestingState
 
 -- | One create of a `CapTable_Update` batch. Every record a stock event writes goes in its
 -- operation, so the event consumes its state and creates its outputs atomically.
+--
+-- `resulting` holds the stock issuances the event writes, in the order it names their securities. A
+-- conversion or reissuance may name other instruments' securities among them, as OCF limits neither
+-- to stock: their issuances are records of their own, in the write or its inputs.
 data ApplyOperation
   = -- | Any OCF record that is not one of the bundled stock events below, a hold record or the
     -- issuer: definitions, class-, plan- and issuer-level records, warrant, convertible and
@@ -289,14 +294,26 @@ markNamedBalance eventId namedBalance balance b = case (namedBalance, balance) o
   (Some _, None) -> markUnwrittenBalance eventId b
   _ -> pure b
 
-checkResultingIds : [Text] -> [StockIssuanceOcfData] -> Update ()
-checkResultingIds named resulting =
-  unless (named == map (.security_id) resulting)
-    (abort "the resulting issuances must be the event's resulting securities, in order")
+-- Matches an event's resulting stock issuances to the securities it names, in order: each with its
+-- place among the names, which its derived IDs count by (a split settlement rederives them so), and
+-- the names no issuance here carries.
+matchResulting : [Text] -> [StockIssuanceOcfData] -> Update ([(Int, StockIssuanceOcfData)], [Text])
+matchResulting = matchResultingFrom 0
 
-writeOutputs : StockSecurity -> Date -> [StockIssuanceOcfData] -> Optional StockIssuanceOcfData -> Book -> Update Book
+matchResultingFrom : Int -> [Text] -> [StockIssuanceOcfData] -> Update ([(Int, StockIssuanceOcfData)], [Text])
+matchResultingFrom i named resulting = case (named, resulting) of
+  ([], []) -> pure ([], [])
+  ([], _) -> abort "the resulting issuances must be the event's resulting securities, in order"
+  (n :: names, x :: rest) | n == x.security_id -> do
+    (written, others) <- matchResultingFrom (i + 1) names rest
+    pure ((i, x) :: written, others)
+  (n :: names, xs) -> do
+    (written, others) <- matchResultingFrom (i + 1) names xs
+    pure (written, n :: others)
+
+writeOutputs : StockSecurity -> Date -> [(Int, StockIssuanceOcfData)] -> Optional StockIssuanceOcfData -> Book -> Update Book
 writeOutputs s d resulting balance b0 = do
-  b1 <- foldlA (\b (i, iss) -> addOutputIssuance s d (DerivedRoleResultingIssuance, DerivedRoleResultingSecurity, i) iss b) b0 (zip [0 .. length resulting - 1] resulting)
+  b1 <- foldlA (\b (i, iss) -> addOutputIssuance s d (DerivedRoleResultingIssuance, DerivedRoleResultingSecurity, i) iss b) b0 resulting
   case balance of
     Some bal -> addOutputIssuance s d (DerivedRoleBalanceIssuance, DerivedRoleBalanceSecurity, 0) bal b1
     None -> pure b1
@@ -305,7 +322,10 @@ applyTransfer : Book -> StockTransferOcfData -> [StockIssuanceOcfData] -> Option
 applyTransfer b0 t resulting balance = do
   (s, _) <- beginTerminalEvent b0 t.security_id t.date
   requireNoHolds s
-  checkResultingIds t.resulting_security_ids resulting
+  (written, others) <- matchResulting t.resulting_security_ids resulting
+  -- What a transfer moves stays stock.
+  unless (null others)
+    (abort ("transfer " <> t.id <> " must write the issuance of each resulting security; missing " <> T.intercalate ", " others))
   checkBalance s t.quantity t.balance_security_id balance
   -- The transferred quantity is conserved; the resulting securities' class, like their holders and
   -- vesting, is their own records' (OCF ties none of them to the source).
@@ -314,7 +334,7 @@ applyTransfer b0 t resulting balance = do
   b1 <- writeEventRecord s t.id (OcfRecordDataStockTransfer t) b0
   b2 <- endTerminalEvent t.id s b1
   b3 <- markNamedBalance t.id t.balance_security_id balance b2
-  writeOutputs s t.date resulting balance b3
+  writeOutputs s t.date written balance b3
 
 -- Cancellations and repurchases retire part or all of a security and may leave a balance.
 applyReduction : Book -> OcfRecordData -> Text -> Date -> Text -> Decimal -> Optional Text -> Optional StockIssuanceOcfData -> Update Book
@@ -330,17 +350,17 @@ applyReduction b0 d id date sec quantity namedBalance balance = do
 -- A conversion's arithmetic is the writer's, in the source's class as in any other (OCF ties no
 -- resulting quantity to quantity_converted): the ledger checks the converted quantity against the
 -- source and the balance. A conversion may result in nothing on this register (OCF sets no
--- minItems on its resulting securities).
+-- minItems on its resulting securities), or in another instrument.
 applyConversion : Book -> StockConversionOcfData -> [StockIssuanceOcfData] -> Optional StockIssuanceOcfData -> Update Book
 applyConversion b0 c resulting balance = do
   (s, _) <- beginTerminalEvent b0 c.security_id c.date
   requireNoHolds s
-  checkResultingIds c.resulting_security_ids resulting
+  (written, others) <- matchResulting c.resulting_security_ids resulting
   checkBalance s c.quantity_converted c.balance_security_id balance
   b1 <- writeEventRecord s c.id (OcfRecordDataStockConversion c) b0
   b2 <- endTerminalEvent c.id s b1
   b3 <- markNamedBalance c.id c.balance_security_id balance b2
-  writeOutputs s c.date resulting balance b3
+  addRequirements (map (nonStockOutputRef "Stock conversion resulting security") others) <$> writeOutputs s c.date written balance b3
 
 -- A reissuance retires the whole security into resulting securities whose quantities are the
 -- writer's: OCF ties them to nothing, and a reissuance after a split may round fractional shares
@@ -353,10 +373,10 @@ applyReissuance : Book -> StockReissuanceOcfData -> [StockIssuanceOcfData] -> Up
 applyReissuance b0 r resulting = do
   (s, _) <- beginTerminalEvent b0 r.security_id r.date
   requireNoHolds s
-  checkResultingIds r.resulting_security_ids resulting
+  (written, others) <- matchResulting r.resulting_security_ids resulting
   b1 <- writeEventRecord s r.id (OcfRecordDataStockReissuance r) b0
   b2 <- endTerminalEvent r.id s b1
-  writeOutputs s r.date resulting None b2
+  addRequirements (map (nonStockOutputRef "Stock reissuance resulting security") others) <$> writeOutputs s r.date written None b2
 
 -- A consolidation retires any number of securities into one resulting security: OCF sets no maxItems,
 -- and one consolidation cannot be split over several writes without inventing securities. OCF ties

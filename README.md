@@ -137,9 +137,9 @@ complete before it unfreezes.
      zero, either ratio is 1:1, or both ratios are the same number (two 2:1 splits divide alike in
      either order). The remedy differs: withdraw S and record it dated on or after that split, or
      rebuild the book in date order;
-   - an event with a named output (resulting or balance security) that has no stock issuance, such
-     as one a correction deleted after the event was written (outside any window of a class the
-     event carries a quantity of; the `written_output` mark refuses it inside one): the
+   - an event with a named output (resulting or balance security) that has no issuance, such as one
+     a correction deleted after the event was written (outside any window of a class the event
+     carries a quantity of; the `written_output` mark refuses it inside one): the
      `unwritten_balance` mark is set only when the event is written, so its settlement still takes
      that security as an output. Such a deletion keeps the output's security ID claimed for good and
      marks it `retired_output`, so no other record writes that security and is scaled as the event's
@@ -195,8 +195,10 @@ complete before it unfreezes.
       origin. An event dated before Ds stays as written; give it when it has an output in C dated on
       or after Ds, which is scaled. A whole event may name a balance security it did not write; the
       register marked it when written (`unwritten_balance`, keyed by the event's object ID), its
-      settlement leaves that security out, and an existing one settles on its own as a root. Give
-      the shard covering the mark of every event that names a balance;
+      settlement leaves that security out, and an existing one settles on its own as a root. A
+      conversion or reissuance may also yield another instrument's security, which no split of C
+      reaches: give its issuance among the inputs and leave it out of the outputs. Give the shard
+      covering the mark of every event that names a balance;
    3. closed settlement holds: `SplitUnitsHold`;
    4. live states: `SplitUnitsState`, which settles their open holds dated on or after Ds with them
       and leaves one dated before Ds void. It names the split the state is missing: the latest
@@ -245,10 +247,11 @@ check, not the register's. Refuse to unfreeze unless all four lists are empty:
   before Ds is in, never as a stated root: it is `split_scaled` with a `split_offset` mark at the
   output's offset in the event's partition. That offset is the source's offset plus the legs of C
   before it for a transfer's, a reissuance's or a one-source consolidation's legs (a reissuance's
-  legs in another class count for nothing), 0 for legs that stand on their own, and the source's
-  offset plus the quantity taken for a balance: for a transfer's, its legs' current total, since a
-  transfer dated before an earlier split keeps its quantity in the old units while that split scaled
-  its legs. Every sum is taken modulo S's ratio denominator, as the register marks it.
+  legs in another class or instrument count for nothing), 0 for legs that stand on their own, and
+  the source's offset plus the quantity taken for a balance: for a transfer's, its legs' current
+  total, since a transfer dated before an earlier split keeps its quantity in the old units while
+  that split scaled its legs. Every sum is taken modulo S's ratio denominator, as the register marks
+  it.
 
 - **Unrestated valuations.** The `VALUATION` records of C with `effective_date` on or after Ds that
   existed before S's record, keyed by object ID whenever their current contract was created (an edit
