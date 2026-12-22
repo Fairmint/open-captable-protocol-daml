@@ -125,6 +125,7 @@ const NAMESPACES: Record<string, string> = {
   unwritten_balance: 'IdNamespaceUnwrittenBalance',
   written_output: 'IdNamespaceWrittenOutput',
   retired_output: 'IdNamespaceRetiredOutput',
+  unwritten_output: 'IdNamespaceUnwrittenOutput',
 };
 
 /** The namespaces whose ID is an object's: (OCF object_type, object ID). */
