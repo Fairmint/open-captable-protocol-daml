@@ -30,6 +30,7 @@ import Fairmint.OpenCapTable.OCF.StockConversion (StockConversionOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockReissuance (StockReissuanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockRetraction (StockRetractionOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockRepurchase (StockRepurchaseOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..))
 import Fairmint.OpenCapTable.OCF.Valuation (OcfValuationType(..), ValuationOcfData(..))
 import Fairmint.OpenCapTable.OCF.VestingAcceleration (VestingAccelerationOcfData(..))
@@ -37,7 +38,7 @@ import Fairmint.OpenCapTable.OCF.VestingTerms (OcfVestingTrigger(..))
 import OpenCapTable.EquityFixtures (acceleration, accelerationRecord, ecRecord, option, startCondition, stockOnTerms, terms, termsRecord, termsWith, vestingEvent, vestingStart)
 import OpenCapTable.Harness
 import OpenCapTable.StockHelpers (recordDataOf)
-import OpenCapTable.TestHolds (restatementOf, withoutShardOf)
+import OpenCapTable.TestHolds (withoutShardOf)
 
 sid : Text
 sid = "SPLIT-1"
@@ -187,7 +188,7 @@ test_split_units_second_split_on_one_date : Script ()
 test_split_units_second_split_on_one_date = do
   env <- standardBook
   _ <- updateOps env [UpdateFreezeClass "CLS-A", UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-0" "CLS-A" 2.0 1.0 splitDate))), UpdateUnfreezeClass "CLS-A"]
-  _ <- applyRecords env [OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-A1" splitDate)]
+  moveLot env "S-A1" splitDate
   withSplit env 3.0 1.0 splitDate [unitsState "S-A1" 0.0]
   (\s -> (s.quantity, s.split_epoch)) <$> stateOf env "S-A1" >>= (=== (3600.0, 2))
 
@@ -195,7 +196,7 @@ test_split_units_second_split_on_one_date = do
 test_split_units_withdraw_refused_once_settled : Script ()
 test_split_units_withdraw_refused_once_settled = do
   env <- standardBook
-  _ <- applyRecords env [OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-A1" later)]
+  dateLot env "S-A1" later
   openSplit env 2.0 1.0 splitDate
   _ <- restateOps env [unitsState "S-A1" 0.0]
   (_, e) <- epochOf env "CLS-A"
@@ -470,6 +471,28 @@ test_split_units_issuance_refusals = do
   _ <- restateOps env [unitsIssuance "ISS-S-SN" SplitStated]
   pure ()
 
+-- An event may be dated before its lot's issuance. With the split between them the event's quantity is
+-- pre-split, as its source wrote it, while a stated issuance is not: the two no longer agree, so the
+-- issuance settles as scaled (its quantity read in the event's units) or by hand.
+test_split_units_event_dated_before_split_and_issuance : Script ()
+test_split_units_event_dated_before_split_and_issuance = do
+  env <- standardBook
+  let issued = D.date 2025 D.May 15
+      early = D.date 2025 D.Apr 20
+      repurchase = StockRepurchaseOcfData with
+        id = "REP-1"; date = early; price = usd 1.0; quantity = 100.0; security_id = "S-N"
+        comments = []; balance_security_id = Some "S-R"; consideration_text = None
+  _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-N" "SH-A" "CLS-A" 300.0 issued)]
+  _ <- applyOps env [ApplyStockRepurchase with repurchase; balance = Some (issuance "S-R" "SH-A" "CLS-A" 200.0 early)]
+  let window mode = splitOps 2.0 1.0 splitDate <> [UpdateCorrect (unitsIssuance "ISS-S-N" mode), UpdateUnfreezeClass "CLS-A"]
+  updateOpsFails env "record REP-1 is dated before split SPLIT-1 and is on security S-N, whose issuance is dated on or after it"
+    (window SplitStated)
+  _ <- updateOps env (window SplitScaled)
+  (.quantity) <$> issuanceData env "ISS-S-N" >>= (=== 600.0)
+  -- The balance, dated before the split, takes it at its next event as any other lot does.
+  moveLot env "S-R" later
+  (.quantity) <$> stateOf env "S-R" >>= (=== 400.0)
+
 -- T-I3: an issuance a conversion from another class wrote roots a lineage in this one.
 test_split_units_cross_class_conversion_output : Script ()
 test_split_units_cross_class_conversion_output = do
@@ -649,9 +672,8 @@ test_split_units_writer_input_refusals = do
 test_split_units_state_refusals : Script ()
 test_split_units_state_refusals = do
   env <- standardBook
-  _ <- applyRecords env
-    [ OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-A1" later)
-    , OcfRecordDataStockIssuance (issuance "S-N" "SH-A" "CLS-A" 100.0 later) ]
+  _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-N" "SH-A" "CLS-A" 100.0 later)]
+  dateLot env "S-A1" later
   openSplit env 2.0 1.0 splitDate
   -- S-A2's last event is before the split: it takes it lazily.
   restateOpsFails env "security S-A2 is not stale by exactly split SPLIT-1" [unitsState "S-A2" 0.0]
@@ -672,7 +694,7 @@ test_split_units_state_refusals = do
 test_split_units_set_state_after_the_window : Script ()
 test_split_units_set_state_after_the_window = do
   env <- standardBook
-  _ <- applyRecords env [OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-A1" later)]
+  dateLot env "S-A1" later
   s <- stateOf env "S-A1"
   openSplit env 2.0 1.0 splitDate
   restateOpsFails env "is frozen for a split" [RestateSetState ((restatementOf s) with quantity = 1200.0)]
@@ -761,43 +783,65 @@ test_split_units_restatement_voids_a_hold_a_past_later_split_voids = do
 test_split_units_voided_hold_stays_void : Script ()
 test_split_units_voided_hold_stays_void = do
   env <- standardBook
+  vestedLotOnTerms env
   onDate holdDay
-  h <- placeOn env "S-A2" 10.0 holdDay
+  h <- placeOn env "S-V" 10.0 holdDay
   let afterHold = D.addDays holdDay 3
-  _ <- applyRecords env [OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-A2" (D.addDays holdDay 5))]
+      snapshotDay = D.addDays holdDay 5
+  onDate snapshotDay
+  _ <- applyOps env [ApplyVestingSnapshot with security_id = "S-V"; as_of = snapshotDay; vested = 400.0]
   _ <- updateOps env
     [ UpdateFreezeClass "CLS-A"
     , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-0" "CLS-A" 2.0 1.0 afterHold)))
     , UpdateUnfreezeClass "CLS-A" ]
-  onDate afterHold
-  t <- stateOf env "S-A2"
+  t <- stateOf env "S-V"
   _ <- restateOps env [RestateSetState ((restatementOf t) with quantity = t.quantity * 2.0)]
-  t1 <- stateOf env "S-A2"
+  t1 <- stateOf env "S-V"
   (t1.split_epoch, map (\x -> (x.quantity, x.split_epoch)) t1.holds) === (1, [(Some 10.0, 0)])
-  withSplit env 2.0 1.0 (D.date 2025 D.May 15) [unitsState "S-A2" 0.0]
-  t2 <- stateOf env "S-A2"
+  withSplit env 2.0 1.0 (D.date 2025 D.May 15) [unitsState "S-V" 0.0]
+  t2 <- stateOf env "S-V"
   (t2.quantity, t2.split_epoch, map (\x -> (x.quantity, x.split_epoch)) t2.holds) === (t.quantity * 4.0, 2, [(Some 20.0, 1)])
   holdQuantity env h >>= (=== Some 20.0)
   onDate later
-  draw <- drawLot env "S-A2" 20.0 1.0 []
+  draw <- drawLot env "S-V" 20.0 1.0 []
   buyer <- SettleBuyerExisting <$> stakeholderCidOf env "SH-B"
-  settleFails env "a split of the class voided hold" "T-S-A2" later buyer [SettleDraw draw]
+  settleFails env "a split of the class voided hold" "T-S-V" later buyer [SettleDraw draw]
 
--- A future-dated split's settlement of a state with an event dated after it would void a current
--- hold dated before it, which readers void only from the split's date: refused until that date.
-test_split_units_state_keeps_a_hold_open_until_the_split's_date : Script ()
-test_split_units_state_keeps_a_hold_open_until_the_split's_date = do
+-- A lot of 400 on vesting terms, all of it vested: an event of the TA's (a snapshot) dates it while
+-- it carries a settlement hold.
+vestedLotOnTerms : Env -> Script ()
+vestedLotOnTerms env = do
+  _ <- applyRecords env
+    [ termsRecord (terms "VT-S" [startCondition "start"])
+    , OcfRecordDataStockIssuance ((issuance "S-V" "SH-A" "CLS-A" 400.0 d2024) with vesting_terms_id = Some "VT-S") ]
+  _ <- applyOps env [ApplyVestingSnapshot with security_id = "S-V"; as_of = d2024; vested = 400.0]
+  pure ()
+
+-- A split dated ahead of the ledger voids a hold dated before it only from its date, for the register
+-- as for readers: no event dates a lot with an open hold past the ledger date, so its window has
+-- nothing to settle on the lot, whatever records are dated after the split, and the hold is drawn
+-- until then.
+test_split_units_future_split_keeps_a_hold_open_until_its_date : Script ()
+test_split_units_future_split_keeps_a_hold_open_until_its_date = do
   env <- standardBook
+  vestedLotOnTerms env
   onDate holdDay
   h <- placeOn env "S-A2" 10.0 holdDay
+  hv <- placeOn env "S-V" 10.0 holdDay
   let afterHold = D.addDays holdDay 3
-  _ <- applyRecords env [OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-A2" (D.addDays holdDay 5))]
-  updateOpsFails env ("would void settlement hold " <> h <> ", which no split dated after it and on or before the ledger date voids")
+  _ <- applyRecords env
+    [ OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-A2" (D.addDays holdDay 5))
+    , OcfRecordDataStockAcceptance (acceptanceOn "ACC-2" "S-V" (D.addDays holdDay 5)) ]
+  updateOpsFails env "security S-A2 is not stale by exactly split SPLIT-1"
     (splitOps 2.0 1.0 afterHold <> [UpdateCorrect (unitsState "S-A2" 0.0), UpdateUnfreezeClass "CLS-A"])
+  withSplit env 2.0 1.0 afterHold []
+  _ <- drawOn env "S-A2" h 10.0 1.0 holdDay
   onDate afterHold
-  withSplit env 2.0 1.0 afterHold [unitsState "S-A2" 0.0]
-  t <- stateOf env "S-A2"
-  (t.split_epoch, map (\x -> (x.hold_id, x.quantity, x.split_epoch, isCurrentHold t x)) t.holds) === (1, [(h, Some 10.0, 0, False)])
+  draw <- drawLot env "S-V" 10.0 1.0 []
+  buyer <- SettleBuyerExisting <$> stakeholderCidOf env "SH-B"
+  settleFails env "a split of the class voided hold" "T-S-V" afterHold buyer [SettleDraw draw]
+  _ <- cancelHolds env afterHold [CancelHold with security_id = "S-V"; hold_id = hv; reason_text = "voided"]
+  (\t -> (t.quantity, t.split_epoch, t.holds)) <$> stateOf env "S-V" >>= (=== (800.0, 1, []))
 
 -- The settled paths of TestSplits' fail-closed cases: a lot whose last event is on the split's date,
 -- and a lot issued after a split recorded later and dated before it.
@@ -805,14 +849,12 @@ test_split_units_settle_the_fail_closed_cases : Script ()
 test_split_units_settle_the_fail_closed_cases = do
   env <- standardBook
   let issued = D.date 2025 D.May 10
-  _ <- applyRecords env
-    [ OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-A1" splitDate)
-    , OcfRecordDataStockIssuance (issuance "S-L" "SH-A" "CLS-A" 100.0 issued) ]
+  _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-L" "SH-A" "CLS-A" 100.0 issued)]
+  dateLot env "S-A1" splitDate
   withSplit env 2.0 1.0 splitDate [unitsState "S-A1" 0.0, unitsIssuance "ISS-S-L" SplitStated, unitsState "S-L" 0.0]
   (\s -> (s.quantity, s.split_epoch)) <$> stateOf env "S-A1" >>= (=== (1200.0, 1))
   (\s -> (s.quantity, s.split_epoch)) <$> stateOf env "S-L" >>= (=== (100.0, 1))
-  _ <- applyRecords env [OcfRecordDataStockAcceptance (acceptanceOn "ACC-2" "S-L" later)]
-  pure ()
+  moveLot env "S-L" later
 
 -- =============================================================================
 -- MISSING SHARDS (M7)
@@ -824,7 +866,8 @@ test_split_units_need_the_claim_shards = do
   let issued = D.date 2025 D.May 15
   _ <- applyRecords env
     [ OcfRecordDataStockIssuance (issuance "S-N" "SH-A" "CLS-A" 100.0 issued)
-    , OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-N" later) ]
+    ]
+  dateLot env "S-N" later
   openSplit env 2.0 1.0 splitDate
   own <- allInputs env >>= withoutShardOf env IdNamespaceSplitStated (splitClaim "ISS-S-N" sid)
   updateWithFails env own "no shard in this write covers the split units of record ISS-S-N for split SPLIT-1"
@@ -846,7 +889,7 @@ test_split_units_state_names_the_split_it_misses : Script ()
 test_split_units_state_names_the_split_it_misses = do
   env <- standardBook
   _ <- updateOps env [UpdateFreezeClass "CLS-A", UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-0" "CLS-A" 2.0 1.0 splitDate))), UpdateUnfreezeClass "CLS-A"]
-  _ <- applyRecords env [OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-A1" later)]
+  moveLot env "S-A1" later
   openSplit env 3.0 1.0 (D.date 2025 D.May 20)
   restateOpsFails env "security S-A1 is missing split SPLIT-1, not split SPLIT-0"
     [SplitUnitsState SplitUnitsStateOp with split_id = "SPLIT-0"; security_id = "S-A1"; offset = 0.0]
@@ -862,7 +905,7 @@ test_split_units_state_names_the_split_it_misses = do
 test_split_units_late_state_converts_the_open_window : Script ()
 test_split_units_late_state_converts_the_open_window = do
   env <- standardBook
-  _ <- applyRecords env [OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-A1" later)]
+  dateLot env "S-A1" later
   openSplit env 2.0 1.0 splitDate
   closeSplit env
   _ <- updateOps env [UpdateFreezeClass "CLS-A", UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-2" "CLS-A" 2.0 1.0 (D.date 2025 D.Jul 1))))]
@@ -923,9 +966,8 @@ test_split_units_refuses_a_split_before_a_later_one_when_either_floors = do
     [ OcfRecordDataStockIssuance (issuance "S-X" "SH-A" "CLS-A" 1.0 d2024)
     , OcfRecordDataStockIssuance (issuance "S-Y" "SH-A" "CLS-A" 1.0 d2024) ]
   _ <- updateOps env [UpdateFreezeClass "CLS-A", UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-L" "CLS-A" 3.0 1.0 splitDate))), UpdateUnfreezeClass "CLS-A"]
-  _ <- applyRecords env
-    [ OcfRecordDataStockAcceptance (acceptanceOn "ACC-X" "S-X" later)
-    , OcfRecordDataStockIssuance ((issuance "S-Z" "SH-A" "CLS-A" 3.0 later) with share_price = usd 0.0) ]
+  moveLot env "S-X" later
+  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "S-Z" "SH-A" "CLS-A" 3.0 later) with share_price = usd 0.0)]
   let earlier = D.date 2025 D.Apr 1
       refused what = what <> " already took split SPLIT-L, dated after split SPLIT-1 and recorded before it, and one of"
         <> " their ratios floors, so settling it would apply them out of date order; before any settlement in the split's"
@@ -935,7 +977,7 @@ test_split_units_refuses_a_split_before_a_later_one_when_either_floors = do
   restateOpsFails env (refused "stock issuance ISS-S-Z") [unitsIssuance "ISS-S-Z" SplitScaled]
   _ <- updateOps env [UpdateWithdrawSplit "CLS-A", UpdateUnfreezeClass "CLS-A"]
   withSplit env 2.0 1.0 earlier [unitsIssuance "ISS-S-Z" SplitScaled, unitsState "S-X" 0.0, unitsState "S-Z" 0.0]
-  _ <- applyRecords env [OcfRecordDataStockAcceptance (acceptanceOn "ACC-Y" "S-Y" later)]
+  moveLot env "S-Y" later
   mapA (fmap (.quantity) . stateOf env) ["S-X", "S-Y", "S-Z"] >>= (=== [6.0, 6.0, 6.0])
 
 -- Whole ratios keep quantities in either order, but not half-even prices: $1 divided by May's 2:1
@@ -1679,7 +1721,8 @@ test_split_units_window_keeps_a_cross_class_writer's_source = do
   _ <- applyRecords env
     [ OcfRecordDataStockClass (stockClass "CLS-B")
     , OcfRecordDataStockIssuance (issuance "S-B1" "SH-B" "CLS-B" 100.0 d2024)
-    , OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-A1" later) ]
+    ]
+  dateLot env "S-A1" later
   let convIssuance = derived env "S-B1" 0 DerivedRoleResultingIssuance 0
       convSecurity = derived env "S-B1" 0 DerivedRoleResultingSecurity 0
       c = StockConversionOcfData with
@@ -1713,7 +1756,8 @@ test_split_units_window_keeps_a_cross_class_writer's_source_class = do
     , OcfRecordDataStockClass (stockClass "CLS-C")
     , OcfRecordDataStockIssuance b1
     , OcfRecordDataStockIssuance (issuance "S-B2" "SH-A" "CLS-B" 200.0 d2024)
-    , OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-A1" later) ]
+    ]
+  dateLot env "S-A1" later
   _ <- applyOps env [ApplyStockConsolidation with
     consolidation = StockConsolidationOcfData with
       id = "CONS-B"; date = later; resulting_security_id = "S-CX"; comments = []; security_ids = ["S-B1", "S-B2"]; reason_text = None
@@ -1797,7 +1841,8 @@ crossClassOutputInWindow = do
   env <- standardBook
   _ <- applyRecords env
     [ OcfRecordDataStockClass (stockClass "CLS-B")
-    , OcfRecordDataStockAcceptance (acceptanceOn "ACC-1" "S-A1" later) ]
+    ]
+  dateLot env "S-A1" later
   let c = StockConversionOcfData with
         id = "CONV-W"; date = later; quantity_converted = 400.0; security_id = "S-A2"; comments = []
         resulting_security_ids = ["S-C"]; balance_security_id = None
@@ -2107,7 +2152,7 @@ test_split_units_acceleration_of_nothing = do
   _ <- applyRecords env [acc "VA-0" 0.0, acc "VA-N" (-3.0), acc "VA-F" 0.0000000002]
   withSplit env 1.0 3.0 splitDate
     [ unitsEvent "VA-0" [("ISS-S-A1", 0.0)] [], unitsEvent "VA-N" [("ISS-S-A1", 0.0)] []
-    , unitsEvent "VA-F" [("ISS-S-A1", 0.0)] [], unitsState "S-A1" 0.0 ]
+    , unitsEvent "VA-F" [("ISS-S-A1", 0.0)] [] ]
   qs <- mapA (\id -> recordDataOf env id >>= \d -> case d of
       OcfRecordDataVestingAcceleration x -> pure x.quantity
       _ -> fail (id <> " is not an acceleration")) ["VA-0", "VA-N", "VA-F"]
@@ -2376,7 +2421,8 @@ test_split_units_reissuance_offsets_count_the_class_only = do
   sum qs === 2.0
   (.quantity) <$> stateOf env "S-RB" >>= (=== 1.0)
 
--- A tranche lot folds an acceleration into its schedule, so under 1:3 its settled state would vest
+-- A tranche lot folds an acceleration into its schedule and keeps its own date, so it takes the split
+-- at its next event, folded schedule and all. Under 1:3 the state would vest
 -- 0.6666666666 + 0.3333333334 = 1 by the acceleration's date, where the scaled issuance tranches
 -- and the settled record (f 1 = 0.3333333333) vest 0.9999999999, as a book that took the split
 -- first does: a hold of 1 would be placed on shares no record vests. The settlement is refused; a
@@ -2385,7 +2431,7 @@ test_split_units_tranche_acceleration_refused_when_the_split_floors : Script ()
 test_split_units_tranche_acceleration_refused_when_the_split_floors = do
   let lot = (issuance "S-T" "SH-A" "CLS-A" 3.0 d2024) with
         vestings = [(OcfVesting with amount = 2.0; date = D.date 2025 D.Jan 1), (OcfVesting with amount = 1.0; date = D.date 2026 D.Jan 1)]
-      ops = [unitsEvent "VA-T" [("ISS-S-T", 0.0)] [], unitsState "S-T" 0.0]
+      ops = [unitsEvent "VA-T" [("ISS-S-T", 0.0)] []]
   env <- standardBook
   _ <- applyRecords env [OcfRecordDataStockIssuance lot]
   _ <- applyRecords env [accelerationRecord ((acceleration "VA-T" "S-T" 1.0) with date = later)]
@@ -2396,6 +2442,7 @@ test_split_units_tranche_acceleration_refused_when_the_split_floors = do
   _ <- applyRecords late [OcfRecordDataStockIssuance lot]
   _ <- applyRecords late [accelerationRecord ((acceleration "VA-T" "S-T" 1.0) with date = later)]
   withSplit late 3.0 1.0 splitDate ops
+  moveLot late "S-T" later
   _ <- applyRecords onTime [OcfRecordDataStockIssuance lot]
   _ <- updateOps onTime (splitOps 3.0 1.0 splitDate <> [UpdateUnfreezeClass "CLS-A"])
   _ <- applyRecords onTime [accelerationRecord ((acceleration "VA-T" "S-T" 3.0) with date = later)]
