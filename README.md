@@ -50,7 +50,8 @@ so one in the future does not put today's holds out of reach. For the same reaso
 does not date a lot that is fully vested or vests by tranches, unless a split lies between; on a lot
 on vesting terms it does, as a snapshot does, and while a hold is open the register refuses one
 after the ledger date. An acceleration or a terminal event may be dated before the lot's last event,
-a terminal event even before its issuance, as long as no split of the class lies between.
+a terminal event even before its issuance, as long as no split of the class lies between. A
+retraction carries no quantity, so for it a split between does not matter.
 
 A split may take any date OCF allows: backdated, in the future, on another split's date or before
 it. Recording one on its frozen class opens a split window, closed by `UpdateUnfreezeClass`. While
