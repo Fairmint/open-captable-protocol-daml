@@ -33,8 +33,10 @@ module Fairmint.OpenCapTable.Book
   , removeRecord
   , requireRecord
   -- ids
-  , claimId
-  , releaseId
+  , claimObjectId
+  , claimSecurityId
+  , releaseObjectId
+  , releaseSecurityId
   , coveredSecurityClaim
   , markHoldHistory
   , hasHoldHistory
@@ -83,14 +85,15 @@ import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.References (Requirement, anyInstrumentResults, consumedSecurities, issuanceSecurityId, namedBalanceOf, outputSecurities, resultingSecurities, securitiesOn)
 import Fairmint.OpenCapTable.State
 import Fairmint.OpenCapTable.Types.Core (Context(..))
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), ocfObjectTypeValue)
 
 -- =============================================================================
 -- INPUTS
 -- =============================================================================
 
 -- | The existing contracts a write reads or changes. Operations name everything else by OCF ID:
--- states by security ID, epochs by stock class ID, records by object ID, shards by the hash an ID
--- claims. Every contract is fetched by its template-typed ID and checked to belong to this cap
+-- states by security ID, epochs by stock class ID, records by object type and ID, shards by the hash
+-- an ID claims. Every contract is fetched by its template-typed ID and checked to belong to this cap
 -- table.
 data BookInputs = BookInputs
   with
@@ -203,7 +206,7 @@ data ShardSlot = ShardSlot
     claimed : Set.Set Text
   deriving (Eq, Show)
 
--- | An OCF record in the working set, by object ID: one the write was given or created.
+-- | An OCF record in the working set, by its key: one the write was given or created.
 data RecordEntry = RecordEntry
   with
     cid : OcfRecordCid
@@ -216,16 +219,16 @@ data Book = Book
     states : Map Text StateSlot
     epochs : Map Text EpochSlot
     shards : Map Text ShardSlot
-    records : Map Text RecordEntry
-    -- security ID -> object ID of the issuance that carries it
-    securities : Map Text Text
-    -- security ID -> object IDs of the records on it (`securitiesOn`), and of the stock events that
+    records : Map ObjectKey RecordEntry
+    -- security ID -> key of the issuance that carries it
+    securities : Map Text ObjectKey
+    -- security ID -> keys of the records on it (`securitiesOn`), and of the stock events that
     -- name it as an output (`outputSecurities`), so that a correction or a split settlement of many
     -- lots does not scan every record for each of them
-    records_on : Map Text (Set.Set Text)
-    records_naming : Map Text (Set.Set Text)
-    -- object IDs of records created by this write, with their contract IDs
-    created_records : Map Text OcfRecordCid
+    records_on : Map Text (Set.Set ObjectKey)
+    records_naming : Map Text (Set.Set ObjectKey)
+    -- keys of the records created by this write, with their contract IDs
+    created_records : Map ObjectKey OcfRecordCid
     -- deferred reference requirements, newest first, checked after the last operation
     requirements : [Requirement]
   deriving (Eq, Show)
@@ -239,8 +242,8 @@ data BookResult = BookResult
     epochs : Map Text (ContractId StockClassEpoch)
     -- The ID shards created, by prefix
     shards : Map Text (ContractId OcfIdShard)
-    -- The OCF records created, by object ID
-    records : Map Text OcfRecordCid
+    -- The OCF records created, by object type and ID
+    records : Map ObjectKey OcfRecordCid
   deriving (Eq, Show)
 
 -- =============================================================================
@@ -297,30 +300,27 @@ loadBook ctx inputs = do
         shards = Map.insert sh.prefix (ShardSlot with original = Some cid; claimed = sh.claimed) b.shards
     loadRecord b rcid = do
       (rctx, d) <- fetchRecord rcid
-      unless (rctx == ctx) (abort ("record " <> recordIdOf ctx d <> " belongs to another cap table"))
-      let objectId = recordIdOf ctx d
-      when (Map.member objectId b.records)
-        (abort ("two active records with object ID " <> objectId))
-      pure (indexRecord objectId (RecordEntry with cid = rcid; ocf_data = d) b)
+      unless (rctx == ctx) (abort ("record " <> (recordKey d).object_id <> " belongs to another cap table"))
+      let key = recordKey d
+      when (Map.member key b.records)
+        (abort ("two active " <> ocfObjectTypeValue key.object_type <> " records with object ID " <> key.object_id))
+      pure (indexRecord key (RecordEntry with cid = rcid; ocf_data = d) b)
 
-recordIdOf : Context -> OcfRecordData -> Text
-recordIdOf ctx d = (recordView ctx d).object_id
-
-indexRecord : Text -> RecordEntry -> Book -> Book
-indexRecord objectId entry b =
+indexRecord : ObjectKey -> RecordEntry -> Book -> Book
+indexRecord key entry b =
   b with
-    records = Map.insert objectId entry b.records
+    records = Map.insert key entry b.records
     securities = case issuanceSecurityId entry.ocf_data of
-      Some sec -> Map.insert sec objectId b.securities
+      Some sec -> Map.insert sec key b.securities
       None -> b.securities
-    records_on = foldl (indexUnder objectId) b.records_on (securitiesOn entry.ocf_data)
-    records_naming = foldl (indexUnder objectId) b.records_naming (outputSecurities entry.ocf_data)
+    records_on = foldl (indexUnder key) b.records_on (securitiesOn entry.ocf_data)
+    records_naming = foldl (indexUnder key) b.records_naming (outputSecurities entry.ocf_data)
 
-indexUnder : Text -> Map Text (Set.Set Text) -> Text -> Map Text (Set.Set Text)
-indexUnder objectId index sec = Map.insert sec (Set.insert objectId (fromOptional Set.empty (Map.lookup sec index))) index
+indexUnder : ObjectKey -> Map Text (Set.Set ObjectKey) -> Text -> Map Text (Set.Set ObjectKey)
+indexUnder key index sec = Map.insert sec (Set.insert key (fromOptional Set.empty (Map.lookup sec index))) index
 
-dropUnder : Text -> Map Text (Set.Set Text) -> Text -> Map Text (Set.Set Text)
-dropUnder objectId index sec = case Set.delete objectId <$> Map.lookup sec index of
+dropUnder : ObjectKey -> Map Text (Set.Set ObjectKey) -> Text -> Map Text (Set.Set ObjectKey)
+dropUnder key index sec = case Set.delete key <$> Map.lookup sec index of
   Some rest | not (Set.null rest) -> Map.insert sec rest index
   _ -> Map.delete sec index
 
@@ -420,92 +420,93 @@ removeEpoch cls b = do
 -- RECORDS
 -- =============================================================================
 
-lookupRecord : Text -> Book -> Optional RecordEntry
-lookupRecord objectId b = Map.lookup objectId b.records
+lookupRecord : ObjectKey -> Book -> Optional RecordEntry
+lookupRecord key b = Map.lookup key b.records
 
-lookupRecordData : Text -> Book -> Optional OcfRecordData
-lookupRecordData objectId b = (.ocf_data) <$> lookupRecord objectId b
+lookupRecordData : ObjectKey -> Book -> Optional OcfRecordData
+lookupRecordData key b = (.ocf_data) <$> lookupRecord key b
 
 -- | The issuance that carries a security ID, if the working set has it.
 lookupSecurity : Text -> Book -> Optional OcfRecordData
 lookupSecurity sec b = Map.lookup sec b.securities >>= (`lookupRecordData` b)
 
--- | The records in the working set that are on a security (`securitiesOn`), by object ID.
-recordsOn : Text -> Book -> [(Text, RecordEntry)]
+-- | The records in the working set that are on a security (`securitiesOn`), by key.
+recordsOn : Text -> Book -> [(ObjectKey, RecordEntry)]
 recordsOn = indexedRecords (.records_on)
 
 -- | The records in the working set that consumed (ended) a security.
 consumersOf : Text -> Book -> [RecordEntry]
 consumersOf sec b = filter (\e -> sec `elem` consumedSecurities e.ocf_data) (map snd (recordsOn sec b))
 
--- | The stock events in the working set that name a security as an output, by object ID, whether or
--- not they wrote it (`coveredNamedOnly`).
-recordsNaming : Text -> Book -> [(Text, RecordEntry)]
+-- | The stock events in the working set that name a security as an output, by key, whether or not
+-- they wrote it (`coveredNamedOnly`).
+recordsNaming : Text -> Book -> [(ObjectKey, RecordEntry)]
 recordsNaming = indexedRecords (.records_naming)
 
-indexedRecords : (Book -> Map Text (Set.Set Text)) -> Text -> Book -> [(Text, RecordEntry)]
+indexedRecords : (Book -> Map Text (Set.Set ObjectKey)) -> Text -> Book -> [(ObjectKey, RecordEntry)]
 indexedRecords index sec b =
-  mapOptional (\objectId -> (\e -> (objectId, e)) <$> lookupRecord objectId b)
+  mapOptional (\key -> (\e -> (key, e)) <$> lookupRecord key b)
     (optional [] Set.toList (Map.lookup sec (index b)))
 
-requireRecord : Text -> Book -> Update RecordEntry
-requireRecord objectId b = case lookupRecord objectId b of
+requireRecord : ObjectKey -> Book -> Update RecordEntry
+requireRecord key b = case lookupRecord key b of
   Some e -> pure e
-  None -> abort ("record " <> objectId <> " is not in this write")
+  None -> abort (ocfObjectTypeValue key.object_type <> " record " <> key.object_id <> " is not in this write")
 
 -- | Creates an OCF record now and adds it to the working set.
 addRecord : OcfRecordData -> Book -> Update (Book, OcfRecordCid)
 addRecord d b = do
-  let objectId = recordIdOf b.context d
-  when (Map.member objectId b.records)
-    (abort ("ID already used: " <> objectId))
+  let key = recordKey d
+  when (Map.member key b.records)
+    (abort ("ID already used: " <> key.object_id))
   forA_ (issuanceSecurityId d) \sec ->
     when (Map.member sec b.securities) (abort ("security ID already used: " <> sec))
   rcid <- createRecord b.context d
-  let b' = indexRecord objectId (RecordEntry with cid = rcid; ocf_data = d) b
-  pure ((b' with created_records = Map.insert objectId rcid b'.created_records), rcid)
+  let b' = indexRecord key (RecordEntry with cid = rcid; ocf_data = d) b
+  pure ((b' with created_records = Map.insert key rcid b'.created_records), rcid)
 
 -- | Archives a record the working set holds and drops it (a restatement's edit or delete).
-removeRecord : Text -> Book -> Update Book
-removeRecord objectId b = do
-  entry <- requireRecord objectId b
+removeRecord : ObjectKey -> Book -> Update Book
+removeRecord key b = do
+  entry <- requireRecord key b
   archiveRecord entry.cid
   pure b with
-    records = Map.delete objectId b.records
+    records = Map.delete key b.records
     securities = case issuanceSecurityId entry.ocf_data of
       Some sec -> Map.delete sec b.securities
       None -> b.securities
-    records_on = foldl (dropUnder objectId) b.records_on (securitiesOn entry.ocf_data)
-    records_naming = foldl (dropUnder objectId) b.records_naming (outputSecurities entry.ocf_data)
-    created_records = Map.delete objectId b.created_records
+    records_on = foldl (dropUnder key) b.records_on (securitiesOn entry.ocf_data)
+    records_naming = foldl (dropUnder key) b.records_naming (outputSecurities entry.ocf_data)
+    created_records = Map.delete key b.created_records
 
 -- =============================================================================
 -- CLAIMED IDS AND SHARDS
 -- =============================================================================
 
--- | Claims a writer-chosen ID in the shard that covers its hash: refused in this book's derived
--- form, refused if already claimed ("ID already used"). An empty ID is refused by the register's
--- key policy, not OCF (whose `id` and `security_id` set no minLength): an empty key cannot be told
--- from an absent one in the records and reads that name it.
-claimId : IdNamespace -> Text -> Book -> Update Book
-claimId ns id b = do
-  requireWriterNamespace ns
+-- | Claims an object's writer-chosen ID within its type, in the shard that covers its hash: refused
+-- in this book's derived form, refused if an object of the type already has it ("ID already used").
+claimObjectId : ObjectKey -> Book -> Update Book
+claimObjectId key = claimId (objectClaimHash key) "ID" key.object_id
+
+-- | Claims a writer-chosen security ID, refused in the same cases and if a security of any
+-- instrument already has it.
+claimSecurityId : Text -> Book -> Update Book
+claimSecurityId sec = claimId (claimHash IdNamespaceSecurity sec) "security ID" sec
+
+objectClaimHash : ObjectKey -> Text
+objectClaimHash key = claimHash IdNamespaceObject (objectClaimId key)
+
+-- Claims a writer's ID, `what` it is, under its hash. An empty ID is refused by the register's key
+-- policy, not OCF (whose `id` and `security_id` set no minLength): an empty key cannot be told from
+-- an absent one in the records and reads that name it.
+claimId : Text -> Text -> Text -> Book -> Update Book
+claimId hash what id b = do
   when (id == "") (abort "an empty ID cannot be claimed")
   when (isDerivedForm b.context id)
     (abort ("ID " <> id <> " has this cap table's derived form and cannot be claimed"))
-  let hash = claimHash ns id
-      bits = hashBitList hash
-  (prefix, slot) <- coveringShard bits ("the ID " <> id) b
-  when (Set.member hash slot.claimed)
-    (abort ((if ns == IdNamespaceSecurity then "security ID" else "ID") <> " already used: " <> id))
+  (prefix, slot) <- coveringShard (hashBitList hash) ("the ID " <> id) b
+  when (Set.member hash slot.claimed) (abort (what <> " already used: " <> id))
   insertHash prefix slot hash b
-
--- Writers name object and security IDs only; every other namespace holds the register's own marks
--- and split claims, which no writer may forge or release.
-requireWriterNamespace : IdNamespace -> Update ()
-requireWriterNamespace ns =
-  unless (ns == IdNamespaceObject || ns == IdNamespaceSecurity)
-    (abort ("the " <> namespaceTag ns <> " namespace holds the register's own marks"))
 
 -- | Marks a security at its first hold. A write is not given the states and records it leaves
 -- out, and a terminal event archives a state, so the mark is how a later write learns the
@@ -537,65 +538,65 @@ markClassSettlementHistory cls = markKey IdNamespaceClassSettlementHistory ("the
 hasClassSettlementHistory : Text -> Book -> Update Bool
 hasClassSettlementHistory cls = hasKey IdNamespaceClassSettlementHistory ("the class settlement history mark of stock class " <> cls) cls
 
--- | The key of a record's split unit claim: the record's object ID and the split's.
-splitClaim : Text -> Text -> Text
-splitClaim objectId splitId = encodeFields [objectId, splitId]
+-- | The key of a record's split unit claim: the record's object type and ID, and the split's ID.
+splitClaim : ObjectKey -> Text -> Text
+splitClaim key splitId = encodeFields [ocfObjectTypeValue key.object_type, key.object_id, splitId]
 
 -- | How a record was settled for a split, if it was (`claimSplitUnits`).
-splitUnitsOf : Text -> Text -> Book -> Update (Optional SplitMode)
-splitUnitsOf objectId splitId b = do
-  let key = splitClaim objectId splitId
-      what = "the split units of record " <> objectId <> " for split " <> splitId
-  scaled <- hasKey IdNamespaceSplitScaled what key b
-  stated <- hasKey IdNamespaceSplitStated what key b
+splitUnitsOf : ObjectKey -> Text -> Book -> Update (Optional SplitMode)
+splitUnitsOf key splitId b = do
+  let claim = splitClaim key splitId
+      what = "the split units of record " <> key.object_id <> " for split " <> splitId
+  scaled <- hasKey IdNamespaceSplitScaled what claim b
+  stated <- hasKey IdNamespaceSplitStated what claim b
   pure (if scaled then Some SplitScaled else if stated then Some SplitStated else None)
 
 -- | Records that a record's units were settled for a split, once: a record settled either way is
 -- refused. Never released.
-claimSplitUnits : SplitMode -> Text -> Text -> Book -> Update Book
-claimSplitUnits mode objectId splitId b = do
-  settled <- splitUnitsOf objectId splitId b
+claimSplitUnits : SplitMode -> ObjectKey -> Text -> Book -> Update Book
+claimSplitUnits mode key splitId b = do
+  settled <- splitUnitsOf key splitId b
   when (isSome settled)
-    (abort ("record " <> objectId <> " is already settled for split " <> splitId))
+    (abort ("record " <> key.object_id <> " is already settled for split " <> splitId))
   let ns = case mode of
         SplitScaled -> IdNamespaceSplitScaled
         SplitStated -> IdNamespaceSplitStated
-      hash = claimHash ns (splitClaim objectId splitId)
-  (prefix, slot) <- coveringShard (hashBitList hash) ("the split units of record " <> objectId <> " for split " <> splitId) b
+      hash = claimHash ns (splitClaim key splitId)
+  (prefix, slot) <- coveringShard (hashBitList hash) ("the split units of record " <> key.object_id <> " for split " <> splitId) b
   insertHash prefix slot hash b
 
--- | The key of an issuance's split offset mark: its object ID, the split's ID and the offset.
-splitOffsetId : Text -> Text -> Decimal -> Text
-splitOffsetId objectId splitId offset = encodeFields [objectId, splitId, show offset]
+-- | The key of an issuance's split offset mark: its object type and ID, the split's ID and the offset.
+splitOffsetId : ObjectKey -> Text -> Decimal -> Text
+splitOffsetId key splitId offset = encodeFields [ocfObjectTypeValue key.object_type, key.object_id, splitId, show offset]
 
 -- | Records the offset at which an issuance was scaled for a split: the shares of its source that
 -- came before it in its event's partition, in pre-split units (0 for a lineage root). Its state is
 -- scaled at the same offset, so the two agree. Never released.
-markSplitOffset : Text -> Text -> Decimal -> Book -> Update Book
-markSplitOffset objectId splitId offset =
-  markKey IdNamespaceSplitOffset ("the split offset of record " <> objectId <> " for split " <> splitId) (splitOffsetId objectId splitId offset)
+markSplitOffset : ObjectKey -> Text -> Decimal -> Book -> Update Book
+markSplitOffset key splitId offset =
+  markKey IdNamespaceSplitOffset ("the split offset of record " <> key.object_id <> " for split " <> splitId) (splitOffsetId key splitId offset)
 
 -- | Whether an issuance was scaled for a split at this offset (`markSplitOffset`).
-hasSplitOffset : Text -> Text -> Decimal -> Book -> Update Bool
-hasSplitOffset objectId splitId offset =
-  hasKey IdNamespaceSplitOffset ("the split offset of record " <> objectId <> " for split " <> splitId) (splitOffsetId objectId splitId offset)
+hasSplitOffset : ObjectKey -> Text -> Decimal -> Book -> Update Bool
+hasSplitOffset key splitId offset =
+  hasKey IdNamespaceSplitOffset ("the split offset of record " <> key.object_id <> " for split " <> splitId) (splitOffsetId key splitId offset)
 
 -- | Marks a whole stock event that names a balance security it did not write, which OCF allows
 -- and does not resolve. A split unit settlement of the event reads it, so that the named security
 -- is not taken for the event's output (`SplitUnitsEvent`, `written_by`).
-markUnwrittenBalance : Text -> Book -> Update Book
-markUnwrittenBalance eventId =
-  markKey IdNamespaceUnwrittenBalance ("the unwritten balance mark of record " <> eventId) eventId
+markUnwrittenBalance : ObjectKey -> Book -> Update Book
+markUnwrittenBalance event =
+  markKey IdNamespaceUnwrittenBalance ("the unwritten balance mark of record " <> event.object_id) (objectClaimId event)
 
 -- | Whether a stock event named a balance it did not write (`markUnwrittenBalance`).
-hasUnwrittenBalance : Text -> Book -> Update Bool
-hasUnwrittenBalance eventId =
-  hasKey IdNamespaceUnwrittenBalance ("the unwritten balance mark of record " <> eventId) eventId
+hasUnwrittenBalance : ObjectKey -> Book -> Update Bool
+hasUnwrittenBalance event =
+  hasKey IdNamespaceUnwrittenBalance ("the unwritten balance mark of record " <> event.object_id) (objectClaimId event)
 
 -- | Releases the mark of a deleted event, if it has one, so a new record under its ID starts clean.
-releaseUnwrittenBalance : Text -> Book -> Update Book
-releaseUnwrittenBalance eventId =
-  releaseKey IdNamespaceUnwrittenBalance ("the unwritten balance mark of record " <> eventId) eventId
+releaseUnwrittenBalance : ObjectKey -> Book -> Update Book
+releaseUnwrittenBalance event =
+  releaseKey IdNamespaceUnwrittenBalance ("the unwritten balance mark of record " <> event.object_id) (objectClaimId event)
 
 -- | Marks a security a stock event wrote under a writer-chosen issuance ID, which a restatement may
 -- delete (a derived one it never does). The event's split unit settlement reads every output's
@@ -624,37 +625,38 @@ releaseWrittenOutput sec =
 -- instrument's. A correction may delete that instrument's issuance and free its security ID while the
 -- event still names it, and another record may then write a stock lot under the ID. The mark is how
 -- the event's deletion and split unit settlement tell that lot is not its output.
-markUnwrittenOutput : Text -> Text -> Book -> Update Book
-markUnwrittenOutput eventId sec =
-  markKey IdNamespaceUnwrittenOutput (unwrittenOutputMark eventId sec) (unwrittenOutputId eventId sec)
+markUnwrittenOutput : ObjectKey -> Text -> Book -> Update Book
+markUnwrittenOutput event sec =
+  markKey IdNamespaceUnwrittenOutput (unwrittenOutputMark event sec) (unwrittenOutputId event sec)
 
 -- | Whether a stock conversion or reissuance named a resulting security it did not write
 -- (`markUnwrittenOutput`).
-hasUnwrittenOutput : Text -> Text -> Book -> Update Bool
-hasUnwrittenOutput eventId sec =
-  hasKey IdNamespaceUnwrittenOutput (unwrittenOutputMark eventId sec) (unwrittenOutputId eventId sec)
+hasUnwrittenOutput : ObjectKey -> Text -> Book -> Update Bool
+hasUnwrittenOutput event sec =
+  hasKey IdNamespaceUnwrittenOutput (unwrittenOutputMark event sec) (unwrittenOutputId event sec)
 
 -- | Releases the mark of a deleted event, if it has one, so a new record under its ID starts clean.
-releaseUnwrittenOutput : Text -> Text -> Book -> Update Book
-releaseUnwrittenOutput eventId sec =
-  releaseKey IdNamespaceUnwrittenOutput (unwrittenOutputMark eventId sec) (unwrittenOutputId eventId sec)
+releaseUnwrittenOutput : ObjectKey -> Text -> Book -> Update Book
+releaseUnwrittenOutput event sec =
+  releaseKey IdNamespaceUnwrittenOutput (unwrittenOutputMark event sec) (unwrittenOutputId event sec)
 
--- | The key of an unwritten output mark: the event's object ID and the security's ID.
-unwrittenOutputId : Text -> Text -> Text
-unwrittenOutputId eventId sec = encodeFields [eventId, sec]
+-- | The key of an unwritten output mark: the event's object type and ID, and the security's ID.
+unwrittenOutputId : ObjectKey -> Text -> Text
+unwrittenOutputId event sec = encodeFields [ocfObjectTypeValue event.object_type, event.object_id, sec]
 
-unwrittenOutputMark : Text -> Text -> Text
-unwrittenOutputMark eventId sec = "the unwritten output mark of record " <> eventId <> " for security " <> sec
+unwrittenOutputMark : ObjectKey -> Text -> Text
+unwrittenOutputMark event sec = "the unwritten output mark of record " <> event.object_id <> " for security " <> sec
 
--- | Whether a stock event, record `eventId`, named a security without writing it, as a resulting
--- security (`markUnwrittenOutput`) or as its balance alone (`markUnwrittenBalance`): None when no
--- shard in the write covers the mark that tells.
-coveredNamedOnly : Text -> OcfRecordData -> Text -> Book -> Optional Bool
-coveredNamedOnly eventId d sec b
-  | sec `elem` anyInstrumentResults d = coveredKey IdNamespaceUnwrittenOutput (unwrittenOutputId eventId sec) b
+-- | Whether a stock event named a security without writing it, as a resulting security
+-- (`markUnwrittenOutput`) or as its balance alone (`markUnwrittenBalance`): None when no shard in the
+-- write covers the mark that tells.
+coveredNamedOnly : OcfRecordData -> Text -> Book -> Optional Bool
+coveredNamedOnly d sec b
+  | sec `elem` anyInstrumentResults d = coveredKey IdNamespaceUnwrittenOutput (unwrittenOutputId event sec) b
   | sec `elem` resultingSecurities d = Some False
-  | namedBalanceOf d == Some sec = coveredKey IdNamespaceUnwrittenBalance eventId b
+  | namedBalanceOf d == Some sec = coveredKey IdNamespaceUnwrittenBalance (objectClaimId event) b
   | otherwise = Some False
+  where event = recordKey d
 
 -- | Marks a security whose issuance a restatement deleted with its ended state, or with the record
 -- that consumed it, while the stock event that wrote it (`markWrittenOutput`) stays. That event's
@@ -758,11 +760,17 @@ coveredSecurityClaim sec b =
       bits = hashBitList hash
   in fmap (\(_, slot) -> Set.member hash slot.claimed) (coveringFrom (T.implode (take 8 bits)) (drop 8 bits) b.shards)
 
--- | Releases the ID of a record a restatement deletes. Shards never merge.
-releaseId : IdNamespace -> Text -> Book -> Update Book
-releaseId ns id b = do
-  requireWriterNamespace ns
-  let hash = claimHash ns id
+-- | Releases the object ID of a record a restatement deletes.
+releaseObjectId : ObjectKey -> Book -> Update Book
+releaseObjectId key = releaseId (objectClaimHash key) key.object_id
+
+-- | Releases the security ID of an issuance a restatement deletes.
+releaseSecurityId : Text -> Book -> Update Book
+releaseSecurityId sec = releaseId (claimHash IdNamespaceSecurity sec) sec
+
+-- Releases a writer's ID claimed under `hash`. Shards never merge.
+releaseId : Text -> Text -> Book -> Update Book
+releaseId hash id b = do
   (prefix, slot) <- coveringShard (hashBitList hash) ("the ID " <> id) b
   unless (Set.member hash slot.claimed) (abort ("ID " <> id <> " is not claimed"))
   b1 <- archiveShardOriginal slot b

@@ -1,0 +1,232 @@
+-- Object IDs are unique per OCF object type: one book in which records of many types share the ID "1", through create, edit, delete, recreate, transfer, settlement and a split window.
+module OpenCapTable.TestObjectIds where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import qualified DA.Date as D
+import qualified DA.Map as Map
+import qualified DA.Set as Set
+import Daml.Script
+
+import Fairmint.OpenCapTable.Apply hiding (applyOperation)
+import Fairmint.OpenCapTable.Holds (SettleBuyer(..), SettleLot(..))
+import Fairmint.OpenCapTable.OcfRecords
+import Fairmint.OpenCapTable.References (stockIssuanceKey)
+import Fairmint.OpenCapTable.Restate (RestateOperation(..))
+import Fairmint.OpenCapTable.SplitUnits
+import Fairmint.OpenCapTable.State (SplitMode(..))
+import Fairmint.OpenCapTable.Update (UpdateOperation(..))
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
+import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
+import Fairmint.OpenCapTable.OCF.StockAcceptance (StockAcceptanceOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockCancellation (StockCancellationOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockPlan (StockPlanOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..))
+import OpenCapTable.Harness
+
+-- =============================================================================
+-- FIXTURES
+-- =============================================================================
+
+splitDate : Date
+splitDate = D.date 2025 D.May 1
+
+later : Date
+later = D.date 2025 D.Jun 10
+
+-- The issuance of a security, under an object ID and to a holder of the test's choosing.
+lot : Text -> Text -> Text -> Decimal -> Date -> StockIssuanceOcfData
+lot id sec sh q d = (issuance sec sh "1" q d) with id
+
+acceptance1 : StockAcceptanceOcfData
+acceptance1 = StockAcceptanceOcfData with id = "1"; date = d2024; security_id = "1"; comments = []
+
+plan1 : StockPlanOcfData
+plan1 = stockPlan "1" ["1"]
+
+-- A stakeholder, a class, a plan, a stock issuance and its acceptance, all with ID "1". The
+-- issuance's security ID is "1" as well: security IDs are a namespace of their own.
+sharedRecords : [OcfRecordData]
+sharedRecords =
+  [ OcfRecordDataStakeholder (stakeholderData "1")
+  , OcfRecordDataStockClass (stockClass "1")
+  , OcfRecordDataStockPlan plan1
+  , OcfRecordDataStockIssuance (lot "1" "1" "1" 600.0 d2024)
+  , OcfRecordDataStockAcceptance acceptance1
+  ]
+
+sharedKeys : [ObjectKey]
+sharedKeys = map (`ObjectKey` "1")
+  [ OcfObjectTypeStakeholder, OcfObjectTypeStockClass, OcfObjectTypeStockPlan
+  , OcfObjectTypeTxStockIssuance, OcfObjectTypeTxStockAcceptance ]
+
+-- The shared records, and a second holder.
+sharedBook : Script Env
+sharedBook = do
+  env <- setupEnv
+  _ <- applyRecords env (OcfRecordDataStakeholder (stakeholderData "2") :: sharedRecords)
+  pure env
+
+-- The records with the shared ID, by type.
+sharedCids : Env -> Script [OcfRecordCid]
+sharedCids env = mapA (recordCidOfKey env) sharedKeys
+
+claimed : Env -> ObjectKey -> Script Bool
+claimed env objectKey = any (\(_, s) -> Set.member (objectClaimHash objectKey) s.claimed) <$> shardsOf env
+
+-- =============================================================================
+-- CREATE, EDIT, DELETE
+-- =============================================================================
+
+test_object_ids_shared_by_records_of_different_types : Script ()
+test_object_ids_shared_by_records_of_different_types = do
+  env <- setupEnv
+  r <- applyRecords env sharedRecords
+  -- The result names each record by type and ID.
+  Map.size r.records === 5
+  cids <- sharedCids env
+  map (\k -> Map.lookup k r.records) sharedKeys === map Some cids
+  s <- stateOf env "1"
+  (s.stakeholder_id, s.stock_class_id, s.origin_transaction_id, s.seq) === ("1", "1", "1", 1)
+  -- Within one type the ID is taken, in a later update and in one update.
+  forA_ sharedRecords \d -> applyRecordsFails env "ID already used: 1" [withFreeSecurity d]
+  applyRecordsFails env "ID already used: 3"
+    [OcfRecordDataStakeholder (stakeholderData "3"), OcfRecordDataStockClass (stockClass "3"), OcfRecordDataStakeholder (stakeholderData "3")]
+  -- A security ID is taken for every instrument.
+  applyRecordsFails env "security ID already used: 1" [OcfRecordDataStockIssuance (lot "2" "1" "1" 1.0 d2024)]
+  where
+    withFreeSecurity d = case d of
+      OcfRecordDataStockIssuance iss -> OcfRecordDataStockIssuance (iss with security_id = "FREE")
+      _ -> d
+
+-- An edit rewrites the record of its own type and leaves the others with the same ID as they were.
+test_object_ids_shared_edit : Script ()
+test_object_ids_shared_edit = do
+  env <- sharedBook
+  before <- sharedCids env
+  _ <- restateOps env [RestateEdit (OcfRecordDataStockPlan plan1 with comments = ["corrected"])]
+  after <- sharedCids env
+  zipWith (==) before after === [True, True, False, True, True]
+  -- One update may correct several of them: each is its own record, corrected at most once.
+  let holder t = OcfRecordDataStakeholder (stakeholderData "1") with comments = [t]
+  _ <- restateOps env
+    [ RestateEdit (holder "corrected")
+    , RestateEdit (OcfRecordDataStockClass (stockClass "1") with comments = ["corrected"])
+    , RestateEdit (OcfRecordDataStockAcceptance acceptance1 with comments = ["corrected"]) ]
+  restateOpsFails env "more than once" [RestateEdit (holder "again"), RestateEdit (holder "and again")]
+  last <- sharedCids env
+  zipWith (==) after last === [False, False, True, True, False]
+
+-- A delete releases the ID for its own type only.
+test_object_ids_shared_delete_and_recreate : Script ()
+test_object_ids_shared_delete_and_recreate = do
+  env <- sharedBook
+  [holder, cls, plan, iss, acc] <- sharedCids env
+  let planKey = ObjectKey OcfObjectTypeStockPlan "1"
+      others = filter (/= planKey) sharedKeys
+  _ <- restateOps env [RestateDelete planKey]
+  mapA (claimed env) sharedKeys >>= (=== [True, True, False, True, True])
+  mapA (recordCidOfKey env) others >>= (=== [holder, cls, iss, acc])
+  restateOpsFails env "STOCK_PLAN record 1 is not in this write" [RestateDelete planKey]
+  forA_ [OcfRecordDataStakeholder (stakeholderData "1"), OcfRecordDataStockClass (stockClass "1")] \d ->
+    applyRecordsFails env "ID already used: 1" [d]
+  _ <- applyRecords env [OcfRecordDataStockPlan plan1]
+  applyRecordsFails env "ID already used: 1" [OcfRecordDataStockPlan plan1]
+  -- One update may delete one type's record and correct another's.
+  _ <- updateOps env
+    [ UpdateCorrect (RestateDelete planKey)
+    , UpdateCorrect (RestateEdit (OcfRecordDataStakeholder (stakeholderData "1") with comments = ["corrected"]))
+    , UpdateCreate (ApplyRecord (OcfRecordDataStockPlan plan1)) ]
+  newPlan <- recordCidOfKey env planKey
+  (newPlan /= plan) === True
+  -- The issuance goes with its security, and its ID and security ID are free for the next one.
+  _ <- restateOps env [RestateDelete (ObjectKey OcfObjectTypeTxStockAcceptance "1")]
+  _ <- restateOps env [RestateDelete (stockIssuanceKey "1"), RestateEndState "1"]
+  mapA (claimed env) sharedKeys >>= (=== [True, True, True, False, False])
+  _ <- applyRecords env [OcfRecordDataStockIssuance (lot "1" "1" "2" 5.0 d2024), OcfRecordDataStockAcceptance acceptance1]
+  (.stakeholder_id) <$> stateOf env "1" >>= (=== "2")
+
+-- A reference names a type as well as an ID: a record of another type does not satisfy it.
+test_object_ids_reference_needs_its_type : Script ()
+test_object_ids_reference_needs_its_type = do
+  env <- sharedBook
+  applyRecordsFails env "Stock issuance stakeholder not found: X"
+    [ OcfRecordDataStockClass (stockClass "X"), OcfRecordDataStockIssuance (lot "X" "X" "X" 1.0 d2024) ]
+  _ <- applyRecords env
+    [ OcfRecordDataStockClass (stockClass "X"), OcfRecordDataStakeholder (stakeholderData "X")
+    , OcfRecordDataStockIssuance (lot "X" "X" "X" 1.0 d2024) ]
+  (.stakeholder_id) <$> stateOf env "X" >>= (=== "X")
+
+-- =============================================================================
+-- MOVEMENTS AND A SPLIT WINDOW
+-- =============================================================================
+
+transfer1 : StockTransferOcfData
+transfer1 = StockTransferOcfData with
+  id = "1"; date = later; security_id = "1"; quantity = 100.0
+  resulting_security_ids = ["T"]; balance_security_id = Some "B"
+  comments = []; consideration_text = None
+
+cancellation1 : StockCancellationOcfData
+cancellation1 = StockCancellationOcfData with
+  id = "1"; date = later; quantity = 200.0; reason_text = "bought back"; security_id = "B"
+  comments = []; balance_security_id = Some "C"
+
+-- A register settlement takes a shared-ID lot of a shared-ID holder.
+test_object_ids_shared_settlement : Script ()
+test_object_ids_shared_settlement = do
+  env <- sharedBook
+  let day = D.date 2025 D.Jun 2
+  onDate day
+  l <- settlementLot env "1" 100.0
+  _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" day [l]
+  draw <- drawLot env "1" 100.0 2.0 []
+  OcfRecordCidStakeholder buyer <- recordCidOfKey env (ObjectKey OcfObjectTypeStakeholder "2")
+  before <- sharedCids env
+  r <- settle env "T-1" day (SettleBuyerExisting buyer) [SettleDraw draw]
+  r.buyer_stakeholder_id === "2"
+  sharedCids env >>= (=== before)
+
+-- A split window settles each record by type and ID, so a transfer, a cancellation and an issuance
+-- with one ID, all dated after the split, settle once each.
+test_object_ids_shared_split_settlement : Script ()
+test_object_ids_shared_split_settlement = do
+  env <- setupEnv
+  let issued = D.date 2025 D.May 15
+      sid = "1"
+      transfer = SplitUnitsEvent SplitUnitsEventOp with
+        split_id = sid; record = ObjectKey OcfObjectTypeTxStockTransfer "1"
+        origin_issuance_ids = ["1"]; origin_offsets = [0.0]; output_issuance_ids = ["T", "B"]
+      cancellation = SplitUnitsEvent SplitUnitsEventOp with
+        split_id = sid; record = ObjectKey OcfObjectTypeTxStockCancellation "1"
+        origin_issuance_ids = ["B"]; origin_offsets = [100.0]; output_issuance_ids = ["C"]
+      root = SplitUnitsIssuance SplitUnitsIssuanceOp with
+        split_id = sid; issuance_id = "1"; mode = SplitScaled; written_by = None
+      state sec o = SplitUnitsState SplitUnitsStateOp with split_id = sid; security_id = sec; offset = o
+  _ <- applyRecords env
+    [ OcfRecordDataStakeholder (stakeholderData "1"), OcfRecordDataStockClass (stockClass "1")
+    , OcfRecordDataStockIssuance (lot "1" "1" "1" 600.0 issued) ]
+  _ <- applyOps env [ApplyStockTransfer with
+    transfer = transfer1
+    resulting = [lot "T" "T" "1" 100.0 later]
+    balance = Some (lot "B" "B" "1" 500.0 later)]
+  _ <- applyOps env [ApplyStockCancellation with
+    cancellation = cancellation1; balance = Some (lot "C" "C" "1" 300.0 later)]
+  -- A second cancellation may not take the ID.
+  applyOpsFails env "ID already used: 1" [ApplyStockCancellation with
+    cancellation = cancellation1 with security_id = "C"; quantity = 300.0; balance_security_id = None
+    balance = None]
+  _ <- updateOps env
+    [ UpdateFreezeClass "1"
+    , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split sid "1" 1.0 3.0 splitDate))) ]
+  _ <- restateOps env [root]
+  _ <- restateOps env [transfer]
+  restateOpsFails env "record 1" [transfer]
+  _ <- restateOps env [cancellation, state "T" 0.0, state "C" 300.0]
+  restateOpsFails env "record 1" [cancellation]
+  _ <- updateOps env [UpdateUnfreezeClass "1"]
+  mapA (fmap (.quantity) . stateOf env) ["T", "C"] >>= (=== [33.3333333333, 100.0])
+  OcfRecordCidStockCancellation cid <- recordCidOfKey env (ObjectKey OcfObjectTypeTxStockCancellation "1")
+  Some c <- queryContractId env.transfer_agent cid
+  c.ocf_data.quantity === 66.6666666667

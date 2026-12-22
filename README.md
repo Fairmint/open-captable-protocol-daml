@@ -35,6 +35,19 @@ Two more directories belong to v36:
   the shared file keeps its name. `npm run test:vectors` recomputes them and checks the generated
   `TestVectors.daml`.
 
+## IDs
+
+An object ID is unique within its OCF `object_type`: a stakeholder and a stock class may both be
+"1", two stakeholders may not. OCF states no wider rule and keeps each type's objects in their own
+files. An operation that names an existing record therefore gives its type and ID (`ObjectKey`), and
+a result's `records` are keyed the same way. A `TX_PLAN_SECURITY_*` alias is stored as its
+`TX_EQUITY_COMPENSATION_*` type and shares that type's IDs. A security ID is unique across all
+instruments, as OCF refers to a security without naming its type; the two are separate namespaces.
+
+The register does not resolve a financing's references, which name no type
+(`Financing.issuance_ids`), so an ID that two issuance types share is ambiguous there: the SDK
+reports it.
+
 ## Holds and splits
 
 A security's stock issuance that a hold names is never deleted from the history. That does not
@@ -205,16 +218,16 @@ set is complete before it unfreezes.
    2. events: `SplitUnitsEvent` in creation order, so each output is settled before it is used as an
       origin. An event dated before Ds stays as written; give it when it has an output in C dated on
       or after Ds, which is scaled. A whole event may name a balance security it did not write; the
-      register marked it when written (`unwritten_balance`, keyed by the event's object ID), its
-      settlement leaves that security out, and an existing one settles on its own as a root. A
-      conversion or reissuance may also yield another instrument's security, which no split of C
-      reaches; the register marked it (`unwritten_output`, keyed by the event's object ID and the
-      security ID): leave it out of the outputs, whatever issuance holds that ID now. OCF also lets
-      a conversion or reissuance repeat a resulting security: it is one output, listed once, at its
-      first place. A written balance named as a result too, a transfer's included, is listed once,
-      as the balance. Give the shard covering the `unwritten_balance` mark of every event that names
-      a balance, and the `unwritten_output` mark of each resulting security of a conversion or
-      reissuance;
+      register marked it when written (`unwritten_balance`, keyed by the event's type and object
+      ID), its settlement leaves that security out, and an existing one settles on its own as a
+      root. A conversion or reissuance may also yield another instrument's security, which no split
+      of C reaches; the register marked it (`unwritten_output`, keyed by the event's type and object
+      ID and the security ID): leave it out of the outputs, whatever issuance holds that ID now. OCF
+      also lets a conversion or reissuance repeat a resulting security: it is one output, listed
+      once, at its first place. A written balance named as a result too, a transfer's included, is
+      listed once, as the balance. Give the shard covering the `unwritten_balance` mark of every
+      event that names a balance, and the `unwritten_output` mark of each resulting security of a
+      conversion or reissuance;
    3. closed settlement holds: `SplitUnitsHold`;
    4. live states: `SplitUnitsState`, which settles their open holds dated on or after Ds with them
       and leaves one dated before Ds void. It names the split the state is missing: the latest
@@ -260,10 +273,10 @@ check, not the register's. Refuse to unfreeze unless all four lists are empty:
     security's origin issuance is in C;
   - a `TX_STOCK_HOLD` of type `REGISTER_SETTLEMENT` whose security's origin issuance is in C;
 
-  and whose split claim, `encodeFields [object_id, split_id]`, is in neither the `split_scaled` nor
-  the `split_stated` namespace: its claim hash (`test-vectors/v35.json`, `claim_hashes`) is in no
-  active `OcfIdShard` of the cap table. None is written or corrected earlier in S's own write: the
-  freeze refuses to follow one in its update.
+  and whose split claim, `encodeFields [object_type, object_id, split_id]`, is in neither the
+  `split_scaled` nor the `split_stated` namespace: its claim hash (`test-vectors/v35.json`,
+  `claim_hashes`) is in no active `OcfIdShard` of the cap table. None is written or corrected
+  earlier in S's own write: the freeze refuses to follow one in its update.
 
 - **Outputs settled off their event.** The issuances of C dated on or after Ds that a stock event
   whose source's origin issuance is in C wrote (a resulting or balance security, not a balance it
@@ -280,14 +293,14 @@ check, not the register's. Refuse to unfreeze unless all four lists are empty:
   it.
 
 - **Unrestated valuations.** The `VALUATION` records of C with `effective_date` on or after Ds that
-  existed before S's record, keyed by object ID whenever their current contract was created (an edit
-  in the window creates it again). As for issuance roots, the writer declares each one's pre-window
-  price stated (already per post-split share, as a valuation written after a split it did not yet
-  see recorded may be) or pre-split: a contract's creation time does not show which shares its price
-  quotes. List each one that is undeclared, stated with a current price per share that is not its
-  pre-window price, or pre-split with a current price that is not its pre-window price divided by
-  S's ratio as the register divides prices (`dividedPrice`, half-even). No settlement converts a
-  price, so restate a pre-split one by hand: `RestateEdit` with the divided price, or
+  existed before S's record, listed by object ID whenever their current contract was created (an
+  edit in the window creates it again). As for issuance roots, the writer declares each one's
+  pre-window price stated (already per post-split share, as a valuation written after a split it did
+  not yet see recorded may be) or pre-split: a contract's creation time does not show which shares
+  its price quotes. List each one that is undeclared, stated with a current price per share that is
+  not its pre-window price, or pre-split with a current price that is not its pre-window price
+  divided by S's ratio as the register divides prices (`dividedPrice`, half-even). No settlement
+  converts a price, so restate a pre-split one by hand: `RestateEdit` with the divided price, or
   `RestateDelete`. The SDK reads the pre-window version from the record's history. A valuation first
   written after S's record is in the units its writer chose.
 
