@@ -3,9 +3,8 @@
  * Copy the built OpenCapTable DARs to stable paths for npm `exports`: OpenCapTable-v36 to `./opencaptable.dar`, and the
  * reader interfaces it data-depends on to `./opencaptable-api.dar`.
  *
- * Run automatically at the end of `npm run codegen` (after `npm run build` produces
- * `generated/build/<pkg>/.daml/dist`). The copied files are gitignored; publish flows run codegen / package:prep so the
- * tarball includes them.
+ * Runs near the end of `npm run codegen`. The copies are gitignored, so a publish must run codegen for the tarball to
+ * include them.
  */
 
 import * as fs from 'fs';
