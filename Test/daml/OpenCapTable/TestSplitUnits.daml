@@ -493,6 +493,157 @@ test_split_units_event_dated_before_split_and_issuance = do
   moveLot env "S-R" later
   (.quantity) <$> stateOf env "S-R" >>= (=== 400.0)
 
+-- The same holds for every event type OCF puts on a stock lot, dated before a split while the lot's
+-- issuance, dated after it, is stated. Refused: those that carry a quantity, and a consolidation or
+-- reissuance with a result in the class dated before the split, which reads that result, not the
+-- stated source, in pre-split shares. Harmless: those that neither carry a quantity nor write such a
+-- result.
+beforeSplit : Date
+beforeSplit = D.date 2025 D.Apr 20
+
+earlyResult : StockIssuanceOcfData
+earlyResult = issuance "S-C" "SH-A" "CLS-A" 100.0 beforeSplit
+
+earlyConsolidation : [Text] -> StockIssuanceOcfData -> ApplyOperation
+earlyConsolidation sources out = ApplyStockConsolidation with
+  consolidation = StockConsolidationOcfData with
+    id = "CONS-1"; date = beforeSplit; security_ids = sources; resulting_security_id = "S-C"; comments = []; reason_text = None
+  resulting_issuance = out
+
+earlyReissuance : [Text] -> [StockIssuanceOcfData] -> ApplyOperation
+earlyReissuance names outs = ApplyStockReissuance with
+  reissuance = StockReissuanceOcfData with
+    id = "REISS-1"; date = beforeSplit; security_id = "S-N"; comments = []
+    resulting_security_ids = names; reason_text = None; split_transaction_id = None
+  resulting = outs
+
+-- Lots S-N and S-N2 issued after the split's date, with an event dated before it.
+earlyEventBook : ApplyOperation -> Script Env
+earlyEventBook op = do
+  env <- standardBook
+  _ <- applyRecords env
+    [ OcfRecordDataStockClass (stockClass "CLS-B")
+    , OcfRecordDataStockIssuance (issuance "S-N" "SH-A" "CLS-A" 100.0 later)
+    , OcfRecordDataStockIssuance (issuance "S-N2" "SH-A" "CLS-A" 50.0 later) ]
+  _ <- applyOps env [op]
+  pure env
+
+earlyEventWindow : SplitMode -> [UpdateOperation]
+earlyEventWindow mode = splitOps 2.0 1.0 splitDate
+  <> [UpdateCorrect (unitsIssuance "ISS-S-N" mode), UpdateCorrect (unitsIssuance "ISS-S-N2" mode), UpdateUnfreezeClass "CLS-A"]
+
+earlyEventRefused : (Text, ApplyOperation) -> Script ()
+earlyEventRefused (id, op) = do
+  env <- earlyEventBook op
+  updateOpsFails env ("record " <> id <> " is dated before split SPLIT-1 and is on security S-N") (earlyEventWindow SplitStated)
+
+earlyEventHarmless : ApplyOperation -> Script ()
+earlyEventHarmless op = do
+  env <- earlyEventBook op
+  _ <- updateOps env (earlyEventWindow SplitStated)
+  (.quantity) <$> issuanceData env "ISS-S-N" >>= (=== 100.0)
+
+test_split_units_quantity_events_dated_before_split_and_stated_issuance : Script ()
+test_split_units_quantity_events_dated_before_split_and_stated_issuance = do
+  let conversion out = ApplyStockConversion with
+        conversion = StockConversionOcfData with
+          id = "CONV-1"; date = beforeSplit; quantity_converted = 100.0; security_id = "S-N"; comments = []
+          resulting_security_ids = ["S-C"]; balance_security_id = None
+        resulting = [out]; balance = None
+  forA_
+    [ ("TR-1", ApplyStockTransfer with
+        transfer = StockTransferOcfData with
+          id = "TR-1"; date = beforeSplit; security_id = "S-N"; quantity = 100.0; resulting_security_ids = ["S-C"]
+          balance_security_id = None; comments = []; consideration_text = None
+        resulting = [earlyResult]; balance = None)
+    , ("CAN-1", ApplyStockCancellation with
+        cancellation = StockCancellationOcfData with
+          id = "CAN-1"; date = beforeSplit; quantity = 100.0; reason_text = "retired"; security_id = "S-N"
+          comments = []; balance_security_id = None
+        balance = None)
+    , ("REP-1", ApplyStockRepurchase with
+        repurchase = StockRepurchaseOcfData with
+          id = "REP-1"; date = beforeSplit; price = usd 1.0; quantity = 100.0; security_id = "S-N"
+          comments = []; balance_security_id = None; consideration_text = None
+        balance = None)
+    , ("CONV-1", conversion earlyResult)
+    , ("CONV-1", conversion (earlyResult with stock_class_id = "CLS-B"))
+    , ("VA-1", ApplyRecord (accelerationRecord ((acceleration "VA-1" "S-N" 10.0) with date = beforeSplit)))
+    ] earlyEventRefused
+
+test_split_units_consolidation_dated_before_split_and_stated_issuance : Script ()
+test_split_units_consolidation_dated_before_split_and_stated_issuance = do
+  let both = earlyConsolidation ["S-N", "S-N2"] (earlyResult with quantity = 150.0)
+  forA_ [earlyConsolidation ["S-N"] earlyResult, both] \op -> earlyEventRefused ("CONS-1", op)
+  -- Scaled, the sources and the result agree.
+  env <- earlyEventBook both
+  _ <- updateOps env (earlyEventWindow SplitScaled)
+  mapA (fmap (.quantity) . issuanceData env) ["ISS-S-N", "ISS-S-N2"] >>= (=== [200.0, 100.0])
+  moveLot env "S-C" later
+  (.quantity) <$> stateOf env "S-C" >>= (=== 300.0)
+  -- A result dated after the split takes its source's units, which the event's date contradicts.
+  env <- earlyEventBook (earlyConsolidation ["S-N"] (earlyResult with date = later))
+  openSplit env 2.0 1.0 splitDate
+  restateOpsFails env "record CONS-1 is dated before split SPLIT-1 and its source's units are stated"
+    [unitsIssuance "ISS-S-N" SplitStated, unitsEvent "CONS-1" [("ISS-S-N", 0.0)] ["ISS-S-C"]]
+  restateOpsFails env "stock issuance ISS-S-C was written by record CONS-1" [unitsIssuance "ISS-S-C" SplitScaled]
+
+test_split_units_reissuance_dated_before_split_and_stated_issuance : Script ()
+test_split_units_reissuance_dated_before_split_and_stated_issuance =
+  earlyEventRefused ("REISS-1", earlyReissuance ["S-C"] [earlyResult])
+
+test_split_units_events_without_quantity_dated_before_split_and_stated_issuance : Script ()
+test_split_units_events_without_quantity_dated_before_split_and_stated_issuance = forA_
+  [ ApplyRecord (OcfRecordDataStockRetraction StockRetractionOcfData with
+      id = "RET-1"; date = beforeSplit; security_id = "S-N"; reason_text = "withdrawn"; comments = [])
+  , ApplyRecord (OcfRecordDataStockAcceptance StockAcceptanceOcfData with
+      id = "ACC-1"; date = beforeSplit; security_id = "S-N"; comments = [])
+  , ApplyRecord (OcfRecordDataVestingStart ((vestingStart "VS-1" "S-N" "start") with date = beforeSplit))
+  , ApplyRecord (OcfRecordDataVestingEvent ((vestingEvent "VE-1" "S-N" "start") with date = beforeSplit))
+  ] earlyEventHarmless
+
+test_split_units_results_outside_the_class_dated_before_split_and_stated_issuance : Script ()
+test_split_units_results_outside_the_class_dated_before_split_and_stated_issuance = forA_
+  [ earlyConsolidation ["S-N", "S-N2"] (earlyResult with stock_class_id = "CLS-B")
+  , earlyReissuance ["S-C"] [earlyResult with stock_class_id = "CLS-B"]
+  , earlyReissuance [] []
+  ] earlyEventHarmless
+
+-- A consolidation or reissuance dated before a split that floors, on a lot scaled at an offset: a
+-- result dated before the split is read on its own, as f(x), which is not the lot's f(o + x) - f(o),
+-- while one dated after it is settled at the lot's offset.
+test_split_units_consolidation_before_a_flooring_split_at_an_offset : Script ()
+test_split_units_consolidation_before_a_flooring_split_at_an_offset = do
+  let settleS_N = unitsEvent "TR-1" [("ISS-S-A1", 0.0)] ["ISS-S-M", "ISS-S-N"]
+      consolidated consolidate resultDate = do
+        env <- standardBook
+        _ <- applyOps env [ApplyStockTransfer with
+          transfer = StockTransferOcfData with
+            id = "TR-1"; date = later; security_id = "S-A1"; quantity = 600.0
+            resulting_security_ids = ["S-M", "S-N"]; balance_security_id = None; comments = []; consideration_text = None
+          resulting = [issuance "S-M" "SH-B" "CLS-A" 100.0 later, issuance "S-N" "SH-B" "CLS-A" 500.0 later]
+          balance = None]
+        let out = issuance "S-C" "SH-B" "CLS-A" 500.0 resultDate
+        _ <- applyOps env [if consolidate
+          then ApplyStockConsolidation with
+            consolidation = StockConsolidationOcfData with
+              id = "CONS-1"; date = beforeSplit; security_ids = ["S-N"]; resulting_security_id = "S-C"; comments = []; reason_text = None
+            resulting_issuance = out
+          else ApplyStockReissuance with
+            reissuance = StockReissuanceOcfData with
+              id = "REISS-1"; date = beforeSplit; security_id = "S-N"; resulting_security_ids = ["S-C"]
+              comments = []; reason_text = None; split_transaction_id = None
+            resulting = [out]]
+        openSplit env 1.0 3.0 splitDate
+        pure env
+  forA_ [(True, "CONS-1"), (False, "REISS-1")] \(consolidate, id) -> do
+    env <- consolidated consolidate beforeSplit
+    restateOpsFails env ("record " <> id <> " is dated before split SPLIT-1 and is on security S-N") [settleS_N]
+    env <- consolidated consolidate later
+    _ <- restateOps env [settleS_N, unitsEvent id [("ISS-S-N", 100.0)] ["ISS-S-C"], unitsState "S-M" 0.0, unitsState "S-C" 100.0]
+    closeSplit env
+    mapA (fmap (.quantity) . issuanceData env) ["ISS-S-N", "ISS-S-C"] >>= (=== [166.6666666667, 166.6666666667])
+
 -- T-I3: an issuance a conversion from another class wrote roots a lineage in this one.
 test_split_units_cross_class_conversion_output : Script ()
 test_split_units_cross_class_conversion_output = do
