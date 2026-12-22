@@ -123,7 +123,8 @@ complete before it unfreezes.
      no share count would change. A retraction, an acceptance, a vesting start or event, and a
      consolidation or reissuance with no result in C carry no quantity of C, so they do not stop the
      settlement, whatever their date;
-   - a quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div_at` vectors);
+   - a positive quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div_at`
+     vectors);
    - a scaled record (a settlement hold's included) or state that already took another split of C
      recorded before S and dated after Ds, on or before the record's date or the state's
      `last_event_date`, when either ratio is not a whole number: settlement would apply S after that
