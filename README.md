@@ -350,10 +350,12 @@ npm run verify-package
 `--ocf-schema-dir` unless `../ocp-canton-sdk/libs/Open-Cap-Format-OCF` is checked out) and with the
 extension in `ocf-extension/`, whose schemas must amend no OCF schema.
 
-The LocalNet OCF replay and cross-participant traffic scripts drove the ledger through
-`ocp-canton-sdk`, which does not support v36 yet. They were removed and return with SDK support; the
-last versions are in git history, the scripts before `0a15f5c` and the `replay-ocf-database`
-workflow, with its `sdk_ref` input, at `7d693fa`.
+The `replay-ocf-database` workflow rebuilds every cap table of the dev or production OCF database on
+LocalNet. It only reads the database, behind the `development-data` and `production-data`
+environments. Its scripts, and the cross-participant traffic scripts, drive the ledger through
+`ocp-canton-sdk`, which does not support v36 yet, so they are not on `main`: give the workflow a
+`target_sha` that has them. The last v34 commit that does is on `claude/replay-ocf-database-v34`. The
+replay log names real portals and objects and is uploaded only encrypted.
 
 See
 [Development and Testing](https://github.com/Fairmint/open-captable-protocol-daml/wiki/Development-and-Testing)
