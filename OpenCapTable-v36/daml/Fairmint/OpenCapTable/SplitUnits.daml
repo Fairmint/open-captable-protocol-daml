@@ -47,7 +47,7 @@ import DA.Action (filterA, foldlA, unless, void, when)
 import DA.Foldable (forA_)
 import DA.List (head)
 import qualified DA.Map as Map
-import DA.Optional (fromOptional, isNone, isSome, optionalToList)
+import DA.Optional (catOptionals, fromOptional, isNone, isSome, optionalToList)
 import qualified DA.Set as Set
 import Fairmint.OpenCapTable.Book
 import Fairmint.OpenCapTable.Events (notAfterLedgerDate)
@@ -245,12 +245,14 @@ splitUnitsEvent (touched, b) op = do
     m :: rest | all (== m) rest -> pure m
     _ -> abort ("consolidation " <> id <> " mixes units for split " <> sp.split_id <> byHand)
   -- Every output the record names must be given, so its class is known; those of another class
-  -- are another lineage's.
+  -- are another lineage's, and one of another instrument (a conversion's or a reissuance's) is in
+  -- none, as the split of a stock class does not reach it.
   outputs <- mapA (\sec -> case lookupSecurity sec b of
-      Some (OcfRecordDataStockIssuance x) -> pure x
-      _ -> abort ("record " <> id <> "'s output security " <> sec <> " has no stock issuance in this write"))
+      Some (OcfRecordDataStockIssuance x) -> pure (Some x)
+      Some _ -> pure None
+      None -> abort ("record " <> id <> "'s output security " <> sec <> " has no issuance in this write"))
     (ev.resulting <> optionalToList ev.balance)
-  let inClass = filter (\x -> x.stock_class_id == cls) outputs
+  let inClass = filter (\x -> x.stock_class_id == cls) (catOptionals outputs)
   when (ev.transfer && length inClass /= length outputs)
     (abort ("transfer " <> id <> " crosses classes" <> byHand))
   unless (op.output_issuance_ids == map (.id) inClass)
@@ -261,17 +263,19 @@ splitUnitsEvent (touched, b) op = do
     (abort ("consolidation " <> id <> " of several securities cannot keep its sum under split " <> sp.split_id
       <> ", which floors" <> byHand))
   let base = if mode == SplitScaled then snd (head settled) else 0.0
-      -- A leg in another class (a reissuance may cross classes) leaves the lineage, so it moves
-      -- no offset in this one, whatever its order or its own class's splits.
+      -- A leg in another class or instrument (a reissuance may cross both) leaves the lineage, so
+      -- it moves no offset in this one, whatever its order or its own class's splits.
       offsets = outputOffsets sp ev base
-        (map (\x -> if x.stock_class_id == cls then x.quantity else 0.0) (take (length ev.resulting) outputs))
+        (map (\out -> case out of
+            Some x | x.stock_class_id == cls -> x.quantity
+            _ -> 0.0) (take (length ev.resulting) outputs))
       -- Each output in the class dated on or after the split takes the event's units, at its
       -- offset in the source's partition. One dated before the split is read pre-split by OCF and
       -- stays.
-      settleOutputs acc = foldlA (\acc' (out, o) ->
-          if out.stock_class_id == cls && out.date >= sp.date
-            then settleIssuance mode sp (if mode == SplitScaled then o else 0.0) out acc'
-            else pure acc')
+      settleOutputs acc = foldlA (\acc' (output, o) -> case output of
+          Some out | out.stock_class_id == cls && out.date >= sp.date ->
+            settleIssuance mode sp (if mode == SplitScaled then o else 0.0) out acc'
+          _ -> pure acc')
         acc (zip outputs offsets)
       -- An output dated before the split is read on its own, as f(x) at offset 0, while the other
       -- pieces take their partition offsets, so under a split that floors they may no longer sum
@@ -716,7 +720,7 @@ resultingSecurities d = case d of
   _ -> []
 
 -- The offset of each output (resulting, then balance) from its lineage root, given the source's
--- and the resulting legs' quantities in the lineage's class (0 for a leg in another class):
+-- and the resulting legs' quantities in the lineage's class (0 for a leg in another class or instrument):
 -- partitioning legs follow one another from the source's offset, other resulting legs stand on
 -- their own, and a balance follows what the event took. A transfer's balance follows its legs'
 -- current total, which is what it took: a record dated before an earlier split keeps its quantity
