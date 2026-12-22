@@ -26,6 +26,9 @@ module Fairmint.OpenCapTable.Book
   , lookupRecord
   , lookupRecordData
   , lookupSecurity
+  , recordsOn
+  , consumersOf
+  , recordsNaming
   , addRecord
   , removeRecord
   , requireRecord
@@ -68,12 +71,12 @@ import DA.Foldable (forA_)
 import DA.List (dedup, sortOn)
 import qualified DA.Map as Map
 import DA.Map (Map)
-import DA.Optional (isNone, isSome)
+import DA.Optional (fromOptional, isNone, isSome, mapOptional)
 import qualified DA.Set as Set
 import qualified DA.Text as T
 import Fairmint.OpenCapTable.Ids
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.References (Requirement, issuanceSecurityId)
+import Fairmint.OpenCapTable.References (Requirement, consumedSecurities, issuanceSecurityId, outputSecurities, securitiesOn)
 import Fairmint.OpenCapTable.State
 import Fairmint.OpenCapTable.Types.Core (Context(..))
 
@@ -206,6 +209,11 @@ data Book = Book
     records : Map Text RecordEntry
     -- security ID -> object ID of the issuance that carries it
     securities : Map Text Text
+    -- security ID -> object IDs of the records on it (`securitiesOn`), and of the stock events that
+    -- name it as an output (`outputSecurities`), so that a correction or a split settlement of many
+    -- lots does not scan every record for each of them
+    records_on : Map Text (Set.Set Text)
+    records_naming : Map Text (Set.Set Text)
     -- object IDs of records created by this write, with their contract IDs
     created_records : Map Text OcfRecordCid
     -- deferred reference requirements, newest first, checked after the last operation
@@ -247,6 +255,8 @@ loadBook ctx inputs = do
         shards = Map.empty
         records = Map.empty
         securities = Map.empty
+        records_on = Map.empty
+        records_naming = Map.empty
         created_records = Map.empty
         requirements = []
   b1 <- foldlA loadState empty (dedup inputs.states)
@@ -293,6 +303,16 @@ indexRecord objectId entry b =
     securities = case issuanceSecurityId entry.ocf_data of
       Some sec -> Map.insert sec objectId b.securities
       None -> b.securities
+    records_on = foldl (indexUnder objectId) b.records_on (securitiesOn entry.ocf_data)
+    records_naming = foldl (indexUnder objectId) b.records_naming (outputSecurities entry.ocf_data)
+
+indexUnder : Text -> Map Text (Set.Set Text) -> Text -> Map Text (Set.Set Text)
+indexUnder objectId index sec = Map.insert sec (Set.insert objectId (fromOptional Set.empty (Map.lookup sec index))) index
+
+dropUnder : Text -> Map Text (Set.Set Text) -> Text -> Map Text (Set.Set Text)
+dropUnder objectId index sec = case Set.delete objectId <$> Map.lookup sec index of
+  Some rest | not (Set.null rest) -> Map.insert sec rest index
+  _ -> Map.delete sec index
 
 -- =============================================================================
 -- STATES
@@ -400,6 +420,24 @@ lookupRecordData objectId b = (.ocf_data) <$> lookupRecord objectId b
 lookupSecurity : Text -> Book -> Optional OcfRecordData
 lookupSecurity sec b = Map.lookup sec b.securities >>= (`lookupRecordData` b)
 
+-- | The records in the working set that are on a security (`securitiesOn`), by object ID.
+recordsOn : Text -> Book -> [(Text, RecordEntry)]
+recordsOn = indexedRecords (.records_on)
+
+-- | The records in the working set that consumed (ended) a security.
+consumersOf : Text -> Book -> [RecordEntry]
+consumersOf sec b = filter (\e -> sec `elem` consumedSecurities e.ocf_data) (map snd (recordsOn sec b))
+
+-- | The stock events in the working set that name a security as an output, by object ID: a whole event
+-- may name a balance it did not write (`markUnwrittenBalance`).
+recordsNaming : Text -> Book -> [(Text, RecordEntry)]
+recordsNaming = indexedRecords (.records_naming)
+
+indexedRecords : (Book -> Map Text (Set.Set Text)) -> Text -> Book -> [(Text, RecordEntry)]
+indexedRecords index sec b =
+  mapOptional (\objectId -> (\e -> (objectId, e)) <$> lookupRecord objectId b)
+    (optional [] Set.toList (Map.lookup sec (index b)))
+
 requireRecord : Text -> Book -> Update RecordEntry
 requireRecord objectId b = case lookupRecord objectId b of
   Some e -> pure e
@@ -427,6 +465,8 @@ removeRecord objectId b = do
     securities = case issuanceSecurityId entry.ocf_data of
       Some sec -> Map.delete sec b.securities
       None -> b.securities
+    records_on = foldl (dropUnder objectId) b.records_on (securitiesOn entry.ocf_data)
+    records_naming = foldl (dropUnder objectId) b.records_naming (outputSecurities entry.ocf_data)
     created_records = Map.delete objectId b.created_records
 
 -- =============================================================================
