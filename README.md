@@ -63,7 +63,8 @@ so one in the future does not put today's holds out of reach. For the same reaso
 does not date a lot that is fully vested or vests by tranches, unless a split lies between; on a lot
 on vesting terms it does, as a snapshot does, and while a hold is open the register refuses one
 after the ledger date. An acceleration or a terminal event may be dated before the lot's last event,
-a terminal event even before its issuance, as long as no split of the class lies between.
+a terminal event even before its issuance, as long as no split of the class lies between. A
+retraction carries no quantity, so for it a split between does not matter.
 
 No event changes a live lot's quantity, only splits do, so a correction keeps the lot and its stock
 issuance in step: the lot holds the issuance's quantity brought through its class's splits since,
@@ -142,7 +143,7 @@ set is complete before it unfreezes.
      issuance's settlement only when such a record, with its result's issuance for a consolidation
      or reissuance, is among the inputs, so this check is the SDK's. A retraction, an acceptance, a
      vesting start or event, and a consolidation or reissuance with no result in C carry no quantity
-     of C, so they may take any date;
+     of C, so they do not stop the settlement, whatever their date;
    - a positive quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div_at`
      vectors);
    - a scaled record (a settlement hold's included) or state that already took another split of C
