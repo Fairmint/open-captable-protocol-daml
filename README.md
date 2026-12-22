@@ -52,6 +52,15 @@ on vesting terms it does, as a snapshot does, and while a hold is open the regis
 after the ledger date. An acceleration or a terminal event may be dated before the lot's last event,
 a terminal event even before its issuance, as long as no split of the class lies between.
 
+No event changes a live lot's quantity, only splits do, so a correction keeps the lot and its stock
+issuance in step: the lot holds the issuance's quantity brought through its class's splits since,
+for the same stakeholder, in the same class and not dated before it. To correct one, give both and
+correct them together (`RestateEdit` and `RestateSetState`); for a lot that has ended, give the
+record that consumed it instead of its state. Two corrections are therefore not possible and are
+made with new records: a smaller quantity for a lot that ever carried a settlement hold, whose
+issuance may not shrink (cancel the difference), and another quantity or stakeholder for a lot that
+a trade wrote, whose issuance is never edited. The register does not compare vesting; the SDK does.
+
 A split may take any date OCF allows: backdated, in the future, on another split's date or before
 it. Recording one on its frozen class opens a split window, closed by `UpdateUnfreezeClass`. While
 it is open nothing else in the class that carries a quantity is written, and no such record of the

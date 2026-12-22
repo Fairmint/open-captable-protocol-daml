@@ -24,6 +24,7 @@ import Fairmint.OpenCapTable.Ids
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.References
 import Fairmint.OpenCapTable.SplitUnits
+import Fairmint.OpenCapTable.Splits (Outstanding(..), outstandingThrough, showOutstanding, splitsDatedIn)
 import Fairmint.OpenCapTable.State
 import Fairmint.OpenCapTable.Types.Core (Context)
 import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
@@ -68,8 +69,11 @@ data RestateOperation
     -- the date earlier must still show it has no settlement history: with the security's state
     -- among the inputs, or else with the shard that covers its settlement history mark
     -- (`markSettlementHistory`), ended securities included. A later move needs the active state.
-    -- A class change needs the security's active state among the inputs, moved with it
-    -- (`RestateSetState`) in the same restatement, or the record that consumed the lot.
+    -- A change of its quantity, stakeholder or class, or a move later or across a split of its
+    -- class, needs the security's active state among the inputs, corrected with it
+    -- (`RestateSetState`) in the same restatement, or the record that consumed the lot. So the quantity of a lot with
+    -- settlement history is never corrected downward (record a cancellation), and neither the
+    -- quantity nor the stakeholder of one a register choice wrote, as its issuance is never edited.
     -- No record of a frozen class that carries a quantity is edited or deleted
     -- (`refuseFrozenClass`), so a correction of a stock issuance, an event or acceleration on a stock
     -- security, an event that wrote one or a split gives its class's epoch, and the issuance of each
@@ -89,9 +93,11 @@ data RestateOperation
     -- (`markUnwrittenBalance`), so the write gives the shard that covers it.
     RestateDelete Text
   | -- | Replaces a security's state with its successor, or recreates the state of a security whose
-    -- consuming record this restatement deletes. The state stays in its origin issuance's class: a
-    -- successor that changes its class needs that issuance among the inputs, in the new class by
-    -- the end of the restatement, and a recreate is checked against it when given. A recreate
+    -- consuming record this restatement deletes. By the end of the restatement the state holds its
+    -- origin issuance's quantity, brought through the class's splits since, for its stakeholder, in
+    -- its class and not dated before it. A recreate, or a successor that changes one of these or its
+    -- split epoch or moves its last event date back, needs that issuance among the inputs; one that
+    -- corrects the vesting or moves the date forward within its split epoch does not. A recreate
     -- reads the security's hold history mark, so the write gives the shard that covers it even for
     -- a security never held, and for a held one also the shards that cover the end mark it spends
     -- and its settlement history mark.
@@ -115,12 +121,16 @@ data Pending
   = PendingEnd with security_id : Text; origin_transaction_id : Text; derived_ids : Bool
   | PendingRecreate with security_id : Text
   | PendingIssuanceGone with object_id : Text; security_id : Text
-    -- A state stays in its origin issuance's class, which corrections and split settlements read
-    -- as the lot's class. Checked on the state and the issuance as the restatement leaves them.
-  | PendingClassAgrees with security_id : Text; issuance_required : Bool
-    -- An issuance edit that changes its class shows where its lot is: its active state among the
-    -- inputs, which `PendingClassAgrees` checks moved with it, or the record that ended it.
-  | PendingLotShown with object_id : Text; security_id : Text
+    -- A state keeps its origin issuance's class, which corrections and split settlements read as
+    -- the lot's, its stakeholder, and its quantity: no event changes a live lot's quantity, only
+    -- splits do, so a state that holds more would let an ordinary event create the difference. Nor
+    -- is a state dated before its issuance, where it would take a split the issuance already reflects.
+    -- Checked on the state and the issuance as the restatement leaves them.
+  | PendingLotAgrees with security_id : Text; issuance_required : Bool
+    -- An issuance edit that changes what its lot holds, whose it is or its class shows where the lot
+    -- is: its active state among the inputs, which `PendingLotAgrees` checks corrected with it, or
+    -- the record that ended it.
+  | PendingLotShown with object_id : Text; security_id : Text; class_changed : Bool
   deriving (Eq, Show)
 
 -- | A write's progress through its operations.
@@ -270,12 +280,19 @@ restateOne p op = case op of
     let oldRequirements = Set.fromList (requirementsOf old.ocf_data)
         added = filter (\r -> not (Set.member r oldRequirements)) (requirementsOf d)
     (b3, _) <- addRecord d b2
-    let classCheck = case (old.ocf_data, d, newSec) of
-          (OcfRecordDataStockIssuance o, OcfRecordDataStockIssuance n, Some sec) | n.stock_class_id /= o.stock_class_id ->
-            [ PendingClassAgrees with security_id = sec; issuance_required = False
-            , PendingLotShown with object_id = objectId; security_id = sec ]
-          _ -> []
-    pure p1 with book = addRequirements (added <> moved) b3; pending = classCheck <> p1.pending
+    -- The lot's quantity is the issuance's through the splits since its date, and the lot is dated on
+    -- or after it.
+    lotCheck <- case (old.ocf_data, d, newSec) of
+      (OcfRecordDataStockIssuance o, OcfRecordDataStockIssuance n, Some sec) -> do
+        e <- requireEpoch o.stock_class_id p1.book
+        let class_changed = n.stock_class_id /= o.stock_class_id
+            crossed = splitsOnOrBefore e.splits n.date /= splitsOnOrBefore e.splits o.date
+        pure (if class_changed || crossed || n.date > o.date || n.quantity /= o.quantity || n.stakeholder_id /= o.stakeholder_id
+          then [ PendingLotAgrees with security_id = sec; issuance_required = False
+               , PendingLotShown with object_id = objectId; security_id = sec; class_changed ]
+          else [])
+      _ -> pure []
+    pure p1 with book = addRequirements (added <> moved) b3; pending = lotCheck <> p1.pending
   RestateDelete objectId -> do
     let ctx = p.book.context
     p1 <- touch objectId p
@@ -362,8 +379,11 @@ restateOne p op = case op of
         when (old.stock_class_id /= r.stock_class_id) do
           from <- requireEpoch old.stock_class_id b
           when from.frozen (abort ("stock class " <> old.stock_class_id <> " is frozen for a split"))
-        let classCheck =
-              [PendingClassAgrees with security_id = r.security_id; issuance_required = True | old.stock_class_id /= r.stock_class_id]
+        let lotCheck = PendingLotAgrees with
+              security_id = r.security_id
+              issuance_required = r.quantity /= old.quantity || r.stakeholder_id /= old.stakeholder_id
+                || r.stock_class_id /= old.stock_class_id || splitEpoch /= old.split_epoch
+                || r.last_event_date < old.last_event_date
         -- A successor under the same security ID carries every hold forward under its hold ID, and
         -- its hold event date. With the last event date kept, the split epoch differs only when a
         -- split was recorded on or before it, which left the state stale: the restatement brings it
@@ -387,7 +407,7 @@ restateOne p op = case op of
                 <> ", which no split dated after it and on or before the ledger date voids; its state stays stale"
                 <> " until a split dated after it voids it on the ledger date, or the book is rebuilt"))
         b' <-replaceState (base with seq = old.seq + 1; holds = old.holds; derived_ids = old.derived_ids; hold_events_through = old.hold_events_through; settlement_history = old.settlement_history) b
-        pure p with book = b'; pending = classCheck <> p.pending
+        pure p with book = b'; pending = lotCheck :: p.pending
       (Some _, Some _) -> abort ("security " <> r.security_id <> " has an active state; replace it without a seq")
       (None, Some n) -> do
         when (Map.member r.security_id b.states)
@@ -434,7 +454,7 @@ restateOne p op = case op of
         pure p with
           book = b'
           pending = (PendingRecreate with security_id = r.security_id)
-            :: (PendingClassAgrees with security_id = r.security_id; issuance_required = False) :: p.pending
+            :: (PendingLotAgrees with security_id = r.security_id; issuance_required = True) :: p.pending
           recreated = Set.insert r.security_id p.recreated
       (None, None) -> abort ("no active state for security " <> r.security_id <> "; give a seq to recreate one")
   RestateEndState sec -> do
@@ -464,20 +484,20 @@ resolvePending p book pending = case pending of
     case Map.lookup origin_transaction_id p.deleted of
       Some (OcfRecordDataStockIssuance iss) | iss.security_id == security_id -> pure book
       _ -> abort ("a restatement ends security " <> security_id <> "'s state only with the deletion of its origin issuance " <> origin_transaction_id)
-  PendingClassAgrees with security_id; issuance_required -> classAgrees book security_id issuance_required
-  PendingLotShown with object_id; security_id -> do
-    -- Without keys a state not among the inputs is not seen, so it would stay in the old class. A
+  PendingLotAgrees with security_id; issuance_required -> lotAgrees book security_id issuance_required
+  PendingLotShown with object_id; security_id; class_changed -> do
+    -- Without keys a state not among the inputs is not seen, so it would stay as it was. A
     -- consumer deleted in this restatement was among the inputs too.
     unless (isSome (lookupState security_id book) || any (consumes security_id . (.ocf_data)) (Map.values book.records)
         || any (consumes security_id) (Map.values p.deleted))
-      (abort ("an edit moves stock issuance " <> object_id <> " to another class only with security " <> security_id
-        <> "'s active state, or the record that consumed it, among the inputs"))
+      (abort ("an edit changes stock issuance " <> object_id <> "'s quantity, stakeholder, class or date only with security "
+        <> security_id <> "'s active state, or the record that consumed it, among the inputs"))
     -- A lot a consolidation wrote in another class is settled as a lineage root naming it, which
     -- reads that its sources share one class (`singleSourceClass`). So while the class of its
     -- result is frozen, its sources keep their classes. Nothing else is at stake: an edit into or
     -- out of a frozen class is refused already, so the one source of any other event stays out of
     -- a frozen class, and only the result's class is read, so the edit needs only its issuance.
-    forA_ (filter (consumes security_id . (.ocf_data)) (Map.values book.records)) \consumer ->
+    when class_changed $ forA_ (filter (consumes security_id . (.ocf_data)) (Map.values book.records)) \consumer ->
       when (length (consumedSecurities consumer.ocf_data) > 1) do
         let consumerId = (recordView book.context consumer.ocf_data).object_id
         refuseFrozenClassesAs (p with book) consumerId
@@ -572,19 +592,35 @@ keptWriterAllows p book objectId sec = do
         <> " with that event among its inputs (for an event that named security " <> sec <> " as a balance, with the"
         <> " shard covering its unwritten balance mark), or deleted with it"))
 
--- Without keys a state not among the inputs is not seen, so an issuance edit checks only a given
--- state, and a recreate only a given issuance.
-classAgrees : Book -> Text -> Bool -> Update Book
-classAgrees book sec issuanceRequired = case lookupState sec book of
+-- Whether a security's state still holds what its origin issuance gives it (`PendingLotAgrees`).
+-- Vesting is left to the SDK: accelerations and snapshots change the state's alone. Without keys a
+-- state not among the inputs is not seen, so an issuance edit is checked against a given state only,
+-- and `PendingLotShown` makes the write give it.
+lotAgrees : Book -> Text -> Bool -> Update Book
+lotAgrees book sec issuanceRequired = case lookupState sec book of
   None -> pure book
   Some st -> case lookupRecordData st.origin_transaction_id book of
     Some (OcfRecordDataStockIssuance iss) | iss.security_id == sec -> do
       unless (iss.stock_class_id == st.stock_class_id)
         (abort ("security " <> sec <> "'s state is in stock class " <> st.stock_class_id <> " and its origin issuance "
           <> iss.id <> " in " <> iss.stock_class_id <> "; a restatement keeps them in one class"))
+      unless (iss.stakeholder_id == st.stakeholder_id)
+        (abort ("security " <> sec <> "'s state names stakeholder " <> st.stakeholder_id <> " and its origin issuance "
+          <> iss.id <> " " <> iss.stakeholder_id <> "; a restatement corrects both"))
+      e <- requireEpoch st.stock_class_id book
+      when (st.last_event_date < iss.date)
+        (abort ("security " <> sec <> "'s state is dated " <> show st.last_event_date <> ", before its origin issuance " <> iss.id
+          <> " (" <> show iss.date <> "); a restatement moves its last event date with the issuance"))
+      unless (st.split_epoch == splitsOnOrBefore e.splits st.last_event_date)
+        (abort ("security " <> sec <> "'s state has not taken every split of stock class " <> st.stock_class_id
+          <> " dated on or before " <> show st.last_event_date <> "; restate it with its origin issuance " <> iss.id))
+      let outstanding = outstandingThrough (splitsDatedIn iss.date st.last_event_date e.splits) iss.quantity
+      unless (outstanding == OutstandingExactly st.quantity)
+        (abort ("security " <> sec <> "'s state holds " <> show st.quantity <> " and its origin issuance " <> iss.id <> " "
+          <> showOutstanding outstanding <> " on " <> show st.last_event_date <> "; a restatement corrects both"))
       pure book
-    _ | issuanceRequired -> abort ("a restatement moves security " <> sec <> "'s state to stock class " <> st.stock_class_id
-          <> " only with its origin issuance " <> st.origin_transaction_id <> " among the inputs")
+    _ | issuanceRequired -> abort ("a restatement recreates security " <> sec <> "'s state, or changes its quantity,"
+          <> " stakeholder, class or units or moves it back, only with its origin issuance " <> st.origin_transaction_id <> " among the inputs")
       | otherwise -> pure book
 
 -- Whether the state this restatement ended for the security had derived IDs, if it ended one.

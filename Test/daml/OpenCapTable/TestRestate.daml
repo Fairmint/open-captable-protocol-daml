@@ -13,6 +13,7 @@ import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.Restate (RestateOperation(..), StateRestatement(..))
 import Fairmint.OpenCapTable.State
 import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
+import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
 import Fairmint.OpenCapTable.OCF.Stakeholder (OcfName(..))
 import Fairmint.OpenCapTable.OCF.StockAcceptance (StockAcceptanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockRetraction (StockRetractionOcfData(..))
@@ -106,12 +107,101 @@ test_restate_state_with_hold_keeps_its_key_fields = do
   _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" d [lot]
   s <- stateOf env "S-A1"
   restateOpsFails env "keeps its stakeholder" [RestateSetState (restatementOf s) with stakeholder_id = "SH-B"]
-  r <- restateOps env [RestateSetState (restatementOf s) with quantity = 700.0]
+  let holding q = OcfRecordDataStockIssuance (issuance "S-A1" "SH-A" "CLS-A" q d2024)
+  _ <- restateOps env [RestateEdit (holding 700.0), RestateSetState (restatementOf s) with quantity = 700.0]
   s' <- stateOf env "S-A1"
   s'.holds === s.holds
   s'.quantity === 700.0
   -- A correction that leaves the hold above the vested quantity is refused (the state's ensure).
-  restateOpsFails env "precondition" [RestateSetState (restatementOf s') with quantity = 50.0]
+  let vestingLater = [(OcfVesting with amount = 50.0; date = d2024), (OcfVesting with amount = 650.0; date = D.date 2030 D.Jan 1)]
+  restateOpsFails env "precondition" [RestateSetState (restatementOf s') with vesting = StockVestingTranches vestingLater]
+
+-- No event changes a live lot's quantity, only splits do, so a correction keeps a state at its
+-- issuance's quantity, brought through the splits since, and under its stakeholder: an ordinary
+-- transfer of a lot restated to more than was issued would create the difference.
+test_restate_state_agrees_with_its_issuance : Script ()
+test_restate_state_agrees_with_its_issuance = do
+  env <- standardBook
+  let issued q holder = OcfRecordDataStockIssuance (issuance "S-A1" holder "CLS-A" q d2024)
+      without iss inputs = inputs with records = filter (/= iss) inputs.records
+      withoutState st inputs = inputs with states = filter (/= st) inputs.states
+  s <- stateOf env "S-A1"
+  let setTo q holder = RestateSetState (restatementOf s) with quantity = q; stakeholder_id = holder
+  -- One of the two alone, with everything among the inputs.
+  restateOpsFails env "security S-A1's state holds 6000000.0 and its origin issuance ISS-S-A1 600.0" [setTo 6000000.0 "SH-A"]
+  restateOpsFails env "security S-A1's state holds 600.0 and its origin issuance ISS-S-A1 999.0" [RestateEdit (issued 999.0 "SH-A")]
+  restateOpsFails env "security S-A1's state names stakeholder SH-B and its origin issuance ISS-S-A1 SH-A" [setTo 600.0 "SH-B"]
+  restateOpsFails env "security S-A1's state names stakeholder SH-A and its origin issuance ISS-S-A1 SH-B" [RestateEdit (issued 600.0 "SH-B")]
+  -- Nor with the other left out of the inputs.
+  iss <- recordCidOf env "ISS-S-A1"
+  st <- stateCidOf env "S-A1"
+  inputs <- allInputs env
+  updateWithFails env (without iss inputs) "only with its origin issuance ISS-S-A1 among the inputs" [UpdateCorrect (setTo 700.0 "SH-A")]
+  updateWithFails env (withoutState st inputs)
+    "an edit changes stock issuance ISS-S-A1's quantity, stakeholder, class or date only with security S-A1's active state"
+    [UpdateCorrect (RestateEdit (issued 700.0 "SH-A"))]
+  -- A correction of the vesting alone needs neither.
+  _ <- updateWith env (without iss inputs)
+    [UpdateCorrect (RestateSetState (restatementOf s) with vesting = StockVestingTranches [])]
+  -- Together, in either order.
+  _ <- restateOps env [RestateEdit (issued 700.0 "SH-B"), setTo 700.0 "SH-B"]
+  _ <- restateOps env [setTo 650.0 "SH-A", RestateEdit (issued 650.0 "SH-A")]
+  s' <- stateOf env "S-A1"
+  (s'.quantity, s'.stakeholder_id) === (650.0, "SH-A")
+  -- On a lot that has taken a split, in the units of its last event.
+  recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 (D.date 2025 D.Jan 1)
+  moveLot env "S-A1" (D.date 2025 D.Jan 2)
+  after <- stateOf env "S-A1"
+  let setAfter q = RestateSetState (restatementOf after) with quantity = q
+  restateOpsFails env "holds 610.0 and its origin issuance ISS-S-A1 1220.0 on 2025-01-02" [RestateEdit (issued 610.0 "SH-A"), setAfter 610.0]
+  _ <- restateOps env [RestateEdit (issued 610.0 "SH-A"), setAfter 1220.0]
+  pure ()
+
+-- An ended lot has no state: the record that consumed it shows so, and its issuance corrects alone.
+test_restate_issuance_of_an_ended_lot : Script ()
+test_restate_issuance_of_an_ended_lot = do
+  env <- standardBook
+  let ret = OcfRecordDataStockRetraction StockRetractionOcfData with
+        id = "RET-1"; date = D.date 2025 D.Jan 1; reason_text = "x"; security_id = "S-A2"; comments = []
+      edited = OcfRecordDataStockIssuance (issuance "S-A2" "SH-B" "CLS-A" 300.0 d2024)
+  _ <- applyRecords env [ret]
+  consumer <- recordCidOf env "RET-1"
+  inputs <- allInputs env
+  updateWithFails env (inputs with records = filter (/= consumer) inputs.records) "or the record that consumed it, among the inputs"
+    [UpdateCorrect (RestateEdit edited)]
+  _ <- restateOps env [RestateEdit edited]
+  pure ()
+
+-- A lot is never dated before its issuance: a split recorded between them later would scale the lot
+-- although the issuance, dated after it, already states post-split shares. Moving the issuance across
+-- a split already recorded changes what the lot holds.
+test_restate_issuance_date_moves_its_lot : Script ()
+test_restate_issuance_date_moves_its_lot = do
+  env <- standardBook
+  onDate (D.date 2025 D.Jun 2)
+  let march = D.date 2024 D.Mar 1
+      edit d = RestateEdit (OcfRecordDataStockIssuance (issuance "S-A1" "SH-A" "CLS-A" 600.0 d))
+  s <- stateOf env "S-A1"
+  let dated = "security S-A1's state is dated 2024-01-01, before its origin issuance ISS-S-A1 (2024-03-01)"
+      set d q = RestateSetState (restatementOf s) with issue_date = d; last_event_date = d; quantity = q
+  restateOpsFails env dated [edit march]
+  _ <- restateOps env [edit march, set march 600.0]
+  -- Back alone, whether or not the issuance is among the inputs; an earlier issuance needs nothing.
+  restateOpsFails env dated [set d2024 600.0]
+  iss <- recordCidOf env "ISS-S-A1"
+  inputs <- allInputs env
+  updateWithFails env (inputs with records = filter (/= iss) inputs.records) "moves it back, only with its origin issuance"
+    [UpdateCorrect (set d2024 600.0)]
+  _ <- restateOps env [edit (D.date 2024 D.Feb 20)]
+  -- Across the split: 600 pre-split shares are 1,200 on the lot's date.
+  recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 (D.date 2024 D.Feb 10)
+  stated <- stateOf env "S-A1"
+  _ <- restateOps env [RestateSetState (restatementOf stated)]
+  s' <- stateOf env "S-A1"
+  (s'.quantity, s'.split_epoch) === (600.0, 1)
+  restateOpsFails env "holds 600.0 and its origin issuance ISS-S-A1 1200.0" [edit d2024]
+  _ <- restateOps env [edit d2024, RestateSetState (restatementOf s') with quantity = 1200.0]
+  pure ()
 
 test_restate_end_state_needs_origin_delete : Script ()
 test_restate_end_state_needs_origin_delete = do
@@ -167,7 +257,8 @@ test_restate_never_moves_last_event_back = do
   dateLot env "S-A1" (D.date 2025 D.Jun 1)
   s <- stateOf env "S-A1"
   s.last_event_date === D.date 2025 D.Jun 1
-  restateOpsFails env "precondition" [RestateSetState (restatementOf s) with last_event_date = D.addDays s.issue_date (-1)]
+  restateOpsFails env "before its origin issuance" [RestateSetState (restatementOf s) with last_event_date = D.addDays s.issue_date (-1)]
+  restateOpsFails env "precondition" [RestateSetState (restatementOf s) with issue_date = D.addDays s.last_event_date 1]
   _ <- restateOps env [RestateSetState (restatementOf s) with last_event_date = D.date 2024 D.Jun 1]
   (.last_event_date) <$> stateOf env "S-A1" >>= (=== D.date 2024 D.Jun 1)
   -- With a split recorded in between, the date stays.
