@@ -568,7 +568,6 @@ test_split_units_quantity_events_dated_before_split_and_stated_issuance = do
         balance = None)
     , ("CONV-1", conversion earlyResult)
     , ("CONV-1", conversion (earlyResult with stock_class_id = "CLS-B"))
-    , ("VA-1", ApplyRecord (accelerationRecord ((acceleration "VA-1" "S-N" 10.0) with date = beforeSplit)))
     ] earlyEventRefused
 
 test_split_units_consolidation_dated_before_split_and_stated_issuance : Script ()
@@ -596,6 +595,8 @@ test_split_units_events_without_quantity_dated_before_split_and_stated_issuance 
 test_split_units_events_without_quantity_dated_before_split_and_stated_issuance = forA_
   [ ApplyRecord (OcfRecordDataStockRetraction StockRetractionOcfData with
       id = "RET-1"; date = beforeSplit; security_id = "S-N"; reason_text = "withdrawn"; comments = [])
+  -- The lot is fully vested, so an acceleration changes nothing on it.
+  , ApplyRecord (accelerationRecord ((acceleration "VA-1" "S-N" 10.0) with date = beforeSplit))
   , ApplyRecord (OcfRecordDataStockAcceptance StockAcceptanceOcfData with
       id = "ACC-1"; date = beforeSplit; security_id = "S-N"; comments = [])
   , ApplyRecord (OcfRecordDataVestingStart ((vestingStart "VS-1" "S-N" "start") with date = beforeSplit))
@@ -2639,35 +2640,79 @@ test_split_units_reissuance_offsets_count_the_class_only = do
   sum qs === 2.0
   (.quantity) <$> stateOf env "S-RB" >>= (=== 1.0)
 
+-- A lot with unvested tranches stated after the split is refused after an earlier acceleration, whose
+-- units differ, and is written with the split first: the acceleration then takes the split.
+test_split_units_tranche_acceleration_dated_before_split_and_stated_issuance : Script ()
+test_split_units_tranche_acceleration_dated_before_split_and_stated_issuance = do
+  let tranches = (issuance "S-T" "SH-A" "CLS-A" 100.0 later) with
+        vestings = [OcfVesting with amount = 100.0; date = D.date 2027 D.Jan 1]
+      records iss =
+        [ termsRecord (terms "VT-S" [startCondition "start"])
+        , OcfRecordDataStockIssuance iss
+        , accelerationRecord ((acceleration "VA-T" "S-T" 10.0) with date = beforeSplit) ]
+  forA_ [tranches, tranches with vestings = []; vesting_terms_id = Some "VT-S"] \iss -> do
+    env <- standardBook
+    _ <- applyRecords env (records iss)
+    updateOpsFails env "record VA-T is dated before split SPLIT-1 and is on security S-T"
+      (splitOps 2.0 1.0 splitDate <> [UpdateCorrect (unitsIssuance "ISS-S-T" SplitStated)])
+  env <- standardBook
+  withSplit env 2.0 1.0 splitDate []
+  _ <- applyRecords env (records tranches)
+  s <- stateOf env "S-T"
+  (s.quantity, vestedAt s later) === (100.0, 20.0)
+
+-- A scaled lot took an acceleration dated before the split in its own units, so it settles at any offset
+-- under a ratio that floors: f(100 + 30) - f(100) = 10 of its shares are vested. The record stays.
+test_split_units_acceleration_before_a_flooring_split_at_an_offset : Script ()
+test_split_units_acceleration_before_a_flooring_split_at_an_offset = do
+  env <- standardBook
+  let va = accelerationRecord ((acceleration "VA-1" "S-N" 30.0) with date = beforeSplit)
+      late = (issuance "S-N" "SH-B" "CLS-A" 500.0 later) with vestings = [OcfVesting with amount = 500.0; date = D.date 2027 D.Jan 1]
+  _ <- applyOps env [ApplyStockTransfer with
+    transfer = StockTransferOcfData with
+      id = "TR-1"; date = later; security_id = "S-A1"; quantity = 600.0
+      resulting_security_ids = ["S-M", "S-N"]; balance_security_id = None; comments = []; consideration_text = None
+    resulting = [issuance "S-M" "SH-B" "CLS-A" 100.0 later, late]
+    balance = None]
+  _ <- applyRecords env [va]
+  withSplit env 1.0 3.0 splitDate
+    [unitsEvent "TR-1" [("ISS-S-A1", 0.0)] ["ISS-S-M", "ISS-S-N"], unitsState "S-M" 0.0, unitsState "S-N" 100.0]
+  recordDataOf env "VA-1" >>= (=== va)
+  s <- stateOf env "S-N"
+  (s.quantity, vestedAt s later) === (166.6666666667, 10.0)
+
 -- A tranche lot folds an acceleration into its schedule and keeps its own date, so it takes the split
--- at its next event, folded schedule and all. Under 1:3 the state would vest
--- 0.6666666666 + 0.3333333334 = 1 by the acceleration's date, where the scaled issuance tranches
--- and the settled record (f 1 = 0.3333333333) vest 0.9999999999, as a book that took the split
--- first does: a hold of 1 would be placed on shares no record vests. The settlement is refused; a
--- whole ratio never floors, so 3:1 settles to the on-time book.
-test_split_units_tranche_acceleration_refused_when_the_split_floors : Script ()
-test_split_units_tranche_acceleration_refused_when_the_split_floors = do
+-- at its next event, folded schedule and all, as a lot accelerated before the split does. It holds the
+-- shares of a book that took the split first and vests as many by the acceleration's date, or at most
+-- 10^-10 more under a ratio that floors (f(2 + 1) = 1 against f(2) + f(1) = 0.9999999999).
+trancheAccelerationLateAndOnTime : (Decimal, Decimal) -> Decimal -> Decimal -> Script ()
+trancheAccelerationLateAndOnTime (n, d) scaled more = do
   let lot = (issuance "S-T" "SH-A" "CLS-A" 3.0 d2024) with
         vestings = [(OcfVesting with amount = 2.0; date = D.date 2025 D.Jan 1), (OcfVesting with amount = 1.0; date = D.date 2026 D.Jan 1)]
-      ops = [unitsEvent "VA-T" [("ISS-S-T", 0.0)] []]
-  env <- standardBook
-  _ <- applyRecords env [OcfRecordDataStockIssuance lot]
-  _ <- applyRecords env [accelerationRecord ((acceleration "VA-T" "S-T" 1.0) with date = later)]
-  updateOpsFails env "acceleration VA-T is on security S-T, which vests by tranches, and split SPLIT-1 floors"
-    (splitOps 1.0 3.0 splitDate <> map UpdateCorrect ops <> [UpdateUnfreezeClass "CLS-A"])
+      va q = accelerationRecord ((acceleration "VA-T" "S-T" q) with date = later)
   late <- standardBook
-  onTime <- standardBook
   _ <- applyRecords late [OcfRecordDataStockIssuance lot]
-  _ <- applyRecords late [accelerationRecord ((acceleration "VA-T" "S-T" 1.0) with date = later)]
-  withSplit late 3.0 1.0 splitDate ops
+  _ <- applyRecords late [va 1.0]
+  withSplit late n d splitDate [unitsEvent "VA-T" [("ISS-S-T", 0.0)] []]
+  recordDataOf late "VA-T" >>= (=== va scaled)
   moveLot late "S-T" later
+  onTime <- standardBook
   _ <- applyRecords onTime [OcfRecordDataStockIssuance lot]
-  _ <- updateOps onTime (splitOps 3.0 1.0 splitDate <> [UpdateUnfreezeClass "CLS-A"])
-  _ <- applyRecords onTime [accelerationRecord ((acceleration "VA-T" "S-T" 3.0) with date = later)]
+  withSplit onTime n d splitDate []
+  _ <- applyRecords onTime [va scaled]
   sl <- stateOf late "S-T"
   so <- stateOf onTime "S-T"
-  (sl.quantity, sl.vesting) === (so.quantity, so.vesting)
-  vestedAt sl later === 9.0
+  (sl.quantity, vestedAt sl later) === (so.quantity, vestedAt so later + more)
+
+test_split_units_tranche_acceleration_under_three_to_one : Script ()
+test_split_units_tranche_acceleration_under_three_to_one = trancheAccelerationLateAndOnTime (3.0, 1.0) 3.0 0.0
+
+test_split_units_tranche_acceleration_under_three_to_two : Script ()
+test_split_units_tranche_acceleration_under_three_to_two = trancheAccelerationLateAndOnTime (3.0, 2.0) 1.5 0.0
+
+test_split_units_tranche_acceleration_under_one_to_three : Script ()
+test_split_units_tranche_acceleration_under_one_to_three =
+  trancheAccelerationLateAndOnTime (1.0, 3.0) 0.3333333333 0.0000000001
 
 -- An acceleration on a lot created later in the update has no issuance for the freeze to read, so
 -- the freeze refuses it: created after the unfreeze and ended, the lot would keep the acceleration's
