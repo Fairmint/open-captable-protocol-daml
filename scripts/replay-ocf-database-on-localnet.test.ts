@@ -533,4 +533,5 @@ void test('installs no package of the workflow with its scripts', () => {
     installs.filter((line) => !line.trim().startsWith('#') && !line.includes('--ignore-scripts')),
     []
   );
+  assert.match(workflow, /^ {6}npm_config_min_release_age: '[1-9]\d*'$/m);
 });
