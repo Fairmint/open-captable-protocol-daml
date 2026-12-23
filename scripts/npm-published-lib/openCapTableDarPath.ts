@@ -6,9 +6,7 @@
  * (`OpenCapTableApi.dar`, OpenCapTableApi-v01). The OpenCapTable DAR embeds the interfaces;
  * {@link getOpenCapTableDarPaths} lists both in upload order.
  *
- * @remarks
- *   User-facing documentation for the packaged DAR and local development lives in the public wiki:
- *   https://github.com/Fairmint/open-captable-protocol-daml/wiki/Development-and-Testing
+ * @see https://github.com/Fairmint/open-captable-protocol-daml/wiki/Development-and-Testing
  */
 
 import * as fs from 'fs';
@@ -27,10 +25,7 @@ export const OPEN_CAP_TABLE_DAR_EXPORT_SUBPATH = './opencaptable.dar' as const;
 /** Npm `exports` subpath for the OpenCapTableApi-v01 DAR (the reader interfaces `OcfObject` and `RegisterContract`). */
 export const OPEN_CAP_TABLE_API_DAR_EXPORT_SUBPATH = './opencaptable-api.dar' as const;
 
-/**
- * From a dependent repo root: sibling `open-captable-protocol-daml` staged DAR
- * (`../open-captable-protocol-daml/published-dars/OpenCapTable.dar`).
- */
+/** The staged DAR of a sibling checkout, relative to the dependent repository's root. */
 const DEFAULT_SIBLING_DAR_SEGMENTS = [
   '..',
   'open-captable-protocol-daml',
@@ -127,12 +122,13 @@ export function getOpenCapTableDarPaths(): string[] {
 /**
  * Resolve the OpenCapTable DAR for local tooling and tests. Resolution order:
  *
- * 1. **`OPEN_CAP_TABLE_DAR_PATH`** (if set and the file exists).
+ * 1. **`OPEN_CAP_TABLE_DAR_PATH`**, when set.
  * 2. Packaged DAR via {@link getOpenCapTableDarPath}.
  * 3. **`siblingDarPath`** when it resolves to an existing file (absolute, or relative to `siblingSearchFrom`).
  * 4. Default sibling checkout: `{siblingSearchFrom}/../open-captable-protocol-daml/published-dars/OpenCapTable.dar`.
  *
- * On failure after step 2, the thrown error sets **`cause`** to the packaged-DAR error when it was an `Error`.
+ * @throws If `OPEN_CAP_TABLE_DAR_PATH` names a missing file, if `siblingDarPath` is relative without
+ *   `siblingSearchFrom`, or if no step finds a DAR (`cause` is then the packaged-DAR error).
  */
 export function resolveOpenCapTableDarPath(options?: ResolveOpenCapTableDarPathOptions): string {
   const opts = options ?? {};

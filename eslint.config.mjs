@@ -5,7 +5,6 @@ import { importX } from 'eslint-plugin-import-x';
 import unusedImportsPlugin from 'eslint-plugin-unused-imports';
 
 const eslintConfig = [
-  // Global ignores (replaces .eslintignore)
   {
     ignores: [
       '**/lib/**',
@@ -25,7 +24,6 @@ const eslintConfig = [
       '**/.daml/**',
     ],
   },
-  // Main configuration for TypeScript files
   {
     files: ['**/*.ts', '**/*.tsx'],
     languageOptions: {
@@ -51,7 +49,6 @@ const eslintConfig = [
       },
     },
     rules: {
-      // TypeScript rules
       '@typescript-eslint/no-explicit-any': 'error',
       '@typescript-eslint/no-unused-vars': 'off',
       '@typescript-eslint/explicit-function-return-type': 'off',
@@ -118,7 +115,6 @@ const eslintConfig = [
       '@typescript-eslint/no-shadow': ['warn', { ignoreTypeValueShadow: true }],
       '@typescript-eslint/no-array-constructor': 'error',
 
-      // Unused imports plugin
       'unused-imports/no-unused-imports': 'error',
       'unused-imports/no-unused-vars': [
         'warn',
@@ -130,13 +126,11 @@ const eslintConfig = [
         },
       ],
 
-      // Import plugin rules (import-x: ESLint 10–compatible fork)
       'import-x/order': 'off',
       'import-x/no-duplicates': 'warn',
       'import-x/no-unresolved': 'off',
       'import-x/no-named-as-default': 'off',
 
-      // General JavaScript/TypeScript rules
       'no-console': 'warn',
       'prefer-const': 'warn',
       'no-var': 'error',
@@ -177,7 +171,6 @@ const eslintConfig = [
       'no-array-constructor': 'off',
     },
   },
-  // Override rules for scripts directory
   {
     files: ['scripts/**/*'],
     rules: {
@@ -188,7 +181,7 @@ const eslintConfig = [
       '@typescript-eslint/no-non-null-assertion': 'off',
     },
   },
-  // Prettier config last to override any conflicting rules
+  // Last, so it turns off every rule that conflicts with Prettier
   eslintConfigPrettier,
 ];
 
