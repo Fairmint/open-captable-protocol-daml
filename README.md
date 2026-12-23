@@ -127,7 +127,7 @@ complete before it unfreezes.
      or reissuance with no result in C carry no quantity of C, so they do not stop the settlement,
      whatever their date;
    - a positive quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div_at`
-     vectors);
+     vectors); vesting tranches that all floor to zero do not abort, and the lot then vests nothing;
    - a scaled issuance whose tranches total 10^28 shares or more once scaled, beyond a Decimal
      (tranches within its quantity never do);
    - a scaled record (a settlement hold's included) or state that already took another split of C
