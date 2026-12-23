@@ -127,12 +127,15 @@ async function revokeRights({ ledger, userId }: ReplayLedger, parties: readonly 
 
 /** Whether the ledger still allocates a party, as it must for every book. */
 export async function isLedgerWorking(context: ReplayLedger, partyHint: string): Promise<boolean> {
+  let party: string;
   try {
-    await revokeRights(context, [await context.allocateParty(partyHint)]);
-    return true;
+    party = await context.allocateParty(partyHint);
   } catch {
     return false;
   }
+  // The right to act as one more party does no harm if it stays
+  await revokeRights(context, [party]).catch(() => undefined);
+  return true;
 }
 
 /**

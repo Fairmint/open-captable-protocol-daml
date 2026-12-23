@@ -386,6 +386,9 @@ void test('goes on after any number of books that fail for their own reason, and
   assert.equal(gone.length, 5);
   const report = buildPublicReport(gone, contextOf(books));
   assert.deepEqual([report.status, report.stoppedEarly], ['incomplete', 'ledger gone']);
+
+  // Rights that cannot be given back, which leave no book replayed, do not mean that no party can be allocated
+  assert.equal((await replayed(books, { revocation: new Error('no rights') })).length, 12);
 });
 
 void test('keeps a report up to date that a run which is cut off leaves behind', async () => {
