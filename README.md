@@ -151,7 +151,9 @@ complete before it unfreezes.
    - an event whose settlement would exceed the synchronizer's request size (10 MB by default). It
      reads every source's and output's issuance and, for each dated on or after Ds, up to three ID
      shards, so in a large book it can be over ten times the size of the event itself: about 2.5 KB
-     for each source of a consolidation, or some 4,000 sources.
+     for each source of a consolidation, or some 4,000 sources. Writing, editing or deleting an
+     event reads its sources and outputs too, so one of several thousand meets the same limit
+     outside a window: raise the synchronizer's maximum request size for such a book.
 
    The register does not check that a lineage still sums after a correction. An ended source is not
    on the ledger to read, so it takes as written an edit of an event's quantity, of its balance's
