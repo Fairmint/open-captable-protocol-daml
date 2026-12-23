@@ -87,7 +87,14 @@ checks that:
 - an output moved across a split was brought into the new units;
 - after an update that deletes an event, the class's live lots total what the corrected records
   give: a lot kept in one correction may come back at its source in a later one, and the register
-  cannot link the two.
+  cannot link the two;
+- the quantity of a lot several events result in is corrected in the update that deletes one of
+  them: the register does not know how much of it came from each.
+
+Several conversions or reissuances may result in one stock lot. One of them writes it, whole, and
+the others name it. A split window that finds their sources in different units (one stated, one
+scaled) has no single way to settle that lot, and the register does not see it: the SDK checks for
+it before the first settlement.
 
 A split may take any date OCF allows: backdated, in the future, on another split's date or before
 it. Recording one on its frozen class opens a split window, closed by `UpdateUnfreezeClass`. While
@@ -101,16 +108,17 @@ written under a writer-chosen issuance ID carries a `written_output` mark while 
 deleting that issuance needs the event among the inputs, and its security ID then stays claimed for
 good (`retired_output`), so no other record writes the security for the event's settlement to scale;
 a balance a whole event only named, shown by its `unwritten_balance` mark, unless the event also
-wrote it as a resulting security, and another instrument's security a conversion or reissuance named
-as a result, shown by its `unwritten_output` mark, are no lots of the event even when another
-issuance holds that security ID), so the records and states written before the split and dated on or
-after it are a closed set. The exceptions are a valuation (restated by hand if its price was
-pre-split, below) and acceptances and vesting starts and events, which carry no quantity: they may
-be corrected in the window, and written there on a lot that has ended or on a grant or warrant. On a
-live lot of C they change its state, which the freeze refuses until the unfreeze. The `SplitUnits*`
-corrections of `CapTable_Update` settle each of them once, under its own ID, by the register's
-arithmetic (`SplitUnits.daml`). The register cannot list records, so the writer (the SDK) checks the
-set is complete before it unfreezes.
+wrote it as a resulting security, and a security a conversion or reissuance named as a result and
+did not write (another instrument's, or a stock lot another event wrote), shown by its
+`unwritten_output` mark, are no lots of the event even when another issuance holds that security
+ID), so the records and states written before the split and dated on or after it are a closed set.
+The exceptions are a valuation (restated by hand if its price was pre-split, below) and acceptances
+and vesting starts and events, which carry no quantity: they may be corrected in the window, and
+written there on a lot that has ended or on a grant or warrant. On a live lot of C they change its
+state, which the freeze refuses until the unfreeze. The `SplitUnits*` corrections of
+`CapTable_Update` settle each of them once, under its own ID, by the register's arithmetic
+(`SplitUnits.daml`). The register cannot list records, so the writer (the SDK) checks the set is
+complete before it unfreezes.
 
 ### Writer procedure for a split S of class C, dated Ds
 
@@ -241,14 +249,15 @@ set is complete before it unfreezes.
       or after Ds, which is scaled. A whole event may name a balance security it did not write; the
       register marked it when written (`unwritten_balance`, keyed by the event's object ID), its
       settlement leaves that security out, and an existing one settles on its own as a root. A
-      conversion or reissuance may also yield another instrument's security, which no split of C
-      reaches; the register marked it (`unwritten_output`, keyed by the event's object ID and the
-      security ID): leave it out of the outputs, whatever issuance holds that ID now. OCF also lets
-      a conversion or reissuance repeat a resulting security: it is one output, listed once, at its
-      first place. A written balance named as a result too, a transfer's included, is listed once,
-      as the balance. Give the shard covering the `unwritten_balance` mark of every event that names
-      a balance, and the `unwritten_output` mark of each resulting security of a conversion or
-      reissuance;
+      conversion or reissuance may also name a result it did not write: another instrument's
+      security, which no split of C reaches, or a stock lot that another event wrote, which settles
+      with that event. The register marked it (`unwritten_output`, keyed by the event's object ID
+      and the security ID): leave it out of the outputs, whatever issuance holds that ID now. OCF
+      also lets a conversion or reissuance repeat a resulting security: it is one output, listed
+      once, at its first place. A written balance named as a result too, a transfer's included, is
+      listed once, as the balance. Give the shard covering the `unwritten_balance` mark of every
+      event that names a balance, and the `unwritten_output` mark of each resulting security of a
+      conversion or reissuance;
    3. closed settlement holds: `SplitUnitsHold`;
    4. live states: `SplitUnitsState`, which settles their open holds dated on or after Ds with them
       and leaves one dated before Ds void. It names the split the state is missing: the latest
