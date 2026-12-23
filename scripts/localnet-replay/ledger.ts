@@ -72,14 +72,14 @@ export async function connect(sdk: Sdk): Promise<ReplayLedger> {
   return { sdk, ledger, ocp, userId, allocateParty, inTurn };
 }
 
-/** Canton's error categories for a busy ledger and for contention: the same command may go through later. */
-const TRANSIENT_CATEGORIES: unknown[] = [1, 2];
+/** Canton's error categories for a busy ledger, for contention and for a timeout: none is about the command. */
+const TRANSIENT_CATEGORIES: unknown[] = [1, 2, 3];
 
 /**
- * The ledger's own words for a rejection, which the message of the error only quotes in part. Rethrows one that says
- * nothing about the command.
+ * The ledger's own words for a rejection, which the message of the error only quotes in part. Null if there are none,
+ * as when the connection was lost. Rethrows a rejection that says nothing about the command.
  */
-function rejectionOf(error: unknown): NonNullable<WriteOutcome> {
+function rejectionOf(error: unknown): WriteOutcome {
   let link = error as { context?: Record<string, unknown>; cause?: unknown } | undefined;
   while (link !== undefined) {
     const { code, cause, errorCategory } = link.context ?? {};
@@ -91,14 +91,14 @@ function rejectionOf(error: unknown): NonNullable<WriteOutcome> {
     }
     link = link.cause as typeof link;
   }
-  return { stage: 'contract', rule: 'ledger error', message: messageOf(error) };
+  return null;
 }
 
 /** What a failed write says about its operations. Rethrows a failure that says nothing about them. */
 export function outcomeOf(error: unknown): NonNullable<WriteOutcome> {
   const { name, code, classification, fieldPath } = error as Record<string, unknown>;
   if (name === 'OcpContractError' && classification === 'definite_rejection') {
-    return rejectionOf(error);
+    return rejectionOf(error) ?? { stage: 'contract', rule: 'ledger error', message: messageOf(error) };
   }
   if (name === 'OcpValidationError') {
     return { stage: 'sdk', rule: String(code), field: withoutIndices(String(fieldPath)), message: messageOf(error) };
@@ -119,12 +119,20 @@ export async function replayBook(
   const { ledger, userId, allocateParty } = context;
   const issuer = await allocateParty(`${name}-issuer`);
   const transferAgent = await allocateParty(`${name}-ta`);
-  await replayBookAs(context, { issuer, transferAgent }, source, findings);
   // A user holds at most 1000 rights, fewer than a database has parties
-  await ledger.revokeUserRights({
-    userId,
-    rights: [issuer, transferAgent].map((party) => ({ kind: { CanActAs: { value: { party } } } })),
-  });
+  const revokeRights = async (): Promise<unknown> =>
+    ledger.revokeUserRights({
+      userId,
+      rights: [issuer, transferAgent].map((party) => ({ kind: { CanActAs: { value: { party } } } })),
+    });
+  try {
+    await replayBookAs(context, { issuer, transferAgent }, source, findings);
+  } catch (error) {
+    // What stopped the book is the error to report, also when the ledger is gone
+    await revokeRights().catch(() => undefined);
+    throw error;
+  }
+  await revokeRights();
 }
 
 async function replayBookAs(
@@ -166,9 +174,10 @@ async function replayBookAs(
     await create(plan.issuer ?? STAND_IN_ISSUER);
   } catch (error) {
     if (plan.issuer === null) throw error;
-    // The setup call is no writer's, so its rejection is not classified; that the stand-in goes through shows what it was
-    await create(STAND_IN_ISSUER);
+    // The setup call is no writer's, so its rejection is not classified. Without the ledger's words it is no refusal
     const outcome = (error as Error).name === 'OcpValidationError' ? outcomeOf(error) : rejectionOf(error);
+    if (outcome === null) throw error;
+    await create(STAND_IN_ISSUER);
     findings.refusals.push({ ...outcome, objects: [refOf(plan.issuer)] });
   }
 

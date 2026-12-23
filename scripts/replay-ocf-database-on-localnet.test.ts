@@ -15,7 +15,7 @@ import {
   type Refusal,
   type WriteOutcome,
 } from './localnet-replay/book';
-import { outcomeOf } from './localnet-replay/ledger';
+import { outcomeOf, replayBook, type ReplayLedger } from './localnet-replay/ledger';
 import {
   buildPublicReport,
   publicPath,
@@ -197,6 +197,76 @@ void test('takes a rejection for a refusal, with the words of the contract, and 
 
   const unknown = Object.assign(new Error('no answer'), { name: 'OcpContractError', classification: 'unknown' });
   assert.throws(() => outcomeOf(unknown), unknown);
+});
+
+/** A ledger on which the first cap table creation fails. */
+function ledgerFailing(creation: Error, revocation?: Error): { ledger: ReplayLedger; calls: string[] } {
+  const calls: string[] = [];
+  let creations = 0;
+  const context = {
+    sdk: {
+      register: { planBook: () => ({ issuer: { object_type: 'ISSUER', id: 'i1' }, updates: [], unplanned: [] }) },
+    },
+    userId: 'user',
+    allocateParty: async (hint: string) => Promise.resolve(hint),
+    inTurn: async <T>(task: () => Promise<T>) => task(),
+    ledger: {
+      submitAndWaitForTransaction: async () => {
+        calls.push('create');
+        creations += 1;
+        return creations === 1 ? Promise.reject(creation) : Promise.resolve({});
+      },
+      revokeUserRights: async ({ rights }: { rights: unknown[] }) => {
+        calls.push(`revoke ${rights.length}`);
+        return revocation ? Promise.reject(revocation) : Promise.resolve({});
+      },
+    },
+    ocp: {
+      OpenCapTable: {
+        setup: {
+          authorizeIssuer: async () => Promise.resolve({ capTableId: 'c', authorizationContractId: 'a' }),
+          acceptAuthorization: async () => Promise.resolve({ authorization: {} }),
+          buildCreateCapTable: () => ({ command: {}, disclosedContracts: [], actAs: [] }),
+        },
+        register: { read: async () => Promise.reject(new Error('read after the creation')) },
+      },
+    },
+  };
+  return { ledger: context as unknown as ReplayLedger, calls };
+}
+
+void test('takes only an answer of the ledger for a refusal of the issuer', async () => {
+  const timeout = Object.assign(new Error('Request timed out'), { name: 'NetworkError' });
+  const busy = Object.assign(new Error('busy'), { context: { code: 'TIMED_OUT', cause: 'late', errorCategory: 3 } });
+  for (const error of [timeout, busy]) {
+    const { ledger, calls } = ledgerFailing(error);
+    const found = resultOf(bookOf('book', 1));
+    await assert.rejects(replayBook(ledger, 'b', [], found), error);
+    assert.deepEqual(found.refusals, []);
+    assert.deepEqual(calls, ['create', 'revoke 2']);
+  }
+
+  const cause = 'User failure: X:Y (error category 9): Issuer legal name is empty';
+  const refused = Object.assign(new Error('refused'), { context: { code: 'DAML_FAILURE', cause, errorCategory: 9 } });
+  const { ledger, calls } = ledgerFailing(refused);
+  const found = resultOf(bookOf('book', 1));
+  await assert.rejects(replayBook(ledger, 'b', [], found), /read after the creation/);
+  assert.deepEqual(found.refusals, [
+    {
+      stage: 'contract',
+      rule: null,
+      message: 'Issuer legal name is empty',
+      objects: [{ objectType: 'ISSUER', objectId: 'i1' }],
+    },
+  ]);
+  assert.deepEqual(calls, ['create', 'create', 'revoke 2']);
+});
+
+void test('reports what stopped a book, not that its rights could not be revoked', async () => {
+  const lost = new Error('connection lost');
+  const { ledger, calls } = ledgerFailing(lost, new Error('no rights'));
+  await assert.rejects(replayBook(ledger, 'b', [], resultOf(bookOf('book', 1))), lost);
+  assert.deepEqual(calls, ['create', 'revoke 2']);
 });
 
 void test('names the rule of a contract message and none of its data', () => {
