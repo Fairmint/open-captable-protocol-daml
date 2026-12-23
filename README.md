@@ -43,6 +43,19 @@ convert them as usual. OCF history only grows, so the issuance stays in the file
 records are never corrected by the writer; see [`ocf-extension/`](ocf-extension) for the reading
 rules.
 
+A lot is stated at its `last_event_date`, and a dated event that carries a quantity, or a hold
+event, brings it to its own date, applying its class's splits in between. Acceptances and vesting
+starts and events carry no quantity: they take any date OCF allows and leave the lot's date alone,
+so one in the future does not put today's holds out of reach. For the same reason an acceleration
+does not date a lot that is fully vested or vests by tranches, unless a split lies between; on a lot
+on vesting terms it does, as a snapshot does, and while a hold is open the register refuses one
+after the ledger date. An acceleration or a terminal event may be dated before the lot's last event,
+a terminal event even before its issuance. An acceleration dated before a split the lot has taken is
+scaled by it; a terminal event dated so is refused. A retraction carries no quantity, so for it a
+split between does not matter. On a lot that vests by tranches, an acceleration written after a
+later-dated one takes that one's shares first, so the lot vests less than in date order, never more:
+the SDK restates its vesting in the same write.
+
 A split may take any date OCF allows: backdated, in the future, on another split's date or before
 it. Recording one on its frozen class opens a split window, closed by `UpdateUnfreezeClass`. While
 it is open nothing else in the class that carries a quantity is written, and no such record of the
@@ -88,7 +101,9 @@ complete before it unfreezes.
    - a transfer with an output in another class;
    - a consolidation whose sources are rooted on both sides of Ds, or a scaled one of several
      securities under a ratio that is not a whole number (its settled sources would no longer sum to
-     it);
+     it), when it or its result is dated on or after Ds (one dated before Ds with its result stays
+     as written, and the result takes S on its own; its sources, if settled, may sum up to 10^-10
+     each below it);
    - a consolidation whose sources are in more than one stock class, with a source or its result in
      C: neither it nor its result can be settled;
    - an event dated on or after Ds in a stated lineage with an output dated before Ds, or one dated
@@ -99,9 +114,18 @@ complete before it unfreezes.
    - a cancellation, repurchase or conversion dated before Ds with its balance in C dated on or
      after Ds, under a ratio that is not a whole number (what it took is never scaled, so the
      balance would take a floor remainder above f(balance));
-   - a scaled acceleration dated on or after Ds on a lot that vests by tranches, under a ratio that
-     is not a whole number (the lot's state folds it into its schedule, scaled as one, which could
-     vest 10^-10 more by its date than the scaled issuance tranches and acceleration records);
+   - a transfer, cancellation, repurchase, conversion or acceleration dated before Ds, or a
+     consolidation or reissuance dated before Ds with a result in C dated before Ds, on a security
+     whose issuance is dated on or after Ds, when that issuance is stated, or is scaled at an offset
+     other than 0 under a ratio that is not a whole number (an acceleration only when the issuance
+     is stated and names tranches or vesting terms): S applies to the record, or to the result, on
+     its own, so it would no longer read in its source's units. The register refuses the issuance's
+     settlement for each but an acceleration, by the inputs step 3 asks for. They do not date an
+     acceleration, which takes no shares, so it is refused only when it is among the inputs, and the
+     check for one left out is the SDK's: it would read in other units than its lot, though no share
+     count would change. A retraction, an acceptance, a vesting start or event, and a consolidation
+     or reissuance with no result in C carry no quantity of C, so they do not stop the settlement,
+     whatever their date;
    - a quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div_at` vectors);
    - a scaled record (a settlement hold's included) or state that already took another split of C
      recorded before S and dated after Ds, on or before the record's date or the state's
@@ -150,13 +174,6 @@ complete before it unfreezes.
    (`SplitUnitsHold`), so cancelling and placing the hold again does not help, open or closed:
    withdraw S and record it dated on or after that split, or rebuild the book in date order.
 
-   Settling a live state whose current open settlement hold is dated before Ds aborts too while Ds
-   is after the ledger date (a future-dated split, on a state with an event dated on or after Ds):
-   settling the state voids the hold on the register, and readers void it only from Ds. Withdraw the
-   split and unfreeze C, then cancel the hold before recording the split again, or record it again
-   once Ds has come. If a settlement has already run, C stays frozen until Ds, when the state
-   settles.
-
    Refuse S, too, when a settlement hold dated before Ds was drawn by a transfer dated on or after
    Ds. The register settles that transfer, but readers take the hold as void from Ds, not as ended
    by the transfer that settled its trade, as the profile requires. The register cannot see which
@@ -188,12 +205,21 @@ complete before it unfreezes.
       the shard covering the mark of every event that names a balance;
    3. closed settlement holds: `SplitUnitsHold`;
    4. live states: `SplitUnitsState`, which settles their open holds dated on or after Ds with them
-      and leaves one dated before Ds void (refused for a current one while Ds is after the ledger
-      date). It names the split the state is missing: the latest recorded (`recorded` on the epoch)
-      of C's splits dated on or before its `last_event_date`. A state on vesting terms scales the
-      shares accelerated since its snapshot as one total, as for a lot that never moved, while each
-      acceleration record floors on its own, so several can sum up to 10^-10 each below it. The TA's
-      next snapshot counts the state's total; the register refuses one below it.
+      and leaves one dated before Ds void. It names the split the state is missing: the latest
+      recorded (`recorded` on the epoch) of C's splits dated on or before its `last_event_date`. A
+      state on vesting terms scales the shares accelerated since its snapshot as one total, as for a
+      lot that never moved, while each acceleration record floors on its own, so several can sum up
+      to 10^-10 each below it, as they can below what a lot on tranches vests. The TA's next
+      snapshot counts the state's total; the register refuses one below it.
+
+   An issuance settled as stated, or as scaled at an offset other than 0 under a ratio that is not a
+   whole number, needs its lot's fate among the inputs, whether a root or an event's output: its
+   active state, or the record that consumed it. If that record is a consolidation or reissuance
+   dated before Ds, give each resulting security's issuance too, or the shard covering its retired
+   output mark. Without one the settlement aborts, since an event dated before Ds and left out would
+   let the lot's shares double unseen. A state or record the window already settled serves as well.
+   A lot with neither, whose consuming record a correction deleted without recreating its state,
+   cannot be settled so: check for one in step 2.
 
    The offsets these take are the ones the register marked when it scaled the origin issuance
    (`split_offset`; 0 for an origin dated before Ds or stated). Offsets are kept modulo S's ratio
@@ -255,8 +281,8 @@ check, not the register's. Refuse to unfreeze unless all four lists are empty:
   number of C's splits dated on or before their `last_event_date`.
 
 The register fails closed without the check only for states: a state left stale aborts at its next
-event. A record left unsettled or settled off its event is not caught on the ledger and stays in the
-wrong units.
+event that carries a quantity or is a hold's. A record left unsettled or settled off its event is
+not caught on the ledger and stays in the wrong units.
 
 ## Install and use the package
 
