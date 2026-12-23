@@ -38,7 +38,8 @@ export interface PublicReport {
   durationMs: number;
   /** `incomplete` when any portal was not replayed to its end, whatever was found in the others */
   status: 'passed' | 'failed' | 'incomplete' | 'empty';
-  stoppedEarly: boolean;
+  /** `cut off` in every report written before the end, so in the one left behind by a run that was killed */
+  stoppedEarly: false | 'ledger gone' | 'cut off';
   coverage: { snapshot: Extent; replayed: Extent; unfinished: Extent; notReached: Extent };
   /** What the database view leaves out: `null` when it could not be counted, absent for files */
   syncOff?: SyncOff | null;
@@ -62,17 +63,55 @@ export function aliasOf(portal: string): string {
   return `portal-${createHmac('sha256', ALIAS_KEY).update(portal).digest('hex').slice(0, 12)}`;
 }
 
-/** The words of the contracts' own messages: every string literal of their source, and the object types they show. */
-export function readContractWords(pattern = 'OpenCapTable-v*/daml/**/*.daml'): Set<string> {
-  const words = new Set<string>();
-  for (const file of globSync(pattern)) {
-    const source = readFileSync(file, 'utf8');
-    for (const [, literal] of source.matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
-      for (const word of literal.match(/[A-Za-z'-]+/g) ?? []) words.add(word);
+/** A message the contracts can put together: its fixed parts, with one value between each two. */
+export type ContractMessage = readonly string[];
+
+/** Every string of the contracts' source with what `<>` joins to it: their messages among other strings. */
+export function readContractMessages(pattern = 'OpenCapTable-v*/daml/**/*.daml'): ContractMessage[] {
+  return messagesIn(
+    globSync(pattern)
+      .map((file) => readFileSync(file, 'utf8'))
+      .join('\n')
+  );
+}
+
+export function messagesIn(source: string): ContractMessage[] {
+  const code = source.replace(/("(?:[^"\\]|\\.)*")|--.*/g, (_, literal?: string) => literal ?? '');
+  const messages: string[][] = [];
+  /** Those that start with the variable `label`, which holds another of these strings and no data */
+  const labelled = new Set<string[]>();
+  let parts: string[] = [];
+  // Every second piece is a string, and the others are the code before, between and after them
+  code.split(/("(?:[^"\\]|\\.)*")/).forEach((piece, place) => {
+    if (place % 2 === 1) {
+      parts[parts.length - 1] += piece.slice(1, -1);
+    } else if (parts.length > 0 && /^\s*<>\s*$/.test(piece)) {
+      // The next string continues this part
+    } else if (parts.length > 0 && /^\s*<>[\s\S]*<>\s*$/.test(piece) && isBalanced(piece)) {
+      parts.push('');
+    } else {
+      if (/^\s*<>/.test(piece)) parts.push('');
+      parts = /<>\s*$/.test(piece) ? ['', ''] : [''];
+      messages.push(parts);
+      if (/\blabel\s*<>\s*$/.test(piece)) labelled.add(parts);
     }
-    for (const [name] of source.matchAll(/\bOcfObjectType\w+/g)) words.add(name);
+  });
+  const hasWords = (message: ContractMessage): boolean => message.some((part) => /[a-z]{2}/i.test(part));
+  const labels = messages.filter((message) => !labelled.has(message) && hasWords(message));
+  const withLabels = [...labelled].flatMap(([, first, ...others]) =>
+    labels.map((label) => [...label.slice(0, -1), `${label[label.length - 1]}${first}`, ...others])
+  );
+  return [...messages, ...withLabels].filter(hasWords);
+}
+
+function isBalanced(code: string): boolean {
+  let open = 0;
+  for (const character of code) {
+    if (character === '(') open += 1;
+    if (character === ')') open -= 1;
+    if (open < 0) return false;
   }
-  return words;
+  return open === 0;
 }
 
 /** The names of the fields of every OCF object and type: those of the contracts' own source. */
@@ -88,13 +127,28 @@ export function publicPath(path: string, fields: ReadonlySet<string>): string {
   return names.map((name) => (['', '[]', '.', '/'].includes(name) || fields.has(name) ? name : '…')).join('');
 }
 
-/** The text of a refusal with everything but the contracts' own words replaced, so that it names a rule and no data. */
-export function ruleOf(message: string, words: ReadonlySet<string>): string {
-  const kept = message.split(/\s+/).map((token) => {
-    const [, before, word, after] = /^([("']*)([\s\S]*?)([)"':;,.]*)$/.exec(token) ?? [];
-    return word === '' || words.has(word) ? `${before}${word}${after}` : '…';
-  });
-  return kept.filter((token, place) => token !== '…' || kept[place - 1] !== '…').join(' ');
+/** Whether a text has these parts in their order, with a value between each two and nothing before or after. */
+function isMadeOf(text: string, parts: ContractMessage): boolean {
+  if (parts.length === 1) return text === parts[0];
+  if (!text.startsWith(parts[0])) return false;
+  let at = parts[0].length;
+  for (const part of parts.slice(1, -1)) {
+    const next = text.indexOf(part, at);
+    if (next === -1) return false;
+    at = next + part.length;
+  }
+  const end = parts[parts.length - 1];
+  return text.length - end.length >= at && text.endsWith(end);
+}
+
+/**
+ * The rule a refusal names: of the messages its text can be, the one with the most text of its own, without the values.
+ * So only text of the contracts' source is shown, whatever the objects hold.
+ */
+export function ruleOf(text: string, messages: readonly ContractMessage[]): string {
+  const rules = messages.filter((message) => isMadeOf(text, message)).map((message) => message.join('…'));
+  if (rules.length === 0) return 'a message that is not one of the contracts';
+  return rules.reduce((longest, rule) => (rule.length > longest.length ? rule : longest));
 }
 
 export function isFailed({ refusals, dependants, differences, error }: BookResult): boolean {
@@ -104,11 +158,13 @@ export function isFailed({ refusals, dependants, differences, error }: BookResul
 export interface ReportContext {
   source: string;
   startedAt: Date;
-  words: ReadonlySet<string>;
+  messages: readonly ContractMessage[];
   fields: ReadonlySet<string>;
   isObjectType: (objectType: string) => boolean;
   /** The whole snapshot, whether or not the replay reached it */
   books: readonly SourceBook[];
+  /** The portals begun and not finished, for a report written while the replay still runs */
+  running?: readonly string[] | undefined;
   syncOff?: SyncOff | null | undefined;
 }
 
@@ -166,7 +222,7 @@ export function buildPublicReport(results: readonly BookResult[], context: Repor
       for (const [objectType, ofType] of byType(objects)) {
         findings.add(
           portal,
-          { stage, objectType, rule: withField(field, rule ?? ruleOf(message, context.words)) },
+          { stage, objectType, rule: withField(field, rule ?? ruleOf(message, context.messages)) },
           ofType
         );
       }
@@ -189,16 +245,18 @@ export function buildPublicReport(results: readonly BookResult[], context: Repor
     portals: found.length,
     objects: found.reduce((sum, { objects }) => sum + objects, 0),
   });
-  const reached = new Set(results.map(({ portal }) => portal));
+  const { running } = context;
   const sizes = context.books.map(({ name, objects }) => ({ name, objects: objects.length }));
+  const cutOff = sizes.filter(({ name }) => running?.includes(name));
+  const reached = new Set([...results.map(({ portal }) => portal), ...(running ?? [])]);
   const coverage = {
     snapshot: extentOf(sizes),
     replayed: extentOf(results.filter(({ error }) => error === undefined)),
-    unfinished: extentOf(results.filter(({ error }) => error !== undefined)),
+    unfinished: extentOf([...results.filter(({ error }) => error !== undefined), ...cutOff]),
     notReached: extentOf(sizes.filter(({ name }) => !reached.has(name))),
   };
   const failed = results.filter(isFailed);
-  const complete = coverage.replayed.portals === coverage.snapshot.portals;
+  const complete = running === undefined && coverage.replayed.portals === coverage.snapshot.portals;
   const verdict = failed.length > 0 ? 'failed' : 'passed';
   return {
     source: context.source,
@@ -207,7 +265,7 @@ export function buildPublicReport(results: readonly BookResult[], context: Repor
     startedAt: context.startedAt.toISOString(),
     durationMs: Date.now() - context.startedAt.getTime(),
     status: coverage.snapshot.objects === 0 ? 'empty' : complete ? verdict : 'incomplete',
-    stoppedEarly: coverage.notReached.portals > 0,
+    stoppedEarly: running !== undefined ? 'cut off' : coverage.notReached.portals > 0 ? 'ledger gone' : false,
     coverage,
     ...(context.syncOff === undefined ? {} : { syncOff: context.syncOff }),
     notWritten: {
@@ -242,6 +300,13 @@ const VERDICTS: Record<PublicReport['status'], string> = {
   empty: 'the source has no OCF objects, so nothing was tested',
 };
 
+function describeEnd(stoppedEarly: PublicReport['stoppedEarly']): string {
+  if (stoppedEarly === false) return 'no';
+  return stoppedEarly === 'cut off'
+    ? '**yes**, the run was cut off, and this is what it had found until then'
+    : '**yes**, after several portals in a row that could not be replayed, because the ledger no longer worked';
+}
+
 function describeSyncOff(syncOff: SyncOff | null): string {
   const reason = 'Not in the snapshot, because its on-chain sync is off';
   if (syncOff === null) return `- ${reason}: not counted, the database role could not run that query`;
@@ -256,7 +321,7 @@ export function renderPublicReport(report: PublicReport): string {
     '# OCF replay on LocalNet',
     '',
     `- Status: **${status.toUpperCase()}**: ${VERDICTS[status]}`,
-    `- Stopped early: ${report.stoppedEarly ? '**yes**, after several portals in a row that could not be replayed' : 'no'}`,
+    `- Stopped early: ${describeEnd(report.stoppedEarly)}`,
     `- Source: ${report.source}`,
     ...(syncOff === undefined ? [] : [describeSyncOff(syncOff)]),
     `- Contracts: \`${report.contracts ?? 'local'}\`, SDK: \`${report.sdk ?? 'local'}\``,

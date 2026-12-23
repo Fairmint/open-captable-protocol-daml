@@ -11,15 +11,17 @@ import {
   findSchemaRefusals,
   messageOf,
 } from './localnet-replay/book';
-import { connect, replayBook, type ReplayLedger } from './localnet-replay/ledger';
+import { connect, isLedgerWorking, replayBook, type ReplayLedger } from './localnet-replay/ledger';
 import {
   aliasOf,
   buildPublicReport,
   isFailed,
-  readContractWords,
+  readContractMessages,
   readFieldNames,
   renderPublicReport,
   type BookResult,
+  type PublicReport,
+  type ReportContext,
 } from './localnet-replay/report';
 import { loadSdk, type Sdk } from './localnet-replay/sdk';
 import { readBooks, readDatabase, type Database, type SourceBook } from './localnet-replay/source';
@@ -39,7 +41,7 @@ report every object the OCF schema, the SDK or the contracts refuse.
 Standard output has one line of JSON per book with everything found. It holds real identifiers: never publish it.
 `;
 
-/** After this many books in a row that failed for no reason of their own, the ledger is taken to be gone. */
+/** After this many books in a row that could not be replayed, see whether that is because of the ledger. */
 const MAX_CONSECUTIVE_ERRORS = 5;
 
 export interface ReplayOptions {
@@ -109,50 +111,73 @@ export function describeSource({ books, database, portalId }: ReplayOptions): st
   return `${portalId === undefined ? '' : 'only one portal of the '}${database} database (read-only snapshot)`;
 }
 
+/** Told whenever a worker is done with a book, with the results so far and the portals that are being replayed. */
+type OnProgress = (results: readonly BookResult[], running: readonly string[]) => void;
+
 /** Replays the books, or as many as it can before the ledger is gone. */
-export async function replayAll(books: readonly SourceBook[], sdk: Sdk, concurrency: number): Promise<BookResult[]> {
+export async function replayAll(
+  books: readonly SourceBook[],
+  sdk: Sdk,
+  concurrency: number,
+  onProgress: OnProgress = () => undefined,
+  connectTo = connect
+): Promise<BookResult[]> {
   if (books.length === 0) return [];
-  const ledger = await connect(sdk);
+  const ledger = await connectTo(sdk);
   const results: BookResult[] = [];
+  const running = new Set<string>();
   const waiting = [...books.entries()];
   let consecutiveErrors = 0;
   const work = async (): Promise<void> => {
     for (let next = waiting.shift(); next !== undefined; next = waiting.shift()) {
       const [place, book] = next;
+      running.add(book.name);
+      onProgress(results, [...running]);
       const result = await replay(book, String(place), sdk, ledger);
       results.push(result);
+      running.delete(book.name);
       console.log(JSON.stringify({ alias: aliasOf(book.name), ...result }));
       consecutiveErrors = result.error === undefined ? 0 : consecutiveErrors + 1;
-      if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) return;
+      if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+        if (!(await isLedgerWorking(ledger, `${place}-check`))) break;
+        consecutiveErrors = 0;
+      }
     }
+    onProgress(results, [...running]);
   };
   await Promise.all(Array.from({ length: concurrency }, work));
   return results;
 }
 
-async function run(options: ReplayOptions): Promise<boolean> {
+/** Replays the source and keeps its report up to date, so that a run that is cut off leaves one too. */
+export async function run(options: ReplayOptions, sdk = loadSdk(), connectTo = connect): Promise<boolean> {
   const startedAt = new Date();
-  const sdk = loadSdk();
   const { books, syncOff } =
     options.books === undefined
       ? await readDatabase(options.database, options.portalId)
       : { books: readBooks(options.books), syncOff: undefined };
-  const results = await replayAll(books, sdk, options.concurrency);
-
-  const report = buildPublicReport(results, {
+  const context: ReportContext = {
     source: describeSource(options),
     books,
     syncOff,
     startedAt,
-    words: readContractWords(),
+    messages: readContractMessages(),
     fields: readFieldNames(),
     isObjectType: (type) => sdk.mapOcfObjectTypeToEntityType(sdk.replication.normalizeObjectType(type)) !== null,
-  });
+  };
   mkdirSync(options.reportDir, { recursive: true });
-  const markdown = renderPublicReport(report);
-  writeFileSync(path.join(options.reportDir, 'summary.json'), `${JSON.stringify(report, null, 2)}\n`);
-  writeFileSync(path.join(options.reportDir, 'summary.md'), markdown);
-  if (process.env['GITHUB_STEP_SUMMARY']) appendFileSync(process.env['GITHUB_STEP_SUMMARY'], markdown);
+  const writeReport = (results: readonly BookResult[], running?: readonly string[]): PublicReport => {
+    const report = buildPublicReport(results, { ...context, running });
+    writeFileSync(path.join(options.reportDir, 'summary.json'), `${JSON.stringify(report, null, 2)}\n`);
+    writeFileSync(path.join(options.reportDir, 'summary.md'), renderPublicReport(report));
+    return report;
+  };
+  writeReport([], []);
+  const results = await replayAll(books, sdk, options.concurrency, writeReport, connectTo);
+  const report = writeReport(results);
+  if (process.env['GITHUB_STEP_SUMMARY']) {
+    appendFileSync(process.env['GITHUB_STEP_SUMMARY'], renderPublicReport(report));
+  }
   console.log(`Reached ${results.length} of ${books.length} books, ${results.filter(isFailed).length} with findings.`);
   return report.status === 'passed';
 }

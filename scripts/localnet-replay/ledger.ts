@@ -106,6 +106,24 @@ export function outcomeOf(error: unknown): NonNullable<WriteOutcome> {
   throw error;
 }
 
+/** A user holds at most 1000 rights, fewer than a database has parties. */
+async function revokeRights({ ledger, userId }: ReplayLedger, parties: readonly string[]): Promise<void> {
+  await ledger.revokeUserRights({
+    userId,
+    rights: parties.map((party) => ({ kind: { CanActAs: { value: { party } } } })),
+  });
+}
+
+/** Whether the ledger still allocates a party, as it must for every book. */
+export async function isLedgerWorking(context: ReplayLedger, partyHint: string): Promise<boolean> {
+  try {
+    await revokeRights(context, [await context.allocateParty(partyHint)]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Create the book's cap table, write its objects in one batch past every refusal, and compare it with its source. Adds
  * what it finds to the findings.
@@ -116,23 +134,22 @@ export async function replayBook(
   source: readonly unknown[],
   findings: Findings
 ): Promise<void> {
-  const { ledger, userId, allocateParty } = context;
-  const issuer = await allocateParty(`${name}-issuer`);
-  const transferAgent = await allocateParty(`${name}-ta`);
-  // A user holds at most 1000 rights, fewer than a database has parties
-  const revokeRights = async (): Promise<unknown> =>
-    ledger.revokeUserRights({
-      userId,
-      rights: [issuer, transferAgent].map((party) => ({ kind: { CanActAs: { value: { party } } } })),
-    });
+  const parties: string[] = [];
+  const allocate = async (role: string): Promise<string> => {
+    const party = await context.allocateParty(`${name}-${role}`);
+    parties.push(party);
+    return party;
+  };
   try {
+    const issuer = await allocate('issuer');
+    const transferAgent = await allocate('ta');
     await replayBookAs(context, { issuer, transferAgent }, source, findings);
   } catch (error) {
     // What stopped the book is the error to report, also when the ledger is gone
-    await revokeRights().catch(() => undefined);
+    await revokeRights(context, parties).catch(() => undefined);
     throw error;
   }
-  await revokeRights();
+  await revokeRights(context, parties);
 }
 
 async function replayBookAs(
@@ -152,7 +169,7 @@ async function replayBookAs(
       objects: [{ objectType: objectType ?? '', objectId: objectId ?? '' }],
     });
   }
-  const unplanned = plan.unplanned.map(({ position }) => source[position]);
+  const unwritten = plan.unplanned.map(({ position }) => source[position]);
 
   const { capTableId, authorizationContractId } = await context.inTurn(async () =>
     setup.authorizeIssuer({ issuer, transferAgent })
@@ -179,6 +196,7 @@ async function replayBookAs(
     if (outcome === null) throw error;
     await create(STAND_IN_ISSUER);
     findings.refusals.push({ ...outcome, objects: [refOf(plan.issuer)] });
+    unwritten.push(plan.issuer);
   }
 
   const [index] = (await register.read({ readAs: transferAgent, capTableId })).books;
@@ -209,7 +227,7 @@ async function replayBookAs(
   if (plan.updates.length > 0) {
     await writer.session(async (session) => {
       await session.beginBatch(BATCH_ID);
-      await writeUpdates(plan.updates, write(session), findings, unplanned);
+      await writeUpdates(plan.updates, write(session), findings, unwritten);
       await session.endBatch(BATCH_ID);
     });
   }

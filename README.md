@@ -355,11 +355,11 @@ LocalNet and reports each object that the OCF schema, the SDK or the contracts r
 only reads the database, behind the `development-data` and `production-data` environments, and needs
 an `sdk_ref` until an SDK with v36 support is published. The report holds rules, counts and aliases
 of one run, and says how much of the database it covers: a run that did not finish every portal is
-`INCOMPLETE`, one that found no object is `EMPTY`. The replay reads the view `latest_ocf_objects`,
-which leaves out portals and objects whose on-chain sync is off; the report counts those if the
-database role may also read `ocf_objects` and `portal`. The log names real portals and objects and
-is uploaded only encrypted. To replay against v34, give the workflow the head of
-`claude/replay-ocf-database-v34` as its `target_sha`.
+`INCOMPLETE`, also when it was cut off, and one that found no object is `EMPTY`. The replay reads
+the view `latest_ocf_objects`, which leaves out portals and objects whose on-chain sync is off; the
+report counts those if the database role may also read `ocf_objects` and `portal`. The log names
+real portals and objects and is uploaded only encrypted. To replay against v34, give the workflow
+the head of `claude/replay-ocf-database-v34` as its `target_sha`.
 
 `npm run replay-ocf:localnet -- --books <directory>` replays JSON files instead, one array of OCF
 objects per book. After `npm run codegen`, and with `@open-captable-protocol/canton` installed

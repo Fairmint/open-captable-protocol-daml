@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { inspect } from 'node:util';
+import { parse } from 'yaml';
 
 import {
   findBookRefusals,
@@ -18,12 +20,14 @@ import {
 import { outcomeOf, replayBook, type ReplayLedger } from './localnet-replay/ledger';
 import {
   buildPublicReport,
+  messagesIn,
   publicPath,
-  readContractWords,
+  readContractMessages,
   readFieldNames,
   renderPublicReport,
   ruleOf,
   type BookResult,
+  type PublicReport,
   type ReportContext,
 } from './localnet-replay/report';
 import type { Sdk, UpdateOperation } from './localnet-replay/sdk';
@@ -35,9 +39,9 @@ import {
   resolveDatabaseUrl,
   type SourceBook,
 } from './localnet-replay/source';
-import { describeSource, parseReplayOptions, replay, replayAll } from './replay-ocf-database-on-localnet';
+import { describeSource, parseReplayOptions, replay, replayAll, run } from './replay-ocf-database-on-localnet';
 
-const words = readContractWords();
+const contractMessages = readContractMessages();
 const fieldNames = readFieldNames();
 
 function bookOf(name: string, objects: number): SourceBook {
@@ -53,7 +57,7 @@ function contextOf(books: readonly SourceBook[], context: Partial<ReportContext>
   return {
     source: 'files',
     startedAt: new Date(),
-    words,
+    messages: contractMessages,
     fields: fieldNames,
     isObjectType: () => true,
     books,
@@ -199,22 +203,54 @@ void test('takes a rejection for a refusal, with the words of the contract, and 
   assert.throws(() => outcomeOf(unknown), unknown);
 });
 
-/** A ledger on which the first cap table creation fails. */
-function ledgerFailing(creation: Error, revocation?: Error): { ledger: ReplayLedger; calls: string[] } {
+interface FakeLedger {
+  /** Why the first cap table creation fails */
+  creation?: Error;
+  revocation?: Error;
+  /** Why the party with this in its name cannot be allocated */
+  allocation?: [hint: string, error: Error];
+  updates?: UpdateOperation[][];
+  /** What a cap table is read as; without it, the reading fails */
+  book?: object;
+  submit?: () => Promise<unknown>;
+}
+
+function fakeLedger({ creation, revocation, allocation, updates = [], book, submit }: FakeLedger) {
   const calls: string[] = [];
   let creations = 0;
   const context = {
     sdk: {
-      register: { planBook: () => ({ issuer: { object_type: 'ISSUER', id: 'i1' }, updates: [], unplanned: [] }) },
+      register: {
+        planBook: () => ({ issuer: { object_type: 'ISSUER', id: 'i1' }, updates, unplanned: [] }),
+        resolveUpdateInputs: () => ({}),
+      },
+      buildUpdateCommand: () => ({}),
+      validateOcfBook: () => ({ violations: [] }),
+      mapOcfObjectTypeToEntityType: () => null,
+      replication: {
+        getOcfSchema: () => ({
+          safeParse: (data: { odd?: boolean }) => {
+            if (data.odd) throw new RangeError('Maximum call stack size exceeded');
+            return { success: true };
+          },
+        }),
+        normalizeObjectType: (type: string) => type,
+        buildOcfManifest: () => ({}),
+        buildCantonOcfDataMap: () => ({}),
+        computeReplicationDiff: () => ({ creates: [], edits: [], deletes: [] }),
+      },
     },
     userId: 'user',
-    allocateParty: async (hint: string) => Promise.resolve(hint),
+    allocateParty: async (hint: string) => {
+      calls.push(`allocate ${hint}`);
+      return allocation && hint.includes(allocation[0]) ? Promise.reject(allocation[1]) : Promise.resolve(hint);
+    },
     inTurn: async <T>(task: () => Promise<T>) => task(),
     ledger: {
       submitAndWaitForTransaction: async () => {
         calls.push('create');
         creations += 1;
-        return creations === 1 ? Promise.reject(creation) : Promise.resolve({});
+        return creation && creations === 1 ? Promise.reject(creation) : Promise.resolve({});
       },
       revokeUserRights: async ({ rights }: { rights: unknown[] }) => {
         calls.push(`revoke ${rights.length}`);
@@ -228,27 +264,36 @@ function ledgerFailing(creation: Error, revocation?: Error): { ledger: ReplayLed
           acceptAuthorization: async () => Promise.resolve({ authorization: {} }),
           buildCreateCapTable: () => ({ command: {}, disclosedContracts: [], actAs: [] }),
         },
-        register: { read: async () => Promise.reject(new Error('read after the creation')) },
+        register: {
+          read: async () =>
+            book ? Promise.resolve({ books: [book] }) : Promise.reject(new Error('read after the creation')),
+          writer: () => ({
+            session: async (procedure: (session: unknown) => Promise<unknown>) =>
+              procedure({ beginBatch: async () => Promise.resolve(), endBatch: async () => Promise.resolve(), submit }),
+          }),
+        },
       },
     },
   };
   return { ledger: context as unknown as ReplayLedger, calls };
 }
 
+const allocations = ['allocate b-issuer', 'allocate b-ta'];
+
 void test('takes only an answer of the ledger for a refusal of the issuer', async () => {
   const timeout = Object.assign(new Error('Request timed out'), { name: 'NetworkError' });
   const busy = Object.assign(new Error('busy'), { context: { code: 'TIMED_OUT', cause: 'late', errorCategory: 3 } });
   for (const error of [timeout, busy]) {
-    const { ledger, calls } = ledgerFailing(error);
+    const { ledger, calls } = fakeLedger({ creation: error });
     const found = resultOf(bookOf('book', 1));
     await assert.rejects(replayBook(ledger, 'b', [], found), error);
     assert.deepEqual(found.refusals, []);
-    assert.deepEqual(calls, ['create', 'revoke 2']);
+    assert.deepEqual(calls, [...allocations, 'create', 'revoke 2']);
   }
 
   const cause = 'User failure: X:Y (error category 9): Issuer legal name is empty';
   const refused = Object.assign(new Error('refused'), { context: { code: 'DAML_FAILURE', cause, errorCategory: 9 } });
-  const { ledger, calls } = ledgerFailing(refused);
+  const { ledger, calls } = fakeLedger({ creation: refused });
   const found = resultOf(bookOf('book', 1));
   await assert.rejects(replayBook(ledger, 'b', [], found), /read after the creation/);
   assert.deepEqual(found.refusals, [
@@ -259,22 +304,144 @@ void test('takes only an answer of the ledger for a refusal of the issuer', asyn
       objects: [{ objectType: 'ISSUER', objectId: 'i1' }],
     },
   ]);
-  assert.deepEqual(calls, ['create', 'create', 'revoke 2']);
+  assert.deepEqual(calls, [...allocations, 'create', 'create', 'revoke 2']);
 });
 
 void test('reports what stopped a book, not that its rights could not be revoked', async () => {
   const lost = new Error('connection lost');
-  const { ledger, calls } = ledgerFailing(lost, new Error('no rights'));
+  const { ledger, calls } = fakeLedger({ creation: lost, revocation: new Error('no rights') });
   await assert.rejects(replayBook(ledger, 'b', [], resultOf(bookOf('book', 1))), lost);
-  assert.deepEqual(calls, ['create', 'revoke 2']);
+  assert.deepEqual(calls, [...allocations, 'create', 'revoke 2']);
+});
+
+void test('gives back the rights on the first party if the second cannot be allocated', async () => {
+  const lost = new Error('connection lost');
+  const { ledger, calls } = fakeLedger({ allocation: ['-ta', lost] });
+  await assert.rejects(replayBook(ledger, 'b', [], resultOf(bookOf('book', 1))), lost);
+  assert.deepEqual(calls, [...allocations, 'revoke 1']);
+});
+
+void test('counts an object that names a refused issuer as its dependant', async () => {
+  const rejection = (message: string) => ({
+    context: { code: 'DAML_FAILURE', cause: `User failure: X:Y (error category 9): ${message}`, errorCategory: 9 },
+  });
+  const update = { name: 'OcpContractError', classification: 'definite_rejection' };
+  const notFound = Object.assign(new Error('refused'), update, rejection('Adjustment issuer not found: i1'));
+  const { ledger } = fakeLedger({
+    creation: Object.assign(new Error('refused'), rejection('Issuer legal name is empty')),
+    updates: [[{ kind: 'record', data: { object_type: 'ADJUSTMENT', id: 'a1', issuer_id: 'i1' } }]],
+    book: { anchor: null, toRecordIndex: () => ({}) },
+    submit: async () => Promise.reject(notFound),
+  });
+  const found = resultOf(bookOf('book', 2));
+  await replayBook(ledger, 'b', [], found);
+  assert.deepEqual(
+    [found.refusals, found.dependants].map((list) => list.map(({ objects }) => objects[0]?.objectId)),
+    [['i1'], ['a1']]
+  );
+});
+
+/** Books that the checks before the ledger cannot take, and one they can after each five. */
+function oddBooks(groups: number): SourceBook[] {
+  return Array.from({ length: groups * 6 }, (_, place) => ({
+    name: `book ${place}`,
+    objects: [{ data: place % 6 === 5 ? {} : { odd: true } }],
+  }));
+}
+
+void test('goes on after any number of books that fail for their own reason, and stops when the ledger is gone', async () => {
+  const book = { toRecordIndex: () => ({}) };
+  const replayed = async (books: SourceBook[], fake: FakeLedger): Promise<BookResult[]> => {
+    const { ledger } = fakeLedger({ book, ...fake });
+    return replayAll(books, ledger.sdk, 1, undefined, async () => Promise.resolve(ledger));
+  };
+  const books = oddBooks(2);
+  const all = await replayed(books, {});
+  assert.equal(all.length, 12);
+  assert.equal(all.filter(({ error }) => error === undefined).length, 2);
+
+  const gone = await replayed(books, { allocation: ['', new Error('connection lost')] });
+  assert.equal(gone.length, 5);
+  const report = buildPublicReport(gone, contextOf(books));
+  assert.deepEqual([report.status, report.stoppedEarly], ['incomplete', 'ledger gone']);
+});
+
+void test('keeps a report up to date that a run which is cut off leaves behind', async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'replay-'));
+  const options = { ...parseReplayOptions(['--books', directory]), reportDir: directory, concurrency: 1 };
+  const reportOf = () => JSON.parse(readFileSync(path.join(directory, 'summary.json'), 'utf8')) as PublicReport;
+  try {
+    writeFileSync(path.join(directory, 'a.json'), '[{}]');
+    writeFileSync(path.join(directory, 'b.json'), '[{}, {}]');
+    const { ledger } = fakeLedger({ book: { toRecordIndex: () => ({}) } });
+    const lost = new Error('no ledger');
+    await assert.rejects(
+      run(options, ledger.sdk, async () => Promise.reject(lost)),
+      lost
+    );
+    assert.deepEqual([reportOf().status, reportOf().coverage.notReached.portals], ['incomplete', 2]);
+    assert.match(readFileSync(path.join(directory, 'summary.md'), 'utf8'), /INCOMPLETE[\s\S]*the run was cut off/);
+
+    const seen: unknown[] = [];
+    const { planBook } = ledger.sdk.register;
+    ledger.sdk.register.planBook = (source) => {
+      const { status, coverage } = reportOf();
+      seen.push([status, coverage.replayed.objects, coverage.unfinished.objects, coverage.notReached.objects]);
+      return planBook(source);
+    };
+    rmSync(path.join(directory, 'summary.json'));
+    assert.equal(await run(options, ledger.sdk, async () => Promise.resolve(ledger)), true);
+    assert.deepEqual(seen, [
+      ['incomplete', 0, 1, 2],
+      ['incomplete', 1, 2, 0],
+    ]);
+    assert.deepEqual([reportOf().status, reportOf().stoppedEarly], ['passed', false]);
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
 });
 
 void test('names the rule of a contract message and none of its data', () => {
   assert.equal(
-    ruleOf('Stock plan 11111111-1111-4111-8111-111111111111 stock class not found: Zebulon-1', words),
+    ruleOf('Stock plan 11111111-1111-4111-8111-111111111111 stock class not found: Zebulon-1', contractMessages),
     'Stock plan … stock class not found: …'
   );
-  assert.equal(ruleOf('Zebulon Quux 12,500.00', words), '…');
+  assert.equal(ruleOf('ID already used: Zebulon', contractMessages), 'ID already used: …');
+  // IDs made of the contracts' own words
+  assert.equal(
+    ruleOf('Stock plan Stock plan stock class not found: stock class', contractMessages),
+    'Stock plan … stock class not found: …'
+  );
+  assert.equal(ruleOf('security hold is stopped', contractMessages), 'security … is stopped');
+  assert.equal(
+    ruleOf('Stock class split stock class is a OcfObjectTypeStockPlan, not one of [Zebulon]', contractMessages),
+    'Stock class split … is a …, not one of …'
+  );
+  for (const other of ['Zebulon Quux 12,500.00', 'Zebulon is stopped', '']) {
+    assert.equal(ruleOf(other, contractMessages), 'a message that is not one of the contracts');
+  }
+});
+
+void test('reads the messages of the contracts off their source', () => {
+  const source = `
+    -- a "comment" and
+    when bad (abort ("split " <> id <> " floors " <> show (f x)
+      <> " to zero"))
+    pure (label <> " not found: " <> id)
+    x = "Stock plan"
+    y = "Plan " <> id <> " class"`;
+  assert.deepEqual(
+    messagesIn(source).map((parts) => parts.join('…')),
+    [
+      'split … floors … to zero',
+      '… not found: …',
+      'Stock plan',
+      'Plan … class',
+      'split … floors … to zero not found: …',
+      'Stock plan not found: …',
+      'Plan … class not found: …',
+    ]
+  );
 });
 
 void test('shows a field path without the names that are not those of a field', () => {
@@ -604,4 +771,25 @@ void test('installs no package of the workflow with its scripts', () => {
     []
   );
   assert.match(workflow, /^ {6}npm_config_min_release_age: '[1-9]\d*'$/m);
+});
+
+void test('refuses a target without an SDK of its own at once if none is given', () => {
+  const workflow = parse(readFileSync('.github/workflows/replay-ocf-database.yml', 'utf8')) as {
+    jobs: { replay: { steps: Array<{ name: string; run?: string }> } };
+  };
+  const { steps } = workflow.jobs.replay;
+  const place = steps.findIndex(({ name }) => name === 'Require an SDK to replay with');
+  assert.ok(place !== -1 && place < steps.findIndex(({ run: script }) => script?.includes('npm ')));
+  const directory = mkdtempSync(path.join(tmpdir(), 'target-'));
+  const check = (packageJson: object, sdkRef: string): number | null => {
+    writeFileSync(path.join(directory, 'package.json'), JSON.stringify(packageJson));
+    const env = { ...process.env, OCP_REPLAY_SDK_REF: sdkRef };
+    return spawnSync('bash', ['-e', '-c', steps[place].run ?? ''], { cwd: directory, env }).status;
+  };
+  try {
+    const v34 = { devDependencies: { '@open-captable-protocol/canton': '0.8.22' } };
+    assert.deepEqual([check(v34, ''), check({}, 'a'.repeat(40)), check({}, '')], [0, 0, 1]);
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
 });

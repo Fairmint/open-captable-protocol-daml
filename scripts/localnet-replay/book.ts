@@ -203,8 +203,9 @@ function missingObject(operation: UpdateOperation, message: string, refused: rea
 
 /**
  * Write the updates in order and go on past what is refused. A refused update is written again in halves, down to the
- * operations that are refused on their own, so every refused object is found and all others are written. What is found
- * goes into the findings at once, so none is lost if a write fails for another reason.
+ * operations that are refused on their own, so every refused object is found and all others are written. That holds for
+ * the updates of `planBook`: it puts an object after all it names, and a split in an update with nothing else. What is
+ * found goes into the findings at once, so none is lost if a write fails for another reason.
  */
 export async function writeUpdates(
   updates: ReadonlyArray<readonly UpdateOperation[]>,
