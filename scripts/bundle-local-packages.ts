@@ -92,7 +92,6 @@ function bundleSibling(libDir: string, siblingLib: string, name: string, version
     copyDirectory(path.join(siblingLib, 'Fairmint', ns), dest);
   }
 
-  // The sibling's own bundled stdlib modules; the merged lib usually has them already.
   for (const dep of getImmediateChildDirs(path.join(siblingLib, '__bundled__'))) {
     const dest = path.join(libDir, '__bundled__', dep);
     if (!fs.existsSync(dest)) {

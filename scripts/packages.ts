@@ -1,28 +1,19 @@
-/**
- * Shared package configurations. Single source of truth: daml.yaml files. Versions are read dynamically from each
- * package's daml.yaml.
- */
+/** Configuration of this repository's DAML packages; names and versions come from each package's daml.yaml. */
 
 import * as fs from 'fs';
 import * as path from 'path';
 import * as yaml from 'yaml';
 
-// =============================================================================
-// Package Configurations
-// =============================================================================
-
 export interface PackageConfig {
-  /** Display name (e.g., 'OpenCapTable-v36') */
+  /** Name in daml.yaml (e.g., 'OpenCapTable-v36') */
   name: string;
   /** DAR file name without extension (usually same as name) */
   darName: string;
-  /** Current version (read from daml.yaml) */
   version: string;
   /** Source directory relative to repo root */
   sourceDir: string;
   /** Generated build directory relative to repo root */
   buildDir: string;
-  /** Generated JS package metadata, if this package produces a generated package. */
   generated?: GeneratedPackageMetadata;
 }
 
@@ -46,7 +37,6 @@ interface DamlPackageMetadata {
   version: string;
 }
 
-/** Read package metadata from daml.yaml. This ensures daml.yaml is the single source of truth. */
 function readMetadataFromDamlYaml(sourceDir: string): DamlPackageMetadata {
   const yamlPath = path.join(ROOT_DIR, sourceDir, 'daml.yaml');
   if (!fs.existsSync(yamlPath)) {
@@ -62,7 +52,7 @@ interface PackageDef {
 }
 
 /**
- * Package definitions - versions are loaded lazily from daml.yaml. Keys are short aliases used in CLI commands.
+ * Package definitions, keyed by the short aliases {@link getPackage} accepts.
  *
  * OpenCapTable-v36 data-depends on the reader interfaces (OpenCapTableApi-v01), which are bundled into the npm `lib/`
  * and released with it.
@@ -79,7 +69,6 @@ const PACKAGE_DEFS = {
 
 type PackageDefKey = keyof typeof PACKAGE_DEFS;
 
-/** Build full package config by reading version from daml.yaml. */
 function buildPackageConfig(def: PackageDef): PackageConfig {
   const metadata = readMetadataFromDamlYaml(def.sourceDir);
   return {
@@ -92,7 +81,6 @@ function buildPackageConfig(def: PackageDef): PackageConfig {
   };
 }
 
-/** All known DAML packages with versions read from daml.yaml. Computed lazily on first access. */
 let _packagesCache: Record<PackageDefKey, PackageConfig> | null = null;
 
 function getPackages(): Record<PackageDefKey, PackageConfig> {
@@ -115,27 +103,20 @@ function resolvePackageKey(key: string): PackageDefKey | undefined {
   return (Object.keys(PACKAGE_DEFS) as PackageDefKey[]).find((candidate) => candidate.toLowerCase() === lowerKey);
 }
 
-/**
- * Get package config by short key (e.g., 'ocp') or full name (e.g., 'OpenCapTable-v36'). Key lookup is
- * case-insensitive.
- */
+/** Finds a package by alias ('ocp'), daml.yaml name ('OpenCapTable-v36') or source directory, ignoring case. */
 export function getPackage(keyOrName: string): PackageConfig | undefined {
   const packages = getPackages();
   const matchingKey = resolvePackageKey(keyOrName);
   if (matchingKey) {
     return packages[matchingKey];
   }
-  // Also support lookup by full daml.yaml name or source directory (case-insensitive)
   const lower = keyOrName.toLowerCase();
   return Object.values(packages).find(
     (pkg) => pkg.name.toLowerCase() === lower || pkg.sourceDir.toLowerCase() === lower
   );
 }
 
-/**
- * Get package config or throw an error if not found. Use this when a package is required and failure should be an
- * exception (e.g., in scripts that need a package to exist).
- */
+/** Like {@link getPackage}, but throws when the package is unknown. */
 export function requirePackageConfig(packageKey: string): PackageConfig {
   const pkg = getPackage(packageKey);
   if (!pkg) {

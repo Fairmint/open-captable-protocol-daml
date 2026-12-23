@@ -105,6 +105,13 @@ test_vesting_quantity_clamp_schedule = do
   clamped 100.0 [onDay 1 (-10.0), onDay 2 30.0] === [onDay 2 20.0]
   clamped 100.0 [onDay 1 50.0, onDay 2 (-60.0)] === []
   clamped 100.0 [] === []
+  -- Tranches of one date are one total, in whatever order the record lists them.
+  forA_ [[onDay 2 (-50.0), onDay 2 60.0], [onDay 2 60.0, onDay 2 (-50.0)]] \day2 -> do
+    clamped 100.0 (onDay 1 50.0 :: day2) === [onDay 1 50.0, onDay 2 10.0]
+    clamped 60.0 (onDay 1 60.0 :: day2 <> [onDay 3 (-20.0)]) === [onDay 1 50.0]
+  -- Only the running totals must fit a Decimal, not a date's tranches on their own.
+  let huge = 9000000000000000000000000000.0
+  clamped 100.0 [onDay 1 (-huge), onDay 2 huge, onDay 2 huge] === [onDay 2 100.0]
 
 -- 100 shares over 48 months, each tranche rounded up at ten decimals, total 100.0000000032. The
 -- record keeps them; the lot's last tranche ends at its quantity, so it is fully covered and its
@@ -157,6 +164,74 @@ test_vesting_quantity_negative_tranche_under_a_split = do
   StockVestingTranches (clampSchedule 33.3333333333 scaled) === schedule
   (.vesting) <$> stateOf env "SEC-AFTER" >>= (=== schedule)
   (.vesting) <$> stateOf env "SEC-STOCK" >>= (=== schedule)
+
+-- The shares a day-1 tranche vested stay vested when two tranches of a later date, listed in either
+-- order, take some back and add more.
+test_vesting_quantity_same_date_tranches_in_any_order : Script ()
+test_vesting_quantity_same_date_tranches_in_any_order = do
+  env <- standardBook
+  let lot sec day2 = OcfRecordDataStockIssuance ((issuance sec "SH-A" "CLS-A" 100.0 testDate) with vestings = onDay 1 50.0 :: day2)
+  _ <- applyRecords env [lot "S-DOWN-UP" [onDay 2 (-50.0), onDay 2 60.0], lot "S-UP-DOWN" [onDay 2 60.0, onDay 2 (-50.0)]]
+  forA_ ["S-DOWN-UP", "S-UP-DOWN"] \sec -> do
+    s <- stateOf env sec
+    map (vestedAt s . D.addDays testDate) [0, 1, 2] === [0.0, 50.0, 60.0]
+
+-- A record whose lot vests nothing by it, with a tranche a split floors away, takes the split as its
+-- state does, and still vests nothing: its tranches stay, at zero.
+test_vesting_quantity_dust_that_vests_nothing_under_a_split : Script ()
+test_vesting_quantity_dust_that_vests_nothing_under_a_split = do
+  env <- standardBook
+  let splitDay = D.addDays testDate 10
+      lots = [("S-NEG", 90.0, -0.0000000001), ("S-ZERO", 0.0, 0.0000000001)]
+      settled (sec, _, _) = map UpdateCorrect
+        [ SplitUnitsIssuance SplitUnitsIssuanceOp with split_id = "SPLIT-1"; issuance_id = "ISS-" <> sec; mode = SplitScaled; written_by = None
+        , SplitUnitsState SplitUnitsStateOp with split_id = "SPLIT-1"; security_id = sec; offset = 0.0 ]
+  _ <- applyRecords env [ OcfRecordDataStockIssuance ((issuance sec "SH-A" "CLS-A" q splitDay) with vestings = [onDay 11 dust]) | (sec, q, dust) <- lots ]
+  _ <- updateOps env
+    ([UpdateFreezeClass "CLS-A", UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 1.0 3.0 splitDay)))]
+      <> concatMap settled lots <> [UpdateUnfreezeClass "CLS-A"])
+  forA_ lots \(sec, q, _) -> do
+    s <- stateOf env sec
+    (s.quantity, s.vesting) === (q / 3.0, StockVestingTranches [])
+    record <- recordDataOf env ("ISS-" <> sec)
+    case record of
+      OcfRecordDataStockIssuance iss -> (iss.quantity, iss.vestings) === (q / 3.0, [onDay 11 0.0])
+      _ -> fail "not a stock issuance"
+
+-- A tranche that vested something must not vanish, on the record as on the lot.
+test_vesting_quantity_dust_that_vests_does_not_vanish : Script ()
+test_vesting_quantity_dust_that_vests_does_not_vanish = do
+  env <- standardBook
+  let splitDay = D.addDays testDate 10
+  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "S-DUST" "SH-A" "CLS-A" 90.0 splitDay) with vestings = [onDay 11 0.0000000001])]
+  updateOpsFails env "floors every vesting tranche of stock issuance ISS-S-DUST to zero"
+    [ UpdateFreezeClass "CLS-A", UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 1.0 3.0 splitDay)))
+    , UpdateCorrect (SplitUnitsIssuance SplitUnitsIssuanceOp with split_id = "SPLIT-1"; issuance_id = "ISS-S-DUST"; mode = SplitScaled; written_by = None) ]
+
+-- Tranches far beyond the lot can total more than a Decimal once scaled, so the split window refuses
+-- their record. The split is then withdrawn, the record corrected to the schedule its lot vests by,
+-- and the split recorded again.
+test_vesting_quantity_extreme_tranches_are_corrected_for_a_split : Script ()
+test_vesting_quantity_extreme_tranches_are_corrected_for_a_split = do
+  env <- standardBook
+  let splitDay = D.addDays testDate 10
+      raw = (issuance "S-BIG" "SH-A" "CLS-A" 100.0 splitDay) with vestings = [onDay 11 9000000000000000000000000000.0]
+      open = [UpdateFreezeClass "CLS-A", UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 2.0 1.0 splitDay)))]
+      settled = map UpdateCorrect
+        [ SplitUnitsIssuance SplitUnitsIssuanceOp with split_id = "SPLIT-1"; issuance_id = "ISS-S-BIG"; mode = SplitScaled; written_by = None
+        , SplitUnitsState SplitUnitsStateOp with split_id = "SPLIT-1"; security_id = "S-BIG"; offset = 0.0 ]
+  _ <- applyRecords env [OcfRecordDataStockIssuance raw]
+  s <- stateOf env "S-BIG"
+  s.vesting === StockVestingTranches [onDay 11 100.0]
+  _ <- updateOps env open
+  updateOpsFails env "ArithmeticError while evaluating (MUL_NUMERIC" settled
+  _ <- updateOps env [UpdateWithdrawSplit "CLS-A", UpdateUnfreezeClass "CLS-A"]
+  _ <- restateOps env [RestateEdit (OcfRecordDataStockIssuance raw with vestings = [onDay 11 100.0])]
+  _ <- updateOps env (open <> settled <> [UpdateUnfreezeClass "CLS-A"])
+  s <- stateOf env "S-BIG"
+  (s.quantity, s.vesting) === (200.0, StockVestingTranches [onDay 11 200.0])
+  expectRecord env (OcfRecordDataStockIssuance raw with
+    quantity = 200.0; vestings = [onDay 11 200.0]; share_price = raw.share_price with amount = raw.share_price.amount / 2.0)
 
 -- A stock lot's zero tranches vest nothing and are left off its state (OCF allows them). Present
 -- vestings govern ahead of vesting terms, so a schedule of only zero tranches leaves the lot with
