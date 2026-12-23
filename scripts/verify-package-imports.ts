@@ -1,15 +1,10 @@
 #!/usr/bin/env tsx
 /**
- * Verifies that the npm package has no unresolved external daml.js/ imports.
+ * Verifies that the npm package has no unresolved external `daml.js/` imports.
  *
- * After Canton 3.4, DAML codegen produces imports like: require('daml.js/ghc-stdlib-DA-Internal-Template-1.0.0')
- *
- * These must be replaced with relative paths before the package is published, otherwise consumers can't use it:
- * `canton-dev-tools bundle-dependencies` bundles the stdlib packages, `scripts/bundle-local-packages.ts` bundles this
- * repository's sibling package (`daml.js/OpenCapTableApi-v01-…`), and `canton-dev-tools fix-splice-refs --target lib`
- * rewrites the imports onto them.
- *
- * This script catches the issue in CI before publish.
+ * DAML codegen emits imports such as `require('daml.js/ghc-stdlib-DA-Internal-Template-1.0.0')`, which consumers cannot
+ * resolve. `canton-dev-tools bundle-dependencies` (stdlib) and `scripts/bundle-local-packages.ts` (this repository's
+ * sibling package) bundle those packages, and `canton-dev-tools fix-splice-refs --target lib` rewrites the imports.
  */
 
 import fs from 'fs';
@@ -38,13 +33,10 @@ function findFiles(dir: string, extension: string): string[] {
 function checkForUnresolvedImports(): Array<{ file: string; matches: string[] }> {
   const issues: Array<{ file: string; matches: string[] }> = [];
 
-  // Check both .js and .d.ts files
   const jsFiles = findFiles(LIB_DIR, '.js');
   const dtsFiles = findFiles(LIB_DIR, '.d.ts');
   const allFiles = [...jsFiles, ...dtsFiles];
 
-  // Pattern to find unresolved daml.js imports
-  // These should have been replaced with relative paths
   const unresolvedPatterns = [/require\(['"]@?daml\.js\/[^'"]+['"]\)/g, /from ['"]@?daml\.js\/[^'"]+['"]/g];
 
   for (const filePath of allFiles) {
@@ -61,7 +53,7 @@ function checkForUnresolvedImports(): Array<{ file: string; matches: string[] }>
     if (matches.length > 0) {
       issues.push({
         file: path.relative(LIB_DIR, filePath),
-        matches: [...new Set(matches)], // dedupe
+        matches: [...new Set(matches)],
       });
     }
   }
