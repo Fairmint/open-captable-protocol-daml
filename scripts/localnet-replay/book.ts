@@ -29,6 +29,8 @@ export interface Refusal {
   stage: RefusalStage;
   /** A name without data of the object, or for `contract` nothing: its rule is read off the message */
   rule: string | null;
+  /** The field the rule is about. A path can have names from the object itself */
+  field?: string;
   /** May quote the object */
   message: string;
   /** The refused object first, then those only written with it. For `book`, every object the violation names */
@@ -39,6 +41,8 @@ export interface Refusal {
 export interface Warning {
   /** A name without data of the objects */
   rule: string;
+  /** The field the rule is about. A path can have names from the object itself */
+  field?: string;
   objects: ObjectRef[];
 }
 
@@ -67,7 +71,7 @@ export interface Findings {
 }
 
 /** `null` when the ledger took the operations, otherwise why it did not. */
-export type WriteOutcome = Pick<Refusal, 'stage' | 'rule' | 'message'> | null;
+export type WriteOutcome = Pick<Refusal, 'stage' | 'rule' | 'field' | 'message'> | null;
 
 type Fields = Record<string, unknown>;
 
@@ -116,18 +120,15 @@ export function findSchemaRefusals(objects: readonly SourceObject[], { getOcfSch
     } catch (error) {
       return [{ stage: 'schema', rule: 'no_schema_of_this_object_type', message: messageOf(error), objects: [ref] }];
     }
-    const messages = new Map<string, string[]>();
+    const refusals = new Map<string, Refusal>();
     for (const { path, code, message } of schema.safeParse(data).error?.issues ?? []) {
-      const field = path.map(String).join('.') || '/';
-      const rule = `${withoutIndices(field)}: ${code}`;
-      messages.set(rule, [...(messages.get(rule) ?? []), `${field}: ${message}`]);
+      const place = path.map(String).join('.') || '/';
+      const field = withoutIndices(place);
+      const earlier = refusals.get(`${field}: ${code}`);
+      const texts = `${earlier ? `${earlier.message}; ` : ''}${place}: ${message}`;
+      refusals.set(`${field}: ${code}`, { stage: 'schema', rule: code, field, message: texts, objects: [ref] });
     }
-    return [...messages].map(([rule, texts]): Refusal => ({
-      stage: 'schema',
-      rule,
-      message: texts.join('; '),
-      objects: [ref],
-    }));
+    return [...refusals.values()];
   });
 }
 
@@ -159,7 +160,7 @@ export function findDroppedReferences(
     const ref = refOf(data);
     return paths
       .filter((path) => !kept.has(path))
-      .map((path) => ({ rule: `${withoutIndices(path)}: all-zero UUID dropped`, objects: [ref] }));
+      .map((path) => ({ rule: 'all-zero UUID dropped', field: withoutIndices(path), objects: [ref] }));
   });
 }
 

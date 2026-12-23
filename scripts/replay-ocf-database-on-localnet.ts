@@ -17,6 +17,7 @@ import {
   buildPublicReport,
   isFailed,
   readContractWords,
+  readFieldNames,
   renderPublicReport,
   type BookResult,
 } from './localnet-replay/report';
@@ -76,19 +77,21 @@ export function parseReplayOptions(args: string[]): ReplayOptions {
   };
 }
 
-async function replay(book: SourceBook, partyHint: string, sdk: Sdk, ledger: ReplayLedger): Promise<BookResult> {
+export async function replay(book: SourceBook, partyHint: string, sdk: Sdk, ledger: ReplayLedger): Promise<BookResult> {
   const startedAt = Date.now();
   const { name: portal, objects } = book;
   const result: BookResult = {
     portal,
     objects: objects.length,
     durationMs: 0,
-    refusals: [...findMappingRefusals(objects, sdk), ...findSchemaRefusals(objects, sdk.replication)],
+    refusals: [],
     dependants: [],
     differences: [],
-    warnings: findDroppedReferences(objects, sdk.replication),
+    warnings: [],
   };
   try {
+    result.refusals.push(...findMappingRefusals(objects, sdk), ...findSchemaRefusals(objects, sdk.replication));
+    result.warnings.push(...findDroppedReferences(objects, sdk.replication));
     const { refusals, warnings } = findBookRefusals(objects, sdk);
     result.refusals.push(...refusals);
     result.warnings.push(...warnings);
@@ -106,16 +109,10 @@ export function describeSource({ books, database, portalId }: ReplayOptions): st
   return `${portalId === undefined ? '' : 'only one portal of the '}${database} database (read-only snapshot)`;
 }
 
-async function run(options: ReplayOptions): Promise<boolean> {
-  const startedAt = new Date();
-  const sdk = loadSdk();
-  const { books, syncOff } =
-    options.books === undefined
-      ? await readDatabase(options.database, options.portalId)
-      : { books: readBooks(options.books), syncOff: undefined };
-  if (books.length === 0) throw new Error('The source has no OCF objects');
+/** Replays the books, or as many as it can before the ledger is gone. */
+export async function replayAll(books: readonly SourceBook[], sdk: Sdk, concurrency: number): Promise<BookResult[]> {
+  if (books.length === 0) return [];
   const ledger = await connect(sdk);
-
   const results: BookResult[] = [];
   const waiting = [...books.entries()];
   let consecutiveErrors = 0;
@@ -129,7 +126,18 @@ async function run(options: ReplayOptions): Promise<boolean> {
       if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) return;
     }
   };
-  await Promise.all(Array.from({ length: options.concurrency }, work));
+  await Promise.all(Array.from({ length: concurrency }, work));
+  return results;
+}
+
+async function run(options: ReplayOptions): Promise<boolean> {
+  const startedAt = new Date();
+  const sdk = loadSdk();
+  const { books, syncOff } =
+    options.books === undefined
+      ? await readDatabase(options.database, options.portalId)
+      : { books: readBooks(options.books), syncOff: undefined };
+  const results = await replayAll(books, sdk, options.concurrency);
 
   const report = buildPublicReport(results, {
     source: describeSource(options),
@@ -137,6 +145,7 @@ async function run(options: ReplayOptions): Promise<boolean> {
     syncOff,
     startedAt,
     words: readContractWords(),
+    fields: readFieldNames(),
     isObjectType: (type) => sdk.mapOcfObjectTypeToEntityType(sdk.replication.normalizeObjectType(type)) !== null,
   });
   mkdirSync(options.reportDir, { recursive: true });

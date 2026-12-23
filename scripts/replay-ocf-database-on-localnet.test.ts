@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { inspect } from 'node:util';
 
 import {
   findBookRefusals,
@@ -17,7 +18,9 @@ import {
 import { outcomeOf } from './localnet-replay/ledger';
 import {
   buildPublicReport,
+  publicPath,
   readContractWords,
+  readFieldNames,
   renderPublicReport,
   ruleOf,
   type BookResult,
@@ -32,9 +35,10 @@ import {
   resolveDatabaseUrl,
   type SourceBook,
 } from './localnet-replay/source';
-import { describeSource, parseReplayOptions } from './replay-ocf-database-on-localnet';
+import { describeSource, parseReplayOptions, replay, replayAll } from './replay-ocf-database-on-localnet';
 
 const words = readContractWords();
+const fieldNames = readFieldNames();
 
 function bookOf(name: string, objects: number): SourceBook {
   return { name, objects: Array.from({ length: objects }, () => ({ data: {} })) };
@@ -46,7 +50,15 @@ function resultOf({ name, objects }: SourceBook, found: Partial<BookResult> = {}
 }
 
 function contextOf(books: readonly SourceBook[], context: Partial<ReportContext> = {}): ReportContext {
-  return { source: 'files', startedAt: new Date(), words, isObjectType: () => true, books, ...context };
+  return {
+    source: 'files',
+    startedAt: new Date(),
+    words,
+    fields: fieldNames,
+    isObjectType: () => true,
+    books,
+    ...context,
+  };
 }
 
 function create(id: string, fields: Record<string, unknown> = {}): UpdateOperation {
@@ -180,7 +192,8 @@ void test('takes a rejection for a refusal, with the words of the contract, and 
   assert.throws(() => outcomeOf(contention), contention);
 
   const invalid = { name: 'OcpValidationError', code: 'INVALID_FORMAT', fieldPath: 'vestings.12.amount' };
-  assert.equal(outcomeOf(Object.assign(new Error('bad'), invalid)).rule, 'vestings[].amount: INVALID_FORMAT');
+  const { rule, field } = outcomeOf(Object.assign(new Error('bad'), invalid));
+  assert.deepEqual([field, rule], ['vestings[].amount', 'INVALID_FORMAT']);
 
   const unknown = Object.assign(new Error('no answer'), { name: 'OcpContractError', classification: 'unknown' });
   assert.throws(() => outcomeOf(unknown), unknown);
@@ -192,6 +205,13 @@ void test('names the rule of a contract message and none of its data', () => {
     'Stock plan … stock class not found: …'
   );
   assert.equal(ruleOf('Zebulon Quux 12,500.00', words), '…');
+});
+
+void test('shows a field path without the names that are not those of a field', () => {
+  for (const known of ['vestings[].amount', 'conversion_triggers[].conversion_right.type', 'length', '/']) {
+    assert.equal(publicPath(known, fieldNames), known);
+  }
+  assert.equal(publicPath('ratio.Zebulon Corp|\n12500[].numerator', fieldNames), 'ratio.…[].numerator');
 });
 
 void test('publishes no portal, object, name or value', () => {
@@ -209,10 +229,12 @@ void test('publishes no portal, object, name or value', () => {
       },
       {
         stage: 'schema',
-        rule: '/: invalid_type',
+        rule: 'invalid_type',
+        field: '/',
         message: secret,
         objects: [{ objectType: secret, objectId: secret }],
       },
+      { stage: 'sdk', rule: 'INVALID_FORMAT', field: `ratio.${secret}`, message: secret, objects: [] },
     ],
     dependants: [
       {
@@ -222,9 +244,17 @@ void test('publishes no portal, object, name or value', () => {
       },
     ],
     differences: [
-      { kind: 'changed', entityType: 'stockPlan', objectId: secret, differences: [`names[0].x: "${secret}" !== "b"`] },
+      {
+        kind: 'changed',
+        entityType: 'stockPlan',
+        objectId: secret,
+        differences: [`tax_ids[0].country: "${secret}" !== "b"`, `${secret}_Corp: one side is empty/undefined`],
+      },
     ],
-    warnings: [{ rule: 'vestings_rounding', objects: [{ objectType: secret, objectId: secret }] }],
+    warnings: [
+      { rule: 'vestings_rounding', objects: [{ objectType: secret, objectId: secret }] },
+      { rule: 'all-zero UUID dropped', field: secret, objects: [] },
+    ],
     error: secret,
   };
   const report = buildPublicReport(
@@ -242,11 +272,20 @@ void test('publishes no portal, object, name or value', () => {
       violations: 2,
       portals: 2,
     },
-    { stage: 'read back', objectType: 'stockPlan', rule: 'changed names[].x', objects: 2, violations: 2, portals: 2 },
+    {
+      stage: 'read back',
+      objectType: 'stockPlan',
+      rule: 'changed tax_ids[].country …',
+      objects: 2,
+      violations: 2,
+      portals: 2,
+    },
     { stage: 'schema', objectType: '-', rule: '/: invalid_type', objects: 2, violations: 2, portals: 2 },
+    { stage: 'sdk', objectType: '-', rule: 'ratio.…: INVALID_FORMAT', objects: 0, violations: 2, portals: 2 },
   ]);
   assert.deepEqual(report.warnings, [
     { objectType: '-', rule: 'vestings_rounding', objects: 2, violations: 2, portals: 2 },
+    { objectType: '-', rule: '…: all-zero UUID dropped', objects: 0, violations: 2, portals: 2 },
   ]);
 });
 
@@ -318,6 +357,21 @@ void test('says how much of the snapshot was replayed, and never passes or merel
   assert.equal(buildPublicReport([resultOf(a, { refusals })], contextOf([a])).status, 'failed');
 });
 
+void test('reports an empty snapshot as such, and needs no ledger for it', async () => {
+  const report = buildPublicReport(await replayAll([], {} as Sdk, 1), contextOf([]));
+  assert.deepEqual([report.status, report.stoppedEarly], ['empty', false]);
+  assert.match(renderPublicReport(report), /\*\*EMPTY\*\*: the source has no OCF objects/);
+});
+
+void test('goes on with the other books after one that the checks before the ledger cannot take', async () => {
+  const safeParse = (): never => {
+    throw new RangeError('Maximum call stack size exceeded');
+  };
+  const sdk = { replication: { getOcfSchema: () => ({ safeParse }) } } as unknown as Sdk;
+  const result = await replay(bookOf('a', 1), 'a', sdk, {} as Parameters<typeof replay>[3]);
+  assert.equal(result.error, 'Maximum call stack size exceeded');
+});
+
 void test('says what the database view leaves out, or that it could not be counted', () => {
   const render = (syncOff?: ReportContext['syncOff']) =>
     renderPublicReport(buildPublicReport([], contextOf([], { syncOff })));
@@ -344,9 +398,9 @@ void test('warns of each all-zero UUID the SDK drops, and of none it keeps or re
   const objects = [{ data }, { data: { ...data, bad: true } }, { data: { id: 'h', plan_id: 'p' } }];
   const ref = { objectType: 'GRANT', objectId: 'g' };
   assert.deepEqual(findDroppedReferences(objects, replication), [
-    { rule: 'plan_id: all-zero UUID dropped', objects: [ref] },
-    { rule: 'triggers[].to: all-zero UUID dropped', objects: [ref] },
-    { rule: 'triggers[].to: all-zero UUID dropped', objects: [ref] },
+    { rule: 'all-zero UUID dropped', field: 'plan_id', objects: [ref] },
+    { rule: 'all-zero UUID dropped', field: 'triggers[].to', objects: [ref] },
+    { rule: 'all-zero UUID dropped', field: 'triggers[].to', objects: [ref] },
   ]);
 });
 
@@ -381,10 +435,12 @@ void test('reports an object filed under another type, and every issue of the sc
     { path: [], code: 'unrecognized_keys', message: 'three' },
   ];
   const replication = { getOcfSchema: () => ({ safeParse: () => ({ success: false, error: { issues } }) }) };
-  assert.deepEqual(
-    findSchemaRefusals([{ data }], replication as unknown as Sdk['replication']).map(({ rule }) => rule),
-    ['vestings[].amount: invalid_type', '/: unrecognized_keys']
-  );
+  const objects = [{ objectType: 'STOCK_CLASS', objectId: 'a' }];
+  const message = 'vestings.0.amount: one; vestings.7.amount: two';
+  assert.deepEqual(findSchemaRefusals([{ data }], replication as unknown as Sdk['replication']), [
+    { stage: 'schema', rule: 'invalid_type', field: 'vestings[].amount', message, objects },
+    { stage: 'schema', rule: 'unrecognized_keys', field: '/', message: '/: three', objects },
+  ]);
 });
 
 void test('connects to the database only over verified TLS', () => {
@@ -392,6 +448,10 @@ void test('connects to the database only over verified TLS', () => {
   assert.deepEqual(config.ssl, { rejectUnauthorized: true, ca: 'line\nline' });
   assert.equal(config.connectionString, 'postgres://reader@db.example/ocf');
   assert.throws(() => buildPoolConfig('postgres://reader@db.example/ocf?sslmode=disable'), /TLS/);
+  assert.throws(
+    () => buildPoolConfig('postgres://reader:Zebulon#1@db.example/ocf'),
+    (error) => !inspect(error).includes('Zebulon')
+  );
   assert.throws(() => resolveDatabaseUrl('dev', { POSTGRES_DB_URL_MAINNET: 'postgres://db' }), /No dev database URL/);
 });
 

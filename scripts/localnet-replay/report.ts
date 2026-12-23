@@ -37,7 +37,7 @@ export interface PublicReport {
   startedAt: string;
   durationMs: number;
   /** `incomplete` when any portal was not replayed to its end, whatever was found in the others */
-  status: 'passed' | 'failed' | 'incomplete';
+  status: 'passed' | 'failed' | 'incomplete' | 'empty';
   stoppedEarly: boolean;
   coverage: { snapshot: Extent; replayed: Extent; unfinished: Extent; notReached: Extent };
   /** What the database view leaves out: `null` when it could not be counted, absent for files */
@@ -75,6 +75,19 @@ export function readContractWords(pattern = 'OpenCapTable-v*/daml/**/*.daml'): S
   return words;
 }
 
+/** The names of the fields of every OCF object and type: those of the contracts' own source. */
+export function readFieldNames(pattern = 'OpenCapTable-v*/daml/**/*.daml'): Set<string> {
+  const sources = globSync(pattern).map((file) => readFileSync(file, 'utf8'));
+  // `type_` and `length_` avoid names that Daml reserves
+  return new Set(sources.flatMap((source) => [...source.matchAll(/\b([a-z]\w*?)_?\s*:\s/g)].map(([, name]) => name)));
+}
+
+/** A field path with every name replaced that is not one of a field: an object can have fields with any name. */
+export function publicPath(path: string, fields: ReadonlySet<string>): string {
+  const names = path.split(/(\[\]|\.)/);
+  return names.map((name) => (['', '[]', '.', '/'].includes(name) || fields.has(name) ? name : '…')).join('');
+}
+
 /** The text of a refusal with everything but the contracts' own words replaced, so that it names a rule and no data. */
 export function ruleOf(message: string, words: ReadonlySet<string>): string {
   const kept = message.split(/\s+/).map((token) => {
@@ -92,6 +105,7 @@ export interface ReportContext {
   source: string;
   startedAt: Date;
   words: ReadonlySet<string>;
+  fields: ReadonlySet<string>;
   isObjectType: (objectType: string) => boolean;
   /** The whole snapshot, whether or not the replay reached it */
   books: readonly SourceBook[];
@@ -145,19 +159,29 @@ export function buildPublicReport(results: readonly BookResult[], context: Repor
     }
     return [...types];
   };
+  const withField = (field: string | undefined, rule: string): string =>
+    field === undefined ? rule : `${publicPath(field, context.fields)}: ${rule}`;
   for (const { portal, refusals, differences, warnings: warned } of results) {
-    for (const { stage, rule, message, objects } of refusals) {
+    for (const { stage, rule, field, message, objects } of refusals) {
       for (const [objectType, ofType] of byType(objects)) {
-        findings.add(portal, { stage, objectType, rule: rule ?? ruleOf(message, context.words) }, ofType);
+        findings.add(
+          portal,
+          { stage, objectType, rule: withField(field, rule ?? ruleOf(message, context.words)) },
+          ofType
+        );
       }
     }
     for (const { kind, entityType, objectId, differences: fields } of differences) {
-      const names = new Set(fields.map((field) => withoutIndices(/^[\w.[\]]*/.exec(field)?.[0] ?? '')));
+      const names = new Set(
+        fields.map((field) => publicPath(withoutIndices(/^[\w.[\]]*/.exec(field)?.[0] ?? ''), context.fields))
+      );
       const group = { stage: 'read back', objectType: entityType, rule: [kind, ...names].join(' ') };
       findings.add(portal, group, [{ objectType: entityType, objectId }]);
     }
-    for (const { rule, objects } of warned) {
-      for (const [objectType, ofType] of byType(objects)) warnings.add(portal, { objectType, rule }, ofType);
+    for (const { rule, field, objects } of warned) {
+      for (const [objectType, ofType] of byType(objects)) {
+        warnings.add(portal, { objectType, rule: withField(field, rule) }, ofType);
+      }
     }
   }
 
@@ -175,13 +199,14 @@ export function buildPublicReport(results: readonly BookResult[], context: Repor
   };
   const failed = results.filter(isFailed);
   const complete = coverage.replayed.portals === coverage.snapshot.portals;
+  const verdict = failed.length > 0 ? 'failed' : 'passed';
   return {
     source: context.source,
     contracts: process.env['GITHUB_SHA'] ?? null,
     sdk: process.env['OCP_REPLAY_SDK_SHA'] ?? null,
     startedAt: context.startedAt.toISOString(),
     durationMs: Date.now() - context.startedAt.getTime(),
-    status: !complete ? 'incomplete' : failed.length > 0 ? 'failed' : 'passed',
+    status: coverage.snapshot.objects === 0 ? 'empty' : complete ? verdict : 'incomplete',
     stoppedEarly: coverage.notReached.portals > 0,
     coverage,
     ...(context.syncOff === undefined ? {} : { syncOff: context.syncOff }),
@@ -214,6 +239,7 @@ const VERDICTS: Record<PublicReport['status'], string> = {
   passed: 'every portal was replayed to the end and nothing was refused or read back otherwise',
   failed: 'every portal was replayed to the end, with the findings below',
   incomplete: 'not every portal was replayed to the end, so the findings below cover only a part of the snapshot',
+  empty: 'the source has no OCF objects, so nothing was tested',
 };
 
 function describeSyncOff(syncOff: SyncOff | null): string {

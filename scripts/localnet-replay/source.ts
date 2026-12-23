@@ -43,6 +43,8 @@ export function resolveDatabaseUrl(database: Database, env: NodeJS.ProcessEnv = 
 
 /** TLS is always on and verified, whatever the URL says. */
 export function buildPoolConfig(connectionString: string, sslCa?: string): PoolConfig {
+  // The error of `new URL` quotes the whole URL, with its password
+  if (!URL.canParse(connectionString)) throw new Error('The database URL is not a valid URL');
   const url = new URL(connectionString);
   const sslMode = url.searchParams.get('sslmode')?.toLowerCase();
   const ssl = url.searchParams.get('ssl')?.toLowerCase();

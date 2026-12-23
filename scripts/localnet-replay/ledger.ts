@@ -101,7 +101,7 @@ export function outcomeOf(error: unknown): NonNullable<WriteOutcome> {
     return rejectionOf(error);
   }
   if (name === 'OcpValidationError') {
-    return { stage: 'sdk', rule: `${withoutIndices(String(fieldPath))}: ${String(code)}`, message: messageOf(error) };
+    return { stage: 'sdk', rule: String(code), field: withoutIndices(String(fieldPath)), message: messageOf(error) };
   }
   throw error;
 }
