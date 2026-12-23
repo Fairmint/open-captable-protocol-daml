@@ -1,4 +1,4 @@
--- Object IDs are unique per OCF object type: one book in which records of many types share the ID "1", through create, edit, delete, recreate, transfer, settlement and a split window.
+-- Object IDs are unique per OCF object type: one book in which records of many types share the ID "1", through create, edit, delete, recreate, transfer, settlement, a split window and the marks of securities events only named.
 module OpenCapTable.TestObjectIds where
 
 import DA.Assert ((===))
@@ -9,7 +9,9 @@ import qualified DA.Set as Set
 import Daml.Script
 
 import Fairmint.OpenCapTable.Apply hiding (applyOperation)
+import Fairmint.OpenCapTable.Book (unwrittenOutputId)
 import Fairmint.OpenCapTable.Holds (SettleBuyer(..), SettleLot(..))
+import Fairmint.OpenCapTable.Ids (IdNamespace(..), claimHash, objectClaimId)
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.References (stockIssuanceKey)
 import Fairmint.OpenCapTable.Restate (RestateOperation(..))
@@ -20,10 +22,13 @@ import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
 import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
 import Fairmint.OpenCapTable.OCF.StockAcceptance (StockAcceptanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockCancellation (StockCancellationOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockConversion (StockConversionOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockPlan (StockPlanOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockReissuance (StockReissuanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..))
 import OpenCapTable.Harness
+import OpenCapTable.StockHelpers (warrantIssuance)
 
 -- =============================================================================
 -- FIXTURES
@@ -230,3 +235,95 @@ test_object_ids_shared_split_settlement = do
   OcfRecordCidStockCancellation cid <- recordCidOfKey env (ObjectKey OcfObjectTypeTxStockCancellation "1")
   Some c <- queryContractId env.transfer_agent cid
   c.ocf_data.quantity === 66.6666666667
+
+-- =============================================================================
+-- MARKS OF NAMED SECURITIES
+-- =============================================================================
+
+marked : Env -> IdNamespace -> Text -> Script Bool
+marked env ns id = any (\(_, s) -> Set.member (claimHash ns id) s.claimed) <$> shardsOf env
+
+-- Settles stock events and their live outputs in one 2:1 split window of CLS-A.
+settledInWindow : Env -> [(ObjectKey, Text, [Text])] -> [(Text, Decimal)] -> Script ()
+settledInWindow env events states = do
+  let sid = "SPLIT-1"
+  _ <- updateOps env
+    ( [ UpdateFreezeClass "CLS-A"
+      , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split sid "CLS-A" 2.0 1.0 splitDate))) ]
+      <> [ UpdateCorrect (SplitUnitsEvent SplitUnitsEventOp with
+             split_id = sid; record; origin_issuance_ids = [origin]; origin_offsets = [0.0]; output_issuance_ids)
+         | (record, origin, output_issuance_ids) <- events ]
+      <> [ UpdateCorrect (SplitUnitsState SplitUnitsStateOp with split_id = sid; security_id; offset)
+         | (security_id, offset) <- states ]
+      <> [UpdateUnfreezeClass "CLS-A"] )
+  pure ()
+
+-- A transfer and a cancellation share an ID. The mark of a balance one of them named and did not write
+-- is its own: the other's written balance settles as its output, and one is deleted without the other's.
+test_object_ids_shared_unwritten_balance_marks : Script ()
+test_object_ids_shared_unwritten_balance_marks = do
+  let transferKey = ObjectKey OcfObjectTypeTxStockTransfer "9"
+      cancellationKey = ObjectKey OcfObjectTypeTxStockCancellation "9"
+      balanceMarks env = mapA (marked env IdNamespaceUnwrittenBalance . objectClaimId) [transferKey, cancellationKey]
+      transferred = ApplyStockTransfer with
+        transfer = StockTransferOcfData with
+          id = "9"; date = later; security_id = "S-A1"; quantity = 600.0
+          resulting_security_ids = ["S-T"]; balance_security_id = Some "S-G"
+          comments = []; consideration_text = None
+        resulting = [issuance "S-T" "SH-B" "CLS-A" 600.0 later]
+        balance = None
+      cancelled quantity balance = ApplyStockCancellation with
+        cancellation = StockCancellationOcfData with
+          id = "9"; date = later; quantity; reason_text = "x"; security_id = "S-A2"
+          comments = []; balance_security_id = Some "S-B"
+        balance
+  -- One marked, one not.
+  env <- standardBook
+  _ <- applyOps env [transferred, cancelled 100.0 (Some (issuance "S-B" "SH-A" "CLS-A" 300.0 later))]
+  balanceMarks env >>= (=== [True, False])
+  settledInWindow env
+    [(transferKey, "ISS-S-A1", ["ISS-S-T"]), (cancellationKey, "ISS-S-A2", ["ISS-S-B"])] [("S-T", 0.0), ("S-B", 100.0)]
+  mapA (fmap (.quantity) . stateOf env) ["S-T", "S-B"] >>= (=== [1200.0, 600.0])
+  -- Both marked.
+  env <- standardBook
+  source <- stateOf env "S-A1"
+  _ <- applyOps env [transferred, cancelled 400.0 None]
+  balanceMarks env >>= (=== [True, True])
+  _ <- restateOps env
+    [ RestateDelete transferKey, RestateSetState (restatementOf source) with seq = Some (source.seq + 1)
+    , RestateEndState "S-T", RestateDelete (stockIssuanceKey "ISS-S-T") ]
+  balanceMarks env >>= (=== [False, True])
+  settledInWindow env [(cancellationKey, "ISS-S-A2", [])] []
+
+-- So with a conversion and a reissuance, and the marks of the results they named and did not write.
+test_object_ids_shared_unwritten_output_marks : Script ()
+test_object_ids_shared_unwritten_output_marks = do
+  let conversionKey = ObjectKey OcfObjectTypeTxStockConversion "9"
+      reissuanceKey = ObjectKey OcfObjectTypeTxStockReissuance "9"
+      outputMarks env sec =
+        mapA (\key -> marked env IdNamespaceUnwrittenOutput (unwrittenOutputId key sec)) [conversionKey, reissuanceKey]
+      converted resulting_security_ids = ApplyStockConversion with
+        conversion = StockConversionOcfData with
+          id = "9"; date = later; quantity_converted = 600.0; security_id = "S-A1"; comments = []
+          resulting_security_ids; balance_security_id = None
+        resulting = [issuance "S-N" "SH-A" "CLS-A" 1000.0 later]
+        balance = None
+      reissued name = ApplyStockReissuance with
+        reissuance = StockReissuanceOcfData with
+          id = "9"; date = later; security_id = "S-A2"; resulting_security_ids = [name]; comments = []
+          reason_text = None; split_transaction_id = None
+        resulting = []
+  -- One lot, which the conversion writes and the reissuance only names.
+  env <- standardBook
+  _ <- applyOps env [converted ["S-N"], reissued "S-N"]
+  outputMarks env "S-N" >>= (=== [False, True])
+  settledInWindow env [(conversionKey, "ISS-S-A1", ["ISS-S-N"]), (reissuanceKey, "ISS-S-A2", [])] [("S-N", 0.0)]
+  (.quantity) <$> stateOf env "S-N" >>= (=== 2000.0)
+  -- One warrant, which both only name.
+  env <- standardBook
+  source <- stateOf env "S-A2"
+  _ <- applyOps env [ApplyRecord (OcfRecordDataWarrantIssuance (warrantIssuance "W-1" "SH-A")), converted ["S-N", "W-1"], reissued "W-1"]
+  outputMarks env "W-1" >>= (=== [True, True])
+  _ <- restateOps env [RestateDelete reissuanceKey, RestateSetState (restatementOf source) with seq = Some (source.seq + 1)]
+  outputMarks env "W-1" >>= (=== [True, False])
+  settledInWindow env [(conversionKey, "ISS-S-A1", ["ISS-S-N"])] [("S-N", 0.0)]
