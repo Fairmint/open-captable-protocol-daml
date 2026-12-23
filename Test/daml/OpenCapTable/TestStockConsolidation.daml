@@ -1,13 +1,18 @@
--- Stock consolidations through ApplyStockConsolidation: up to 50 securities of one class retired into one resulting issuance that holds their sum, with IDs derived from the first input, and the consolidation validator.
+-- Stock consolidations through ApplyStockConsolidation: any number of securities retired into one resulting issuance that holds their sum, with IDs derived from the first input, and the consolidation validator.
 module OpenCapTable.TestStockConsolidation where
 
 import DA.Assert ((===))
 import qualified DA.Date as D
+import DA.List (head, last)
 import Daml.Script
 
 import Fairmint.OpenCapTable.Apply hiding (applyOperation)
 import Fairmint.OpenCapTable.Ids
 import Fairmint.OpenCapTable.OcfRecords
+import Fairmint.OpenCapTable.Restate (RestateOperation(..))
+import Fairmint.OpenCapTable.SplitUnits (SplitUnitsEventOp(..), SplitUnitsStateOp(..))
+import Fairmint.OpenCapTable.Update (UpdateOperation(..))
+import Fairmint.OpenCapTable.OCF.StockAcceptance (StockAcceptanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockCancellation (StockCancellationOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockConsolidation (StockConsolidationOcfData(..), validateStockConsolidationOcfData)
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
@@ -123,13 +128,41 @@ test_stock_consolidation_rules = do
   _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "SSEC-D" "SH-B" "CLS-A" 5.0 issued) with id = "ISS-SSEC-D")]
   applyOpsFails env "no active state for security SSEC-NONE" [consolidate (c with security_ids = ["SSEC-A", "SSEC-NONE"]) r]
   applyOpsFails env "a consolidation needs at least one security" [consolidate (c with security_ids = []) r]
-  applyOpsFails env "a consolidation takes at most 50 securities"
-    [consolidate (c with security_ids = map (\i -> "SSEC-" <> show i) [1 .. 51]) r]
   applyOpsFails env "precedes the issuance of security SSEC-A" [consolidate (c with date = D.date 2021 D.Dec 31) r]
   -- Nothing was retired.
   hasState env "SSEC-A" >>= (=== True)
   hasState env "SSEC-B" >>= (=== True)
   hasState env "SSEC-D" >>= (=== True)
+
+-- OCF sets no maxItems on a consolidation's securities: one of 300 lots is written whole, settles
+-- for a split recorded after it, and shows each of its lots ended.
+test_stock_consolidation_of_many_lots : Script ()
+test_stock_consolidation_of_many_lots = do
+  let n = 300
+      secs = map (\i -> "SSEC-" <> show i) [1 .. n]
+      d = D.date 2025 D.Aug 1
+      c = mkConsolidation "CONS-MANY" d secs "SSEC-ALL"
+      r = result "ISS-ALL" "SSEC-ALL" d (intToDecimal n)
+  env <- consolidationBook (map (\sec -> (sec, 1.0)) secs)
+  applyOpsFails env "within one class must yield the sum of its inputs" [consolidate c (r with quantity = 299.0)]
+  _ <- applyOps env [consolidate c r]
+  expectRecord env (OcfRecordDataStockConsolidation c)
+  (.quantity) <$> stateOf env "SSEC-ALL" >>= (=== 300.0)
+  or <$> mapA (hasState env) [head secs, last secs] >>= (=== False)
+  _ <- updateOps env
+    [ UpdateFreezeClass "CLS-A"
+    , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 2.0 1.0 (D.date 2025 D.Jun 1))))
+    , UpdateCorrect (SplitUnitsEvent SplitUnitsEventOp with
+        split_id = "SPLIT-1"; record_id = "CONS-MANY"; origin_issuance_ids = map ("TX_STOCK_ISS_" <>) secs
+        origin_offsets = map (const 0.0) secs; output_issuance_ids = ["ISS-ALL"])
+    , UpdateCorrect (SplitUnitsState SplitUnitsStateOp with split_id = "SPLIT-1"; security_id = "SSEC-ALL"; offset = 0.0)
+    , UpdateUnfreezeClass "CLS-A"
+    ]
+  (.quantity) <$> stateOf env "SSEC-ALL" >>= (=== 600.0)
+  -- A late acceptance of the last lot finds it ended by the consolidation.
+  _ <- applyRecords env [OcfRecordDataStockAcceptance StockAcceptanceOcfData with
+    id = "ACC-LATE"; date = issued; security_id = last secs; comments = []]
+  hasRecord env "ACC-LATE" >>= (=== True)
 
 -- OCF ties a consolidation's inputs and result to no common holder or class: lots of two holders,
 -- or of two classes (whose quantities are the writer's arithmetic), consolidate into one result.
@@ -172,3 +205,4 @@ test_stock_consolidation_validator = do
   expectFalse "an empty security ID" (ok c with security_ids = ["SSEC-A", ""])
   expectFalse "a repeated security ID" (ok c with security_ids = ["SSEC-A", "SSEC-B", "SSEC-A"])
   expectFalse "no securities" (ok c with security_ids = [])
+  expectFalse "a repeated security" (ok c with security_ids = ["SSEC-A", "SSEC-A"])
