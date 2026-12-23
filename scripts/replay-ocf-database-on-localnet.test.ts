@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
 import {
+  findBookRefusals,
+  findDroppedReferences,
   findMappingRefusals,
   findSchemaRefusals,
   writeUpdates,
   type Findings,
+  type Refusal,
   type WriteOutcome,
 } from './localnet-replay/book';
 import { outcomeOf } from './localnet-replay/ledger';
@@ -18,12 +21,33 @@ import {
   renderPublicReport,
   ruleOf,
   type BookResult,
+  type ReportContext,
 } from './localnet-replay/report';
 import type { Sdk, UpdateOperation } from './localnet-replay/sdk';
-import { buildPoolConfig, groupByPortal, readBooks, resolveDatabaseUrl } from './localnet-replay/source';
-import { parseReplayOptions } from './replay-ocf-database-on-localnet';
+import {
+  buildPoolConfig,
+  groupByPortal,
+  readBooks,
+  readSnapshot,
+  resolveDatabaseUrl,
+  type SourceBook,
+} from './localnet-replay/source';
+import { describeSource, parseReplayOptions } from './replay-ocf-database-on-localnet';
 
 const words = readContractWords();
+
+function bookOf(name: string, objects: number): SourceBook {
+  return { name, objects: Array.from({ length: objects }, () => ({ data: {} })) };
+}
+
+function resultOf({ name, objects }: SourceBook, found: Partial<BookResult> = {}): BookResult {
+  const nothing = { refusals: [], dependants: [], differences: [], warnings: [] };
+  return { portal: name, objects: objects.length, durationMs: 1, ...nothing, ...found };
+}
+
+function contextOf(books: readonly SourceBook[], context: Partial<ReportContext> = {}): ReportContext {
+  return { source: 'files', startedAt: new Date(), words, isObjectType: () => true, books, ...context };
+}
 
 function create(id: string, fields: Record<string, unknown> = {}): UpdateOperation {
   return { kind: 'create', data: { object_type: 'STOCK_CLASS', id, ...fields } };
@@ -174,7 +198,7 @@ void test('publishes no portal, object, name or value', () => {
   const secret = 'Zebulon';
   const result: BookResult = {
     portal: `${secret}-portal`,
-    objects: 987654,
+    objects: 1,
     durationMs: 1,
     refusals: [
       {
@@ -200,36 +224,143 @@ void test('publishes no portal, object, name or value', () => {
     differences: [
       { kind: 'changed', entityType: 'stockPlan', objectId: secret, differences: [`names[0].x: "${secret}" !== "b"`] },
     ],
-    warnings: { vestings_rounding: 2 },
+    warnings: [{ rule: 'vestings_rounding', objects: [{ objectType: secret, objectId: secret }] }],
     error: secret,
   };
-  const report = buildPublicReport([result, { ...result, portal: 'other' }], {
-    source: 'files',
-    startedAt: new Date(),
-    words,
-    isObjectType: (type) => type === 'STOCK_PLAN',
-    aborted: false,
-  });
+  const report = buildPublicReport(
+    [result, { ...result, portal: 'other' }],
+    contextOf([bookOf(result.portal, 1), bookOf('other', 1)], { isObjectType: (type) => type === 'STOCK_PLAN' })
+  );
   const published = JSON.stringify(report) + renderPublicReport(report);
-  assert.doesNotMatch(published, /Zebulon|987654/);
+  assert.doesNotMatch(published, /Zebulon/);
   assert.deepEqual(report.findings, [
     {
       stage: 'contract',
       objectType: 'STOCK_PLAN',
       rule: 'Stock plan … stock class not found: …',
       objects: 2,
+      violations: 2,
       portals: 2,
     },
-    { stage: 'read back', objectType: 'stockPlan', rule: 'changed names[].x', objects: 2, portals: 2 },
-    { stage: 'schema', objectType: '-', rule: '/: invalid_type', objects: 2, portals: 2 },
+    { stage: 'read back', objectType: 'stockPlan', rule: 'changed names[].x', objects: 2, violations: 2, portals: 2 },
+    { stage: 'schema', objectType: '-', rule: '/: invalid_type', objects: 2, violations: 2, portals: 2 },
   ]);
-  assert.equal(report.status, 'failed');
+  assert.deepEqual(report.warnings, [
+    { objectType: '-', rule: 'vestings_rounding', objects: 2, violations: 2, portals: 2 },
+  ]);
 });
 
-void test('fails a replay that stopped before its last book', () => {
-  const context = { source: 'files', startedAt: new Date(), words, isObjectType: () => true };
-  assert.equal(buildPublicReport([], { ...context, aborted: true }).status, 'failed');
-  assert.equal(buildPublicReport([], { ...context, aborted: false }).status, 'passed');
+void test('counts the objects a rule concerns once each, next to its violations', () => {
+  const refs = (objectType: string, ...ids: string[]) => ids.map((objectId) => ({ objectType, objectId }));
+  const violation = (rule: string, objects: Refusal['objects']): Refusal => ({
+    stage: 'book',
+    rule,
+    message: '',
+    objects,
+  });
+  const book = bookOf('a', 5);
+  const refusals = [
+    violation('one target of many', [...refs('CONVERTIBLE', 'c1', 'c2', 'c3'), ...refs('WARRANT', 'w1')]),
+    violation('two faults in one', refs('STOCK', 's1')),
+    violation('two faults in one', refs('STOCK', 's1')),
+    violation('no id', []),
+    { ...violation('not found', refs('STOCK', 's1')), stage: 'contract' as const },
+  ];
+  const dependsOn = { objectType: 'STOCK', objectId: 's1' };
+  const dependants = [{ objects: refs('TRANSFER', 't1', 't2'), dependsOn, message: '' }];
+  const warnings = [
+    { rule: 'x: all-zero UUID dropped', objects: refs('STOCK', 's1') },
+    { rule: 'x: all-zero UUID dropped', objects: refs('STOCK', 's2') },
+  ];
+  const report = buildPublicReport([resultOf(book, { refusals, dependants, warnings })], contextOf([book]));
+  assert.deepEqual(
+    report.findings.map((row) => [row.objectType, row.rule, row.objects, row.violations]),
+    [
+      ['CONVERTIBLE', 'one target of many', 3, 1],
+      ['WARRANT', 'one target of many', 1, 1],
+      ['STOCK', 'two faults in one', 1, 2],
+      ['-', 'no id', 0, 1],
+      ['STOCK', 'not found', 1, 1],
+    ]
+  );
+  assert.deepEqual(report.notWritten, { refused: 1, dependants: 2 });
+  assert.deepEqual(
+    report.failedPortals.map(({ refused, dependants: left }) => [refused, left]),
+    [[5, 2]]
+  );
+  const published = renderPublicReport(report);
+  assert.match(published, /\| book \| CONVERTIBLE \| one target of many \| 3 \| 1 \| 1 \|/);
+  assert.match(published, /refused 1 objects, .* 2 more were left out/);
+  assert.match(published, /\| no id \| none named \| 1 \| 1 \|/);
+  assert.match(published, /\| STOCK \| x: all-zero UUID dropped \| 2 \| 2 \| 1 \|/);
+});
+
+void test('says how much of the snapshot was replayed, and never passes or merely fails a part of it', () => {
+  const [a, b, c] = [bookOf('a', 1), bookOf('b', 20), bookOf('c', 300)];
+  const whole = buildPublicReport([resultOf(a), resultOf(b), resultOf(c)], contextOf([a, b, c]));
+  assert.equal(whole.status, 'passed');
+  assert.match(renderPublicReport(whole), /\*\*PASSED\*\*[\s\S]*Stopped early: no[\s\S]*end \| 3 \| 321 \|/);
+
+  const stopped = buildPublicReport([resultOf(a), resultOf(b, { error: 'gone' })], contextOf([a, b, c]));
+  assert.equal(stopped.status, 'incomplete');
+  assert.deepEqual(stopped.coverage, {
+    snapshot: { portals: 3, objects: 321 },
+    replayed: { portals: 1, objects: 1 },
+    unfinished: { portals: 1, objects: 20 },
+    notReached: { portals: 1, objects: 300 },
+  });
+  assert.match(renderPublicReport(stopped), /\*\*INCOMPLETE\*\*[\s\S]*Stopped early: \*\*yes/);
+
+  const unfinished = buildPublicReport([resultOf(a, { error: 'odd' }), resultOf(b)], contextOf([a, b]));
+  assert.deepEqual([unfinished.status, unfinished.stoppedEarly], ['incomplete', false]);
+
+  const refusals: Refusal[] = [{ stage: 'book', rule: 'r', message: '', objects: [] }];
+  assert.equal(buildPublicReport([resultOf(a, { refusals })], contextOf([a])).status, 'failed');
+});
+
+void test('says what the database view leaves out, or that it could not be counted', () => {
+  const render = (syncOff?: ReportContext['syncOff']) =>
+    renderPublicReport(buildPublicReport([], contextOf([], { syncOff })));
+  assert.match(render({ portals: 2, objectsOfPortals: 30, objects: 4 }), /sync is off: 2 portals with 30 .* 4 objects/);
+  assert.match(render(null), /sync is off: not counted/);
+  assert.doesNotMatch(render(), /sync is off/);
+});
+
+void test('warns of each all-zero UUID the SDK drops, and of none it keeps or refuses', () => {
+  const zero = '00000000-0000-0000-0000-000000000000';
+  const replication = {
+    normalizeOcfData: ({ plan_id: _, triggers, ...rest }: Record<string, unknown>) => {
+      if (rest['bad'] === true) throw new Error('bad');
+      return { ...rest, ...(triggers === undefined ? {} : { triggers: [{}, {}] }) };
+    },
+  } as unknown as Sdk['replication'];
+  const data = {
+    object_type: 'GRANT',
+    id: 'g',
+    plan_id: zero,
+    holder_id: zero,
+    triggers: [{ to: zero }, { to: zero }],
+  };
+  const objects = [{ data }, { data: { ...data, bad: true } }, { data: { id: 'h', plan_id: 'p' } }];
+  const ref = { objectType: 'GRANT', objectId: 'g' };
+  assert.deepEqual(findDroppedReferences(objects, replication), [
+    { rule: 'plan_id: all-zero UUID dropped', objects: [ref] },
+    { rule: 'triggers[].to: all-zero UUID dropped', objects: [ref] },
+    { rule: 'triggers[].to: all-zero UUID dropped', objects: [ref] },
+  ]);
+});
+
+void test('keeps every object a violation of the book validator names', () => {
+  const violation = { subject: '', message: '', recordIds: ['a', 'b', 'elsewhere'] };
+  const violations = [
+    { ...violation, rule: 'wrong', severity: 'error' },
+    { ...violation, rule: 'odd', severity: 'warning' },
+  ];
+  const objects = ['a', 'b', 'c'].map((id) => ({ data: { object_type: 'STOCK_CLASS', id } }));
+  const found = findBookRefusals(objects, { validateOcfBook: () => ({ violations }) } as unknown as Sdk);
+  const named = ['a', 'b'].map((objectId) => ({ objectType: 'STOCK_CLASS', objectId }));
+  assert.deepEqual(found.refusals, [{ stage: 'book', rule: 'wrong', message: '', objects: named }]);
+  assert.deepEqual(found.warnings, [{ rule: 'odd', objects: named }]);
 });
 
 void test('reports an object filed under another type, and every issue of the schema', () => {
@@ -262,6 +393,35 @@ void test('connects to the database only over verified TLS', () => {
   assert.equal(config.connectionString, 'postgres://reader@db.example/ocf');
   assert.throws(() => buildPoolConfig('postgres://reader@db.example/ocf?sslmode=disable'), /TLS/);
   assert.throws(() => resolveDatabaseUrl('dev', { POSTGRES_DB_URL_MAINNET: 'postgres://db' }), /No dev database URL/);
+});
+
+/** A database client that answers each statement by the first of these parts it contains. */
+function clientAnswering(answers: Record<string, unknown[] | Error>) {
+  const statements: string[] = [];
+  const query = async (statement: string): Promise<{ rows: unknown[] }> => {
+    statements.push(statement);
+    const answer = Object.entries(answers).find(([part]) => statement.includes(part))?.[1] ?? [];
+    return answer instanceof Error ? Promise.reject(answer) : Promise.resolve({ rows: answer });
+  };
+  return { client: { query } as unknown as Parameters<typeof readSnapshot>[0], statements };
+}
+
+void test('reads a snapshot and counts what its view leaves out, if the role may', async () => {
+  const answers = {
+    'SHOW transaction_read_only': [{ transaction_read_only: 'on' }],
+    'FROM latest_ocf_objects': [{ portal_id: 'a', type: 'ISSUER', subtype: null, ocf_data: { id: '1' } }],
+  };
+  const syncOff = { portals: 1, objectsOfPortals: 2, objects: 3 };
+  const counted = await readSnapshot(clientAnswering({ ...answers, 'FROM ocf_objects': [syncOff] }).client);
+  assert.deepEqual([counted.books.length, counted.syncOff], [1, syncOff]);
+
+  const denied = clientAnswering({ ...answers, 'FROM ocf_objects': new Error('permission denied') });
+  const uncounted = await readSnapshot(denied.client);
+  assert.deepEqual([uncounted.books.length, uncounted.syncOff], [1, null]);
+  assert.equal(denied.statements.slice(-1)[0], 'ROLLBACK TO SAVEPOINT sync_off');
+
+  const writable = clientAnswering({ 'SHOW transaction_read_only': [{ transaction_read_only: 'off' }] });
+  await assert.rejects(readSnapshot(writable.client), /not read-only/);
 });
 
 void test('groups database rows by portal and reads a directory of books', () => {
@@ -297,4 +457,20 @@ void test('takes only the options it knows', () => {
   assert.throws(() => parseReplayOptions(['--portal-id', 'x']), /UUID/);
   assert.throws(() => parseReplayOptions(['--concurrency', '0']), /positive integer/);
   assert.throws(() => parseReplayOptions(['--portal', 'x']));
+  const portal = '11111111-1111-4111-8111-111111111111';
+  assert.equal(describeSource(parseReplayOptions([])), 'dev database (read-only snapshot)');
+  assert.equal(
+    describeSource(parseReplayOptions(['--portal-id', portal])),
+    'only one portal of the dev database (read-only snapshot)'
+  );
+});
+
+void test('installs no package of the workflow with its scripts', () => {
+  const workflow = readFileSync('.github/workflows/replay-ocf-database.yml', 'utf8');
+  const installs = workflow.split('\n').filter((line) => /\bnpm (install|i|ci)\b/.test(line));
+  assert.ok(installs.length > 0);
+  assert.deepEqual(
+    installs.filter((line) => !line.trim().startsWith('#') && !line.includes('--ignore-scripts')),
+    []
+  );
 });

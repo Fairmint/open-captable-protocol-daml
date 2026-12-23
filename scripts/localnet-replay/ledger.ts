@@ -4,6 +4,7 @@ import { readFileSync } from 'fs';
 import path from 'path';
 
 import {
+  WRITING_STAGES,
   messageOf,
   refOf,
   withoutIndices,
@@ -11,7 +12,6 @@ import {
   type Difference,
   type Findings,
   type ObjectRef,
-  type RefusalStage,
   type WriteOutcome,
 } from './book';
 import type { RegisterIndex, ReplicationItem, Sdk, UpdateOperation, WriterSession } from './sdk';
@@ -71,9 +71,6 @@ export async function connect(sdk: Sdk): Promise<ReplayLedger> {
   };
   return { sdk, ledger, ocp, userId, allocateParty, inTurn };
 }
-
-/** Who keeps an object from being written; the other checks only judge it. */
-const WRITING_STAGES: readonly RefusalStage[] = ['sdk', 'contract'];
 
 /** Canton's error categories for a busy ledger and for contention: the same command may go through later. */
 const TRANSIENT_CATEGORIES: unknown[] = [1, 2];

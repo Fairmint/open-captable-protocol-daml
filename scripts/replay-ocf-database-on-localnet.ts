@@ -4,7 +4,13 @@ import { appendFileSync, mkdirSync, writeFileSync } from 'fs';
 import path from 'path';
 import { parseArgs } from 'util';
 
-import { findBookRefusals, findMappingRefusals, findSchemaRefusals, messageOf } from './localnet-replay/book';
+import {
+  findBookRefusals,
+  findDroppedReferences,
+  findMappingRefusals,
+  findSchemaRefusals,
+  messageOf,
+} from './localnet-replay/book';
 import { connect, replayBook, type ReplayLedger } from './localnet-replay/ledger';
 import {
   aliasOf,
@@ -80,12 +86,12 @@ async function replay(book: SourceBook, partyHint: string, sdk: Sdk, ledger: Rep
     refusals: [...findMappingRefusals(objects, sdk), ...findSchemaRefusals(objects, sdk.replication)],
     dependants: [],
     differences: [],
-    warnings: {},
+    warnings: findDroppedReferences(objects, sdk.replication),
   };
   try {
     const { refusals, warnings } = findBookRefusals(objects, sdk);
     result.refusals.push(...refusals);
-    result.warnings = warnings;
+    result.warnings.push(...warnings);
     const source = objects.map(({ data }) => data);
     await replayBook(ledger, partyHint, source, result);
   } catch (error) {
@@ -95,11 +101,18 @@ async function replay(book: SourceBook, partyHint: string, sdk: Sdk, ledger: Rep
   return result;
 }
 
+export function describeSource({ books, database, portalId }: ReplayOptions): string {
+  if (books !== undefined) return 'files';
+  return `${portalId === undefined ? '' : 'only one portal of the '}${database} database (read-only snapshot)`;
+}
+
 async function run(options: ReplayOptions): Promise<boolean> {
   const startedAt = new Date();
   const sdk = loadSdk();
-  const books =
-    options.books === undefined ? await readDatabase(options.database, options.portalId) : readBooks(options.books);
+  const { books, syncOff } =
+    options.books === undefined
+      ? await readDatabase(options.database, options.portalId)
+      : { books: readBooks(options.books), syncOff: undefined };
   if (books.length === 0) throw new Error('The source has no OCF objects');
   const ledger = await connect(sdk);
 
@@ -119,18 +132,19 @@ async function run(options: ReplayOptions): Promise<boolean> {
   await Promise.all(Array.from({ length: options.concurrency }, work));
 
   const report = buildPublicReport(results, {
-    source: options.books === undefined ? `${options.database} database (read-only snapshot)` : 'files',
+    source: describeSource(options),
+    books,
+    syncOff,
     startedAt,
     words: readContractWords(),
     isObjectType: (type) => sdk.mapOcfObjectTypeToEntityType(sdk.replication.normalizeObjectType(type)) !== null,
-    aborted: results.length < books.length,
   });
   mkdirSync(options.reportDir, { recursive: true });
   const markdown = renderPublicReport(report);
   writeFileSync(path.join(options.reportDir, 'summary.json'), `${JSON.stringify(report, null, 2)}\n`);
   writeFileSync(path.join(options.reportDir, 'summary.md'), markdown);
   if (process.env['GITHUB_STEP_SUMMARY']) appendFileSync(process.env['GITHUB_STEP_SUMMARY'], markdown);
-  console.log(`Replayed ${results.length} of ${books.length} books, ${results.filter(isFailed).length} with findings.`);
+  console.log(`Reached ${results.length} of ${books.length} books, ${results.filter(isFailed).length} with findings.`);
   return report.status === 'passed';
 }
 

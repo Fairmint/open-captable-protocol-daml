@@ -111,6 +111,7 @@ export interface ReplicationSdk {
     };
   };
   normalizeObjectType: (objectType: string) => string;
+  normalizeOcfData: (data: unknown) => unknown;
   mapCategorizedTypeToEntityType: (type: string, subtype: string | null) => string | null;
   buildOcfManifest: (index: RegisterIndex) => unknown;
   buildCantonOcfDataMap: (manifest: unknown) => unknown;

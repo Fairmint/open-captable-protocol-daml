@@ -1,38 +1,51 @@
 import { createHmac, randomBytes } from 'crypto';
 import { globSync, readFileSync } from 'fs';
 
-import { withoutIndices, type Findings } from './book';
+import { WRITING_STAGES, withoutIndices, type Findings, type ObjectRef, type Warning } from './book';
+import type { SourceBook, SyncOff } from './source';
 
 /** What the replay of one book found. It names real objects and may quote them. */
 export interface BookResult extends Findings {
   portal: string;
   objects: number;
   durationMs: number;
-  /** How often each rule of the SDK's book validator only warns */
-  warnings: Record<string, number>;
+  warnings: Warning[];
   /** Why the book could not be replayed to its end, which says nothing about its objects */
   error?: string;
 }
 
-interface Finding {
-  stage: string;
+/** How often one rule applies to objects of one type. */
+interface RuleCount {
   objectType: string;
   rule: string;
+  /** Objects of this type that the violations name, each once */
   objects: number;
+  violations: number;
   portals: number;
 }
 
-/** What anyone may read: rules, counts of failures and aliases that hold for one run. */
+interface Extent {
+  portals: number;
+  objects: number;
+}
+
+/** What anyone may read: rules, counts and aliases that hold for one run. */
 export interface PublicReport {
   source: string;
   contracts: string | null;
   sdk: string | null;
   startedAt: string;
   durationMs: number;
-  status: 'passed' | 'failed';
-  findings: Finding[];
-  dependants: number;
-  warnings: Record<string, number>;
+  /** `incomplete` when any portal was not replayed to its end, whatever was found in the others */
+  status: 'passed' | 'failed' | 'incomplete';
+  stoppedEarly: boolean;
+  coverage: { snapshot: Extent; replayed: Extent; unfinished: Extent; notReached: Extent };
+  /** What the database view leaves out: `null` when it could not be counted, absent for files */
+  syncOff?: SyncOff | null;
+  /** Objects the SDK or a contract refused, and objects left out because they name one of those */
+  notWritten: { refused: number; dependants: number };
+  findings: Array<RuleCount & { stage: string }>;
+  warnings: RuleCount[];
   failedPortals: Array<{
     portal: string;
     refused: number;
@@ -80,48 +93,111 @@ export interface ReportContext {
   startedAt: Date;
   words: ReadonlySet<string>;
   isObjectType: (objectType: string) => boolean;
-  /** The replay stopped before it reached every book */
-  aborted: boolean;
+  /** The whole snapshot, whether or not the replay reached it */
+  books: readonly SourceBook[];
+  syncOff?: SyncOff | null | undefined;
+}
+
+/** What tells an object from the others of its portal. One without an ID is only equal to itself. */
+function keyOf(object: ObjectRef): unknown {
+  return object.objectId === '' ? object : object.objectId;
+}
+
+function countObjects(found: ReadonlyArray<{ objects: readonly ObjectRef[] }>): number {
+  return new Set(found.flatMap(({ objects }) => objects.map(keyOf))).size;
+}
+
+/** Counts the violations by group, and the objects and portals they name once each. */
+class Tally<Group extends { objectType: string; rule: string }> {
+  private readonly counts = new Map<string, { group: Group; violations: number; seen: Map<string, Set<unknown>> }>();
+
+  add(portal: string, group: Group, objects: readonly ObjectRef[]): void {
+    const key = JSON.stringify(Object.values(group));
+    const count = this.counts.get(key) ?? { group, violations: 0, seen: new Map() };
+    count.violations += 1;
+    const seen = count.seen.get(portal) ?? new Set();
+    for (const object of objects) seen.add(keyOf(object));
+    count.seen.set(portal, seen);
+    this.counts.set(key, count);
+  }
+
+  rows(): Array<Group & RuleCount> {
+    return [...this.counts.values()]
+      .map(({ group, violations, seen }) => ({
+        ...group,
+        objects: [...seen.values()].reduce((sum, { size }) => sum + size, 0),
+        violations,
+        portals: seen.size,
+      }))
+      .sort((a, b) => b.objects - a.objects);
+  }
 }
 
 export function buildPublicReport(results: readonly BookResult[], context: ReportContext): PublicReport {
-  const findings = new Map<string, Finding & { seenIn: Set<string> }>();
-  const warnings: Record<string, number> = {};
-  const add = (portal: string, stage: string, objectType: string, rule: string): void => {
-    const key = JSON.stringify([stage, objectType, rule]);
-    const finding = findings.get(key) ?? { stage, objectType, rule, objects: 0, portals: 0, seenIn: new Set() };
-    finding.objects += 1;
-    finding.seenIn.add(portal);
-    findings.set(key, finding);
+  const findings = new Tally<{ stage: string; objectType: string; rule: string }>();
+  const warnings = new Tally<{ objectType: string; rule: string }>();
+  /** The objects of a violation by type. One that names no object still counts */
+  const byType = (objects: readonly ObjectRef[]): Array<[string, ObjectRef[]]> => {
+    const types = new Map<string, ObjectRef[]>(objects.length === 0 ? [['-', []]] : []);
+    for (const object of objects) {
+      const objectType = context.isObjectType(object.objectType) ? object.objectType : '-';
+      types.set(objectType, [...(types.get(objectType) ?? []), object]);
+    }
+    return [...types];
   };
   for (const { portal, refusals, differences, warnings: warned } of results) {
     for (const { stage, rule, message, objects } of refusals) {
-      const objectType = objects[0]?.objectType ?? '';
-      add(portal, stage, context.isObjectType(objectType) ? objectType : '-', rule ?? ruleOf(message, context.words));
+      for (const [objectType, ofType] of byType(objects)) {
+        findings.add(portal, { stage, objectType, rule: rule ?? ruleOf(message, context.words) }, ofType);
+      }
     }
-    for (const { kind, entityType, differences: fields } of differences) {
+    for (const { kind, entityType, objectId, differences: fields } of differences) {
       const names = new Set(fields.map((field) => withoutIndices(/^[\w.[\]]*/.exec(field)?.[0] ?? '')));
-      add(portal, 'read back', entityType, [kind, ...names].join(' '));
+      const group = { stage: 'read back', objectType: entityType, rule: [kind, ...names].join(' ') };
+      findings.add(portal, group, [{ objectType: entityType, objectId }]);
     }
-    for (const [rule, count] of Object.entries(warned)) warnings[rule] = (warnings[rule] ?? 0) + count;
+    for (const { rule, objects } of warned) {
+      for (const [objectType, ofType] of byType(objects)) warnings.add(portal, { objectType, rule }, ofType);
+    }
   }
+
+  const extentOf = (found: ReadonlyArray<{ objects: number }>): Extent => ({
+    portals: found.length,
+    objects: found.reduce((sum, { objects }) => sum + objects, 0),
+  });
+  const reached = new Set(results.map(({ portal }) => portal));
+  const sizes = context.books.map(({ name, objects }) => ({ name, objects: objects.length }));
+  const coverage = {
+    snapshot: extentOf(sizes),
+    replayed: extentOf(results.filter(({ error }) => error === undefined)),
+    unfinished: extentOf(results.filter(({ error }) => error !== undefined)),
+    notReached: extentOf(sizes.filter(({ name }) => !reached.has(name))),
+  };
   const failed = results.filter(isFailed);
+  const complete = coverage.replayed.portals === coverage.snapshot.portals;
   return {
     source: context.source,
     contracts: process.env['GITHUB_SHA'] ?? null,
     sdk: process.env['OCP_REPLAY_SDK_SHA'] ?? null,
     startedAt: context.startedAt.toISOString(),
     durationMs: Date.now() - context.startedAt.getTime(),
-    status: failed.length > 0 || context.aborted ? 'failed' : 'passed',
-    findings: [...findings.values()]
-      .map(({ seenIn, ...finding }) => ({ ...finding, portals: seenIn.size }))
-      .sort((a, b) => a.stage.localeCompare(b.stage) || b.objects - a.objects),
-    dependants: failed.reduce((sum, { dependants }) => sum + dependants.length, 0),
-    warnings,
+    status: !complete ? 'incomplete' : failed.length > 0 ? 'failed' : 'passed',
+    stoppedEarly: coverage.notReached.portals > 0,
+    coverage,
+    ...(context.syncOff === undefined ? {} : { syncOff: context.syncOff }),
+    notWritten: {
+      refused: results.reduce(
+        (sum, { refusals }) => sum + countObjects(refusals.filter(({ stage }) => WRITING_STAGES.includes(stage))),
+        0
+      ),
+      dependants: results.reduce((sum, { dependants }) => sum + countObjects(dependants), 0),
+    },
+    findings: findings.rows().sort((a, b) => a.stage.localeCompare(b.stage)),
+    warnings: warnings.rows(),
     failedPortals: failed.map(({ portal, refusals, dependants, differences, error }) => ({
       portal: aliasOf(portal),
-      refused: refusals.length,
-      dependants: dependants.length,
+      refused: countObjects(refusals),
+      dependants: countObjects(dependants),
       differences: differences.length,
       completed: error === undefined,
     })),
@@ -134,34 +210,72 @@ function table(header: string[], rows: Array<Array<string | number>>): string[] 
   return [line(header), line(header.map(() => '---')), ...rows.map(line), ''];
 }
 
+const VERDICTS: Record<PublicReport['status'], string> = {
+  passed: 'every portal was replayed to the end and nothing was refused or read back otherwise',
+  failed: 'every portal was replayed to the end, with the findings below',
+  incomplete: 'not every portal was replayed to the end, so the findings below cover only a part of the snapshot',
+};
+
+function describeSyncOff(syncOff: SyncOff | null): string {
+  const reason = 'Not in the snapshot, because its on-chain sync is off';
+  if (syncOff === null) return `- ${reason}: not counted, the database role could not run that query`;
+  const { portals, objectsOfPortals, objects } = syncOff;
+  return `- ${reason}: ${portals} portals with ${objectsOfPortals} objects, and ${objects} objects of other portals`;
+}
+
 export function renderPublicReport(report: PublicReport): string {
-  const { findings, warnings, failedPortals } = report;
+  const { status, coverage, syncOff, notWritten, findings, warnings, failedPortals } = report;
+  const { snapshot, replayed, unfinished, notReached } = coverage;
   const lines = [
     '# OCF replay on LocalNet',
     '',
-    `- Status: **${report.status.toUpperCase()}**`,
+    `- Status: **${status.toUpperCase()}**: ${VERDICTS[status]}`,
+    `- Stopped early: ${report.stoppedEarly ? '**yes**, after several portals in a row that could not be replayed' : 'no'}`,
     `- Source: ${report.source}`,
+    ...(syncOff === undefined ? [] : [describeSyncOff(syncOff)]),
     `- Contracts: \`${report.contracts ?? 'local'}\`, SDK: \`${report.sdk ?? 'local'}\``,
     `- Duration: ${Math.round(report.durationMs / 1000)}s`,
     '',
+    ...table(
+      ['', 'Portals', 'Objects'],
+      [
+        ['In the snapshot', snapshot.portals, snapshot.objects],
+        ['Replayed to the end', replayed.portals, replayed.objects],
+        ['Begun, but not finished', unfinished.portals, unfinished.objects],
+        ['Not reached', notReached.portals, notReached.objects],
+      ]
+    ),
+    `The SDK or a contract refused ${notWritten.refused} objects, which are not on the ledger. ` +
+      `${notWritten.dependants} more were left out because they name one of those.`,
+    '',
   ];
+  const rowOf = ({ objectType, rule, objects, violations, portals }: RuleCount): Array<string | number> => [
+    objectType,
+    rule,
+    objects === 0 ? 'none named' : objects,
+    violations,
+    portals,
+  ];
+  const header = ['Object type', 'Rule', 'Objects', 'Violations', 'Portals'];
   if (findings.length > 0) {
-    lines.push('## Refused objects by rule', '');
     lines.push(
+      '## Findings by rule',
+      '',
+      'A row counts each object of its type once, however many violations name it. An object can be in several rows. ' +
+        'Only `sdk` and `contract` keep an object off the ledger; one that `mapping`, `schema` or `book` refuses is ' +
+        'still written.',
+      '',
       ...table(
-        ['Refused by', 'Object type', 'Rule', 'Objects', 'Portals'],
-        findings.map(({ stage, objectType, rule, objects, portals }) => [stage, objectType, rule, objects, portals])
+        ['Refused by', ...header],
+        findings.map((finding) => [finding.stage, ...rowOf(finding)])
       )
     );
-    if (report.dependants > 0) {
-      lines.push(`${report.dependants} more operations were left out because they name a refused object.`, '');
-    }
   }
   if (failedPortals.length > 0) {
-    lines.push('## Portals with a finding', '', 'The aliases hold for this run only.', '');
+    lines.push('## Portals with a finding', '', 'Counts of objects. The aliases hold for this run only.', '');
     lines.push(
       ...table(
-        ['Portal', 'Refusals', 'Left out as dependants', 'Read back otherwise', 'Replayed to the end'],
+        ['Portal', 'Refused', 'Left out as dependants', 'Read back otherwise', 'Replayed to the end'],
         failedPortals.map((row) => [
           row.portal,
           row.refused,
@@ -172,13 +286,14 @@ export function renderPublicReport(report: PublicReport): string {
       )
     );
   }
-  if (Object.keys(warnings).length > 0) {
-    lines.push('## Warnings of the SDK book validator', '');
+  if (warnings.length > 0) {
     lines.push(
-      ...table(
-        ['Rule', 'Findings'],
-        Object.entries(warnings).sort((a, b) => b[1] - a[1])
-      )
+      '## Warnings',
+      '',
+      'They do not fail the replay. The SDK takes an all-zero UUID in an optional reference for no reference: it is ' +
+        'neither written nor compared, so it is not among the findings.',
+      '',
+      ...table(header, warnings.map(rowOf))
     );
   }
   return `${lines.join('\n')}\n`;

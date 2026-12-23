@@ -22,13 +22,23 @@ export interface ObjectRef {
  */
 export type RefusalStage = 'mapping' | 'schema' | 'book' | 'sdk' | 'contract';
 
+/** Who keeps an object from being written; the other checks only judge it. */
+export const WRITING_STAGES: readonly RefusalStage[] = ['sdk', 'contract'];
+
 export interface Refusal {
   stage: RefusalStage;
   /** A name without data of the object, or for `contract` nothing: its rule is read off the message */
   rule: string | null;
   /** May quote the object */
   message: string;
-  /** The refused object first, then those only written with it */
+  /** The refused object first, then those only written with it. For `book`, every object the violation names */
+  objects: ObjectRef[];
+}
+
+/** Something to know about objects that refuses none of them. */
+export interface Warning {
+  /** A name without data of the objects */
+  rule: string;
   objects: ObjectRef[];
 }
 
@@ -121,23 +131,52 @@ export function findSchemaRefusals(objects: readonly SourceObject[], { getOcfSch
   });
 }
 
-/** The errors of the SDK's whole-book validator, and how often each rule only warns. */
+const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
+
+function zeroUuidPaths(value: unknown, at = ''): string[] {
+  if (value === ZERO_UUID) return [at];
+  if (Array.isArray(value)) return value.flatMap((item, index) => zeroUuidPaths(item, `${at}[${index}]`));
+  return Object.entries(fieldsOf(value)).flatMap(([key, field]) => zeroUuidPaths(field, at ? `${at}.${key}` : key));
+}
+
+/**
+ * One warning for each all-zero UUID that the SDK takes for no reference. It leaves them out of what it writes and of
+ * both sides of the comparison, so nothing else shows that the ledger does not hold them.
+ */
+export function findDroppedReferences(
+  objects: readonly SourceObject[],
+  { normalizeOcfData }: ReplicationSdk
+): Warning[] {
+  return objects.flatMap(({ data }) => {
+    const paths = zeroUuidPaths(data);
+    if (paths.length === 0) return [];
+    let kept: Set<string>;
+    try {
+      kept = new Set(zeroUuidPaths(normalizeOcfData(data)));
+    } catch {
+      return []; // The SDK does not write this object at all, which is a refusal
+    }
+    const ref = refOf(data);
+    return paths
+      .filter((path) => !kept.has(path))
+      .map((path) => ({ rule: `${withoutIndices(path)}: all-zero UUID dropped`, objects: [ref] }));
+  });
+}
+
+/** The errors and the warnings of the SDK's whole-book validator. */
 export function findBookRefusals(
   objects: readonly SourceObject[],
   sdk: Sdk
-): { refusals: Refusal[]; warnings: Record<string, number> } {
+): { refusals: Refusal[]; warnings: Warning[] } {
   const refsById = new Map<string, ObjectRef>();
   for (const { data } of objects) refsById.set(refOf(data).objectId, refOf(data));
   const refusals: Refusal[] = [];
-  const warnings: Record<string, number> = {};
+  const warnings: Warning[] = [];
   for (const { rule, severity, message, recordIds } of sdk.validateOcfBook(objects.map(({ data }) => data))
     .violations) {
-    if (severity === 'warning') {
-      warnings[rule] = (warnings[rule] ?? 0) + 1;
-    } else {
-      const refs = recordIds.flatMap((id) => refsById.get(id) ?? []);
-      refusals.push({ stage: 'book', rule, message, objects: refs });
-    }
+    const refs = recordIds.flatMap((id) => refsById.get(id) ?? []);
+    if (severity === 'warning') warnings.push({ rule, objects: refs });
+    else refusals.push({ stage: 'book', rule, message, objects: refs });
   }
   return { refusals, warnings };
 }
