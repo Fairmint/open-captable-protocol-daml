@@ -153,6 +153,21 @@ void test('counts an object as a dependant of one that was never planned', async
   assert.equal(dependants.length, 1);
 });
 
+void test('counts a refusal as its own if it quotes only the object itself or a longer ID', async () => {
+  const refuse = (message: string) => async () => Promise.resolve({ stage: 'contract' as const, rule: null, message });
+  const ownRefusals = async (operation: UpdateOperation, message: string, refused: object) =>
+    (await refusedOf([[operation]], refuse(message), [refused])).refusals.length;
+
+  const plan = create('plan', { needs: ['class_1', 'class_12'] });
+  assert.equal(await ownRefusals(plan, 'Stock plan plan stock class not found: class_12', { id: 'class_1' }), 1);
+  assert.equal(await ownRefusals(plan, 'Stock plan plan stock class not found: class_1', { id: 'class_1' }), 0);
+
+  assert.equal(await ownRefusals(create('twice'), 'Stock class twice is bad', { id: 'twice' }), 1);
+  const security = { object_type: 'TX_STOCK_ISSUANCE', id: 'second', security_id: 'twice' };
+  const issuance = { kind: 'record', data: security };
+  assert.equal(await ownRefusals(issuance, 'Security twice is bad', { id: 'first', security_id: 'twice' }), 1);
+});
+
 void test('never takes a frozen class apart', async () => {
   const { write, calls } = ledgerRefusing(['bad']);
   const { refusals } = await refusedOf([[{ kind: 'freezeClass' }, create('split'), create('bad')]], write);
@@ -167,6 +182,7 @@ void test('takes a rejection for a refusal, with the words of the contract, and 
   const cause = Object.assign(new Error('cut short...'), {
     context: {
       code: 'DAML_FAILURE',
+      errorCategory: 9,
       cause:
         'Interpretation error: Error: User failure: UNHANDLED_EXCEPTION/DA.Exception.GeneralError:GeneralError (error category 9): Stock plan p1 stock class not found: c1',
     },
@@ -181,19 +197,25 @@ void test('takes a rejection for a refusal, with the words of the contract, and 
     rule: null,
     message: 'Stock plan p1 stock class not found: c1',
   });
-  const tooLarge = Object.assign(new Error('rejected'), {
-    name: 'OcpContractError',
-    classification: 'definite_rejection',
-    context: { code: 'INVALID_ARGUMENT', cause: 'MaxViewSizeExceeded' },
-  });
-  assert.equal(outcomeOf(tooLarge).rule, 'ledger error INVALID_ARGUMENT');
-
-  const contention = Object.assign(new Error('rejected'), {
-    name: 'OcpContractError',
-    classification: 'definite_rejection',
-    context: { code: 'LOCAL_VERDICT_LOCKED_CONTRACTS', cause: 'locked', errorCategory: 2 },
-  });
-  assert.throws(() => outcomeOf(contention), contention);
+  // Each as the SDK gives it: an answer of the ledger, the status of a completion, an answer of the HTTP server
+  const rejectedWith = (context: object) =>
+    Object.assign(new Error('rejected'), { name: 'OcpContractError', classification: 'definite_rejection', context });
+  for (const [context, rule] of [
+    [{ code: 'MALFORMED_REQUEST', cause: 'Malformed request', errorCategory: 8 }, 'ledger error MALFORMED_REQUEST'],
+    [{ commandId: 'c', statusCode: 3 }, 'ledger error 3'],
+    [{ commandId: 'c', status: 413 }, 'ledger error 413'],
+  ] as const) {
+    assert.equal(outcomeOf(rejectedWith(context)).rule, rule);
+  }
+  for (const context of [
+    { code: 'LOCAL_VERDICT_LOCKED_CONTRACTS', cause: 'locked', errorCategory: 2 },
+    { code: 'NA', cause: 'A security-sensitive error has been received', errorCategory: -1 },
+    { commandId: 'c', statusCode: 10 },
+    { commandId: 'c', status: 404 },
+  ]) {
+    const error = rejectedWith(context);
+    assert.throws(() => outcomeOf(error), error);
+  }
 
   const invalid = { name: 'OcpValidationError', code: 'INVALID_FORMAT', fieldPath: 'vestings.12.amount' };
   const { rule, field } = outcomeOf(Object.assign(new Error('bad'), invalid));
@@ -429,7 +451,10 @@ void test('reads the messages of the contracts off their source', () => {
       <> " to zero"))
     pure (label <> " not found: " <> id)
     x = "Stock plan"
-    y = "Plan " <> id <> " class"`;
+    y = "Plan " <> id <> " class"
+    z = "late " <> d
+
+next what = what <> " is early"`;
   assert.deepEqual(
     messagesIn(source).map((parts) => parts.join('…')),
     [
@@ -437,9 +462,13 @@ void test('reads the messages of the contracts off their source', () => {
       '… not found: …',
       'Stock plan',
       'Plan … class',
+      'late …',
+      '… is early',
       'split … floors … to zero not found: …',
       'Stock plan not found: …',
       'Plan … class not found: …',
+      'late … not found: …',
+      '… is early not found: …',
     ]
   );
 });

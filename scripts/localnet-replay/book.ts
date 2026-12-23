@@ -189,13 +189,26 @@ export function objectsOf(operation: UpdateOperation): Fields[] {
     .filter((value): value is Fields => text(fieldsOf(value)['object_type']) !== '');
 }
 
+/** Whether the text has this ID, and not only as a part of a longer one. */
+function hasId(message: string, id: string): boolean {
+  const isPartOfId = (character: string | undefined): boolean => character !== undefined && /[\w-]/.test(character);
+  for (let at = message.indexOf(id); at !== -1; at = message.indexOf(id, at + 1)) {
+    if (!isPartOfId(message[at - 1]) && !isPartOfId(message[at + id.length])) return true;
+  }
+  return false;
+}
+
 /** The refused object an operation names, if the refusal is about that one missing. */
 function missingObject(operation: UpdateOperation, message: string, refused: readonly Fields[]): ObjectRef | null {
   const named = JSON.stringify(operation);
+  // A contract quotes the IDs of what it refuses too. An earlier refused object with the same ID is not the reason
+  const own = objectsOf(operation).flatMap((data) =>
+    text(data['object_type']).endsWith('_ISSUANCE') ? [data['id'], data['security_id']] : [data['id']]
+  );
   for (const data of refused) {
     for (const id of [data['id'], data['security_id']]) {
-      if (typeof id !== 'string' || id === '') continue;
-      if (message.includes(id) && named.includes(JSON.stringify(id))) return refOf(data);
+      if (typeof id !== 'string' || id === '' || own.includes(id)) continue;
+      if (hasId(message, id) && named.includes(JSON.stringify(id))) return refOf(data);
     }
   }
   return null;

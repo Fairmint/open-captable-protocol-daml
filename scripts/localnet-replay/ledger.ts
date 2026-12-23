@@ -72,8 +72,14 @@ export async function connect(sdk: Sdk): Promise<ReplayLedger> {
   return { sdk, ledger, ocp, userId, allocateParty, inTurn };
 }
 
-/** Canton's error categories for a busy ledger, for contention and for a timeout: none is about the command. */
-const TRANSIENT_CATEGORIES: unknown[] = [1, 2, 3];
+/** Canton's error categories for a fault of the command. Others are a busy ledger, a timeout or a missing right. */
+const COMMAND_CATEGORIES: unknown[] = [8, 9, 10, 11, 12];
+
+/** The same as gRPC codes: all that the SDK passes on of a rejection it learned of from the command's completion. */
+const COMMAND_STATUS_CODES: unknown[] = [3, 5, 6, 9, 11];
+
+/** The answer of an HTTP server to a request over its size limit, which never reaches Canton. */
+const PAYLOAD_TOO_LARGE = 413;
 
 /**
  * The ledger's own words for a rejection, which the message of the error only quotes in part. Null if there are none,
@@ -82,9 +88,13 @@ const TRANSIENT_CATEGORIES: unknown[] = [1, 2, 3];
 function rejectionOf(error: unknown): WriteOutcome {
   let link = error as { context?: Record<string, unknown>; cause?: unknown } | undefined;
   while (link !== undefined) {
-    const { code, cause, errorCategory } = link.context ?? {};
-    if (TRANSIENT_CATEGORIES.includes(errorCategory)) throw error;
+    const { code, cause, errorCategory, status, statusCode } = link.context ?? {};
+    if (statusCode !== undefined || status === PAYLOAD_TOO_LARGE) {
+      if (statusCode !== undefined && !COMMAND_STATUS_CODES.includes(statusCode)) throw error;
+      return { stage: 'contract', rule: `ledger error ${String(statusCode ?? status)}`, message: messageOf(error) };
+    }
     if (typeof cause === 'string') {
+      if (!COMMAND_CATEGORIES.includes(errorCategory)) throw error;
       const refusal = /User failure: \S+ \(error category \d+\): ([\s\S]*)$/.exec(cause);
       if (refusal) return { stage: 'contract', rule: null, message: refusal[1] };
       return { stage: 'contract', rule: `ledger error ${String(code)}`, message: cause };
@@ -98,7 +108,8 @@ function rejectionOf(error: unknown): WriteOutcome {
 export function outcomeOf(error: unknown): NonNullable<WriteOutcome> {
   const { name, code, classification, fieldPath } = error as Record<string, unknown>;
   if (name === 'OcpContractError' && classification === 'definite_rejection') {
-    return rejectionOf(error) ?? { stage: 'contract', rule: 'ledger error', message: messageOf(error) };
+    const outcome = rejectionOf(error);
+    if (outcome !== null) return outcome;
   }
   if (name === 'OcpValidationError') {
     return { stage: 'sdk', rule: String(code), field: withoutIndices(String(fieldPath)), message: messageOf(error) };

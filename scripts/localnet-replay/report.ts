@@ -87,7 +87,8 @@ export function messagesIn(source: string): ContractMessage[] {
       parts[parts.length - 1] += piece.slice(1, -1);
     } else if (parts.length > 0 && /^\s*<>\s*$/.test(piece)) {
       // The next string continues this part
-    } else if (parts.length > 0 && /^\s*<>[\s\S]*<>\s*$/.test(piece) && isBalanced(piece)) {
+    } else if (parts.length > 0 && /^\s*<>[\s\S]*<>\s*$/.test(piece) && isBalanced(piece) && !/\n\S/.test(piece)) {
+      // A line without indentation would start another definition
       parts.push('');
     } else {
       if (/^\s*<>/.test(piece)) parts.push('');
