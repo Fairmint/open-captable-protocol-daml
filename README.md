@@ -70,13 +70,14 @@ a trade wrote, whose issuance is never edited. The register does not compare ves
 
 A stock event is deleted whole, in one restatement: each lot it consumed is recreated or its
 issuance deleted, and the lots it wrote go too, unless every lot it consumed goes and no event
-deleted with it wrote one. To collapse a chain of events onto its last lot, delete it from its
-start, one event an update. A stock issuance whose lot a record consumed is deleted only with that
-record. So an event that wrote an issuance under a register-chosen ID is never deleted, and one
-whose output has hold history is not deleted while its source comes back; correct them with new
-records. Delete a lot's accelerations with its issuance: the register cannot see one left behind,
-which is on no lot. It can still be deleted later, with the shard covering the security's
-`retired_output` mark or its released ID.
+deleted with it wrote one, or a conversion or reissuance that stays results in the lot too (give it,
+with the shard covering its `unwritten_output` mark). To collapse a chain of events onto its last
+lot, delete it from its start, one event an update. A stock issuance whose lot a record consumed is
+deleted only with that record. So an event that wrote an issuance under a register-chosen ID is
+never deleted, and one whose output has hold history and no other event is not deleted while its
+source comes back; correct them with new records. Delete a lot's accelerations with its issuance:
+the register cannot see one left behind, which is on no lot. It can still be deleted later, with the
+shard covering the security's `retired_output` mark or its released ID.
 
 To write an event again under the same security IDs after its lot moved on, recreate that lot with
 `derived_ids` False, end it and delete its issuance, all in the restatement that deletes the record
@@ -94,7 +95,16 @@ checks that:
 - an output moved across a split was brought into the new units;
 - after an update that deletes an event, the class's live lots total what the corrected records
   give: a lot kept in one correction may come back at its source in a later one, and the register
-  cannot link the two.
+  cannot link the two;
+- the quantity of a lot several events result in is corrected in the update that deletes one of
+  them: the register does not know how much of it came from each.
+
+Several conversions or reissuances may result in one stock lot. One of them writes it, whole, and
+the others name it. A split window that finds their sources in different units (one stated, one
+scaled) has no single way to settle that lot, and the register does not see it: the SDK checks for
+it before the first settlement, and for one event whose source and named lot are in different units.
+Transfers do not share a lot: OCF issues each transferee's shares anew, and the lots a transfer
+writes hold exactly its quantity.
 
 A split may take any date OCF allows: backdated, in the future, on another split's date or before
 it. Recording one on its frozen class opens a split window, closed by `UpdateUnfreezeClass`. While
@@ -107,13 +117,15 @@ class when the event is a consolidation, as its settlement or its lineage root's
 written under a writer-chosen issuance ID carries a `written_output` mark while its event stays, so
 deleting that issuance needs the event among the inputs, and its security ID then stays claimed for
 good (`retired_output`), so no other record writes the security for the event's settlement to scale;
-a balance a whole event only named, shown by its `unwritten_balance` mark, is no lot of the event
-even when another issuance holds that security ID, unless the event also names it as a resulting
-security), so the records and states written before the split and dated on or after it are a closed
-set. The exceptions are a valuation (restated by hand if its price was pre-split, below) and
-acceptances and vesting starts and events, which carry no quantity: they may be corrected in the
-window, and written there on a lot that has ended or on a grant or warrant. On a live lot of C they
-change its state, which the freeze refuses until the unfreeze. The `SplitUnits*` corrections of
+a balance a whole event only named, shown by its `unwritten_balance` mark, unless the event also
+wrote it as a resulting security, and a security a conversion or reissuance named as a result and
+did not write (another instrument's, or a stock lot another event wrote), shown by its
+`unwritten_output` mark, are no lots of the event even when another issuance holds that security
+ID), so the records and states written before the split and dated on or after it are a closed set.
+The exceptions are a valuation (restated by hand if its price was pre-split, below) and acceptances
+and vesting starts and events, which carry no quantity: they may be corrected in the window, and
+written there on a lot that has ended or on a grant or warrant. On a live lot of C they change its
+state, which the freeze refuses until the unfreeze. The `SplitUnits*` corrections of
 `CapTable_Update` settle each of them once, under its own ID, by the register's arithmetic
 (`SplitUnits.daml`). The register cannot list records, so the writer (the SDK) checks the set is
 complete before it unfreezes.
@@ -127,8 +139,8 @@ complete before it unfreezes.
    issuance of C, or an event or acceleration on a lot of C). As it cannot tell the class of a
    security whose issuance is not in the write, it also refuses any record ahead of it on one, such
    as an acceleration on a lot created later in the update, or a correction of an event whose
-   output's issuance a correction deleted (a balance a whole event named but did not write, shown by
-   its mark, is no lot of the event). Otherwise write the freeze and the split first, the
+   output's issuance a correction deleted (a balance or a result an event named but did not write,
+   shown by its mark, is no lot of the event). Otherwise write the freeze and the split first, the
    settlements in later writes, and the unfreeze last. Each split takes its own window: while one is
    open the register refuses another split of C, so record consecutive splits in separate freeze and
    unfreeze cycles. Once a window has settled anything, put the next freeze of C in a later update:
@@ -160,12 +172,14 @@ complete before it unfreezes.
      other than 0 under a ratio that is not a whole number (an acceleration only when the issuance
      is stated and names tranches or vesting terms): S applies to the record, or to the result, on
      its own, so it would no longer read in its source's units. The register refuses the issuance's
-     settlement for each but an acceleration, by the inputs step 3 asks for. They do not date an
-     acceleration, which takes no shares, so it is refused only when it is among the inputs, and the
-     check for one left out is the SDK's: it would read in other units than its lot, though no share
-     count would change. A retraction, an acceptance, a vesting start or event, and a consolidation
-     or reissuance with no result in C carry no quantity of C, so they do not stop the settlement,
-     whatever their date;
+     settlement for each but an acceleration and a reissuance into a stock lot it only named (a
+     primary issuance or another event's), by the inputs step 3 asks for: the check for that
+     reissuance is the SDK's, or the lot would take S on shares already stated after it. Those
+     inputs do not date an acceleration, which takes no shares, so it is refused only when it is
+     among the inputs, and the check for one left out is the SDK's: it would read in other units
+     than its lot, though no share count would change. A retraction, an acceptance, a vesting start
+     or event, and a consolidation or reissuance with no result in C carry no quantity of C, so they
+     do not stop the settlement, whatever their date;
    - a positive quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div_at`
      vectors); vesting tranches that all floor to zero do not abort, and the lot then vests nothing;
    - a scaled issuance whose tranches total 10^28 shares or more once scaled, beyond a Decimal
@@ -180,16 +194,19 @@ complete before it unfreezes.
      zero, either ratio is 1:1, or both ratios are the same number (two 2:1 splits divide alike in
      either order). The remedy differs: withdraw S and record it dated on or after that split, or
      rebuild the book in date order;
-   - an event with a named output (resulting or balance security) that has no stock issuance, such
-     as one a correction deleted after the event was written (outside any window of a class the
-     event carries a quantity of; the `written_output` mark refuses it inside one): the
-     `unwritten_balance` mark is set only when the event is written, so its settlement still takes
-     that security as an output. Such a deletion keeps the output's security ID claimed for good and
+   - an event with an output it wrote (a resulting or balance security with no `unwritten_output` or
+     `unwritten_balance` mark for the event) that has no issuance, such as one a correction deleted
+     after the event was written (outside any window of a class the event carries a quantity of; the
+     `written_output` mark refuses it inside one). A security the event only named carries that mark
+     and stops nothing, whether or not its issuance exists. The `unwritten_balance` and
+     `unwritten_output` marks are set only when the event is written, so its settlement still takes
+     an output deleted since. Such a deletion keeps the output's security ID claimed for good and
      marks it `retired_output`, so no other record writes that security and is scaled as the event's
      output. Once C is unfrozen, the event is corrected with the shard covering that mark in place
-     of the issuance; the deletion itself needs the shards covering both marks. Such an output that
-     a record consumed keeps its issuance while that record stays; deleted with the record, the
-     output is retired the same way;
+     of the issuance; the deletion itself needs the shards covering both marks, and for a
+     conversion's or reissuance's output the shard covering the event's `unwritten_output` mark for
+     it. Such an output that a record consumed keeps its issuance while that record stays; deleted
+     with the record, the output is retired the same way;
    - an event whose settlement would exceed the synchronizer's request size (10 MB by default). It
      reads every source's and output's issuance and, for each dated on or after Ds, up to three ID
      shards, so in a large book it can be over ten times the size of the event itself: about 2.5 KB
@@ -237,14 +254,24 @@ complete before it unfreezes.
       class (`written_by` names that event, with the `seq` of its first source's state when it ran,
       from which the register rederives a derived ID). The register refuses a root without
       `written_by` that an event among the inputs wrote, a balance only when the shard covering the
-      event's `unwritten_balance` mark is given too. With `written_by`, give that shard whenever the
-      event names a balance;
+      event's `unwritten_balance` mark is given too; a conversion or reissuance that only named the
+      security is passed over when the shard covering its `unwritten_output` mark for it is given.
+      With `written_by`, give the first shard whenever the event names a balance, and the second for
+      each resulting security of a conversion or reissuance;
    2. events: `SplitUnitsEvent` in creation order, so each output is settled before it is used as an
       origin. An event dated before Ds stays as written; give it when it has an output in C dated on
       or after Ds, which is scaled. A whole event may name a balance security it did not write; the
       register marked it when written (`unwritten_balance`, keyed by the event's object ID), its
-      settlement leaves that security out, and an existing one settles on its own as a root. Give
-      the shard covering the mark of every event that names a balance;
+      settlement leaves that security out, and an existing one settles on its own as a root. A
+      conversion or reissuance may also name a result it did not write: another instrument's
+      security, which no split of C reaches, or a stock lot that another event wrote, which settles
+      with that event. The register marked it (`unwritten_output`, keyed by the event's object ID
+      and the security ID): leave it out of the outputs, whatever issuance holds that ID now. OCF
+      also lets a conversion or reissuance repeat a resulting security: it is one output, listed
+      once, at its first place. A written balance named as a result too, a transfer's included, is
+      listed once, as the balance. Give the shard covering the `unwritten_balance` mark of every
+      event that names a balance, and the `unwritten_output` mark of each resulting security of a
+      conversion or reissuance;
    3. closed settlement holds: `SplitUnitsHold`;
    4. live states: `SplitUnitsState`, which settles their open holds dated on or after Ds with them
       and leaves one dated before Ds void. It names the split the state is missing: the latest
@@ -258,8 +285,9 @@ complete before it unfreezes.
    whole number, needs its lot's fate among the inputs, whether a root or an event's output: its
    active state, or the record that consumed it. If that record is a consolidation or reissuance
    dated before Ds, give each resulting security's issuance too, or the shard covering its retired
-   output mark. Without one the settlement aborts, since an event dated before Ds and left out would
-   let the lot's shares double unseen. A state or record the window already settled serves as well.
+   output mark or, for one the event only named, its unwritten output mark. Without one the
+   settlement aborts, since an event dated before Ds and left out would let the lot's shares double
+   unseen. A state or record the window already settled serves as well.
 
    The offsets these take are the ones the register marked when it scaled the origin issuance
    (`split_offset`; 0 for an origin dated before Ds or stated). Offsets are kept modulo S's ratio
@@ -300,10 +328,11 @@ check, not the register's. Refuse to unfreeze unless all four lists are empty:
   before Ds is in, never as a stated root: it is `split_scaled` with a `split_offset` mark at the
   output's offset in the event's partition. That offset is the source's offset plus the legs of C
   before it for a transfer's, a reissuance's or a one-source consolidation's legs (a reissuance's
-  legs in another class count for nothing), 0 for legs that stand on their own, and the source's
-  offset plus the quantity taken for a balance: for a transfer's, its legs' current total, since a
-  transfer dated before an earlier split keeps its quantity in the old units while that split scaled
-  its legs. Every sum is taken modulo S's ratio denominator, as the register marks it.
+  legs in another class or instrument count for nothing), 0 for legs that stand on their own, and
+  the source's offset plus the quantity taken for a balance: for a transfer's, its legs' current
+  total, since a transfer dated before an earlier split keeps its quantity in the old units while
+  that split scaled its legs. Every sum is taken modulo S's ratio denominator, as the register marks
+  it.
 
 - **Unrestated valuations.** The `VALUATION` records of C with `effective_date` on or after Ds that
   existed before S's record, keyed by object ID whenever their current contract was created (an edit

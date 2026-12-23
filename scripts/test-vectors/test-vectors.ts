@@ -123,6 +123,7 @@ const NAMESPACES: Record<string, string> = {
   unwritten_balance: 'IdNamespaceUnwrittenBalance',
   written_output: 'IdNamespaceWrittenOutput',
   retired_output: 'IdNamespaceRetiredOutput',
+  unwritten_output: 'IdNamespaceUnwrittenOutput',
 };
 
 /** Per field: its UTF-8 byte length in decimal, ":", then the field. */

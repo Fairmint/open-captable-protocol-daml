@@ -50,11 +50,16 @@ module Fairmint.OpenCapTable.Book
   , hasSplitOffset
   , markUnwrittenBalance
   , hasUnwrittenBalance
-  , coveredUnwrittenBalance
   , releaseUnwrittenBalance
   , markWrittenOutput
   , hasWrittenOutput
   , releaseWrittenOutput
+  , markUnwrittenOutput
+  , hasUnwrittenOutput
+  , releaseUnwrittenOutput
+  , unwrittenOutputId
+  , coveredUnwrittenOutput
+  , coveredNamedOnly
   , markRetiredOutput
   , coveredRetiredOutput
   , holdHistoryEndId
@@ -76,7 +81,7 @@ import qualified DA.Set as Set
 import qualified DA.Text as T
 import Fairmint.OpenCapTable.Ids
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.References (Requirement, consumedSecurities, issuanceSecurityId, outputSecurities, securitiesOn)
+import Fairmint.OpenCapTable.References (Requirement, anyInstrumentResults, consumedSecurities, issuanceSecurityId, namedBalanceOf, outputSecurities, resultingSecurities, securitiesOn)
 import Fairmint.OpenCapTable.State
 import Fairmint.OpenCapTable.Types.Core (Context(..))
 
@@ -129,6 +134,12 @@ data BookInputs = BookInputs
     --   of an event without its named balance's issuance among the inputs gives it to show the
     --   balance was not written. A lineage root without `written_by` reads it when given, to
     --   refuse a balance the event did write, and needs none;
+    -- * the unwritten output mark (`markUnwrittenOutput`) of each resulting security a stock
+    --   conversion or reissuance names and does not write, and of every resulting security of one
+    --   that a split unit settlement reads (`SplitUnitsEvent`, `written_by`), that a restatement
+    --   deletes, or that wrote a security whose stock issuance a restatement deletes; a correction
+    --   gives it in place of the issuance of a security such an event only named. A lineage root
+    --   without `written_by` reads it when given;
     -- * the written output mark (`markWrittenOutput`) of each security a stock event writes under a
     --   writer-chosen issuance ID, of each security whose stock issuance a restatement deletes, and
     --   of each security a stock event a restatement deletes names as its output;
@@ -431,8 +442,8 @@ recordsOn = indexedRecords (.records_on)
 consumersOf : Text -> Book -> [RecordEntry]
 consumersOf sec b = filter (not . null . consumedSecurities . (.ocf_data)) (map snd (recordsOn sec b))
 
--- | The stock events in the working set that name a security as an output, by object ID: a whole event
--- may name a balance it did not write (`markUnwrittenBalance`).
+-- | The stock events in the working set that name a security as an output, by object ID, whether or
+-- not they wrote it (`coveredNamedOnly`).
 recordsNaming : Text -> Book -> [(Text, RecordEntry)]
 recordsNaming = indexedRecords (.records_naming)
 
@@ -585,22 +596,10 @@ hasUnwrittenBalance : Text -> Book -> Update Bool
 hasUnwrittenBalance eventId =
   hasKey IdNamespaceUnwrittenBalance ("the unwritten balance mark of record " <> eventId) eventId
 
--- | `hasUnwrittenBalance` when a shard in the write covers the mark, else None.
-coveredUnwrittenBalance : Text -> Book -> Optional Bool
-coveredUnwrittenBalance eventId b =
-  let hash = claimHash IdNamespaceUnwrittenBalance eventId
-      bits = hashBitList hash
-  in fmap (\(_, slot) -> Set.member hash slot.claimed) (coveringFrom (T.implode (take 8 bits)) (drop 8 bits) b.shards)
-
 -- | Releases the mark of a deleted event, if it has one, so a new record under its ID starts clean.
 releaseUnwrittenBalance : Text -> Book -> Update Book
-releaseUnwrittenBalance eventId b = do
-  let hash = claimHash IdNamespaceUnwrittenBalance eventId
-  (prefix, slot) <- coveringShard (hashBitList hash) ("the unwritten balance mark of record " <> eventId) b
-  if not (Set.member hash slot.claimed) then pure b else do
-    b1 <- archiveShardOriginal slot b
-    pure b1 with
-      shards = Map.insert prefix (ShardSlot with original = None; claimed = Set.delete hash slot.claimed) b1.shards
+releaseUnwrittenBalance eventId =
+  releaseKey IdNamespaceUnwrittenBalance ("the unwritten balance mark of record " <> eventId) eventId
 
 -- | Marks a security a stock event wrote under a writer-chosen issuance ID, which a restatement may
 -- delete (a derived one it never does). The event's split unit settlement reads every output's
@@ -622,13 +621,52 @@ hasWrittenOutput = hasSecurityMark IdNamespaceWrittenOutput "written output"
 
 -- | Releases the written output mark of a security a deleted event wrote, if it has one.
 releaseWrittenOutput : Text -> Book -> Update Book
-releaseWrittenOutput sec b = do
-  let hash = claimHash IdNamespaceWrittenOutput sec
-  (prefix, slot) <- coveringShard (hashBitList hash) ("the written output mark of security " <> sec) b
-  if not (Set.member hash slot.claimed) then pure b else do
-    b1 <- archiveShardOriginal slot b
-    pure b1 with
-      shards = Map.insert prefix (ShardSlot with original = None; claimed = Set.delete hash slot.claimed) b1.shards
+releaseWrittenOutput sec =
+  releaseKey IdNamespaceWrittenOutput ("the written output mark of security " <> sec) sec
+
+-- | Marks a resulting security a stock conversion or reissuance names and does not write: another
+-- instrument's, or a stock lot another event writes. A correction may delete that instrument's issuance
+-- and free its security ID while the event still names it, and another record may then write a stock
+-- lot under the ID. The mark is how the event's deletion and split unit settlement tell that a lot is
+-- not its output.
+markUnwrittenOutput : Text -> Text -> Book -> Update Book
+markUnwrittenOutput eventId sec =
+  markKey IdNamespaceUnwrittenOutput (unwrittenOutputMark eventId sec) (unwrittenOutputId eventId sec)
+
+-- | Whether a stock conversion or reissuance named a resulting security it did not write
+-- (`markUnwrittenOutput`).
+hasUnwrittenOutput : Text -> Text -> Book -> Update Bool
+hasUnwrittenOutput eventId sec =
+  hasKey IdNamespaceUnwrittenOutput (unwrittenOutputMark eventId sec) (unwrittenOutputId eventId sec)
+
+-- | Releases the mark of a deleted event, if it has one, so a new record under its ID starts clean.
+releaseUnwrittenOutput : Text -> Text -> Book -> Update Book
+releaseUnwrittenOutput eventId sec =
+  releaseKey IdNamespaceUnwrittenOutput (unwrittenOutputMark eventId sec) (unwrittenOutputId eventId sec)
+
+-- | The key of an unwritten output mark: the event's object ID and the security's ID.
+unwrittenOutputId : Text -> Text -> Text
+unwrittenOutputId eventId sec = encodeFields [eventId, sec]
+
+unwrittenOutputMark : Text -> Text -> Text
+unwrittenOutputMark eventId sec = "the unwritten output mark of record " <> eventId <> " for security " <> sec
+
+-- | `hasUnwrittenOutput` when a shard in the write covers the mark, else None.
+coveredUnwrittenOutput : Text -> Text -> Book -> Optional Bool
+coveredUnwrittenOutput eventId sec = coveredKey IdNamespaceUnwrittenOutput (unwrittenOutputId eventId sec)
+
+-- | Whether a stock event, record `eventId`, named a security without writing it, as a resulting
+-- security (`markUnwrittenOutput`) or as its balance alone (`markUnwrittenBalance`): None when no
+-- shard in the write covers the mark that tells. To ask for many securities of one event, apply it
+-- to the event once: its names are then listed once.
+coveredNamedOnly : Text -> OcfRecordData -> Book -> Text -> Optional Bool
+coveredNamedOnly eventId d b =
+  let marked = Set.fromList (anyInstrumentResults d)
+      results = Set.fromList (resultingSecurities d)
+  in \sec ->
+    if Set.member sec marked then coveredUnwrittenOutput eventId sec b
+    else if namedBalanceOf d == Some sec && not (Set.member sec results) then coveredKey IdNamespaceUnwrittenBalance eventId b
+    else Some False
 
 -- | Marks a security whose issuance a restatement deleted without releasing its ID, since the record
 -- that consumed it goes too, an ID was derived from it or its own is, or the stock event that wrote
@@ -641,10 +679,7 @@ markRetiredOutput = markSecurity IdNamespaceRetiredOutput "retired output"
 -- | Whether a security is retired (`markRetiredOutput`), when a shard in the write covers its mark,
 -- else None.
 coveredRetiredOutput : Text -> Book -> Optional Bool
-coveredRetiredOutput sec b =
-  let hash = claimHash IdNamespaceRetiredOutput sec
-      bits = hashBitList hash
-  in fmap (\(_, slot) -> Set.member hash slot.claimed) (coveringFrom (T.implode (take 8 bits)) (drop 8 bits) b.shards)
+coveredRetiredOutput = coveredKey IdNamespaceRetiredOutput
 
 markKey : IdNamespace -> Text -> Text -> Book -> Update Book
 markKey ns what key b = do
@@ -657,6 +692,23 @@ hasKey ns what key b = do
   let hash = claimHash ns key
   (_, slot) <- coveringShard (hashBitList hash) what b
   pure (Set.member hash slot.claimed)
+
+-- `hasKey` when a shard in the write covers the mark, else None.
+coveredKey : IdNamespace -> Text -> Book -> Optional Bool
+coveredKey ns key b =
+  let hash = claimHash ns key
+      bits = hashBitList hash
+  in fmap (\(_, slot) -> Set.member hash slot.claimed) (coveringFrom (T.implode (take 8 bits)) (drop 8 bits) b.shards)
+
+-- Releases a mark, if it is there.
+releaseKey : IdNamespace -> Text -> Text -> Book -> Update Book
+releaseKey ns what key b = do
+  let hash = claimHash ns key
+  (prefix, slot) <- coveringShard (hashBitList hash) what b
+  if not (Set.member hash slot.claimed) then pure b else do
+    b1 <- archiveShardOriginal slot b
+    pure b1 with
+      shards = Map.insert prefix (ShardSlot with original = None; claimed = Set.delete hash slot.claimed) b1.shards
 
 markSecurity : IdNamespace -> Text -> Text -> Book -> Update Book
 markSecurity ns what sec b = do

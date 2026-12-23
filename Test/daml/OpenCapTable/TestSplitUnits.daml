@@ -11,7 +11,7 @@ import DA.Optional (fromSome, optionalToList)
 import Daml.Script
 
 import Fairmint.OpenCapTable.Apply hiding (applyOperation)
-import Fairmint.OpenCapTable.Book (BookInputs(..), splitClaim, splitOffsetId)
+import Fairmint.OpenCapTable.Book (BookInputs(..), splitClaim, splitOffsetId, unwrittenOutputId)
 import Fairmint.OpenCapTable.Holds hiding (placeHolds, cancelHolds, settle)
 import Fairmint.OpenCapTable.Ids
 import Fairmint.OpenCapTable.Numeric (divRatioHalfEven, maxDecimal, scaleByRatio, scaleByRatioWithin, wholeRatio)
@@ -37,7 +37,7 @@ import Fairmint.OpenCapTable.OCF.VestingAcceleration (VestingAccelerationOcfData
 import Fairmint.OpenCapTable.OCF.VestingTerms (OcfVestingTrigger(..))
 import OpenCapTable.EquityFixtures (acceleration, accelerationRecord, ecRecord, option, startCondition, stockOnTerms, terms, termsRecord, termsWith, vestingEvent, vestingStart)
 import OpenCapTable.Harness
-import OpenCapTable.StockHelpers (recordDataOf)
+import OpenCapTable.StockHelpers (recordDataOf, warrantIssuance)
 import OpenCapTable.TestHolds (withoutShardOf)
 
 sid : Text
@@ -523,6 +523,7 @@ earlyEventBook op = do
   env <- standardBook
   _ <- applyRecords env
     [ OcfRecordDataStockClass (stockClass "CLS-B")
+    , OcfRecordDataWarrantIssuance (warrantIssuance "W-1" "SH-A")
     , OcfRecordDataStockIssuance (issuance "S-N" "SH-A" "CLS-A" 100.0 later)
     , OcfRecordDataStockIssuance (issuance "S-N2" "SH-A" "CLS-A" 50.0 later) ]
   _ <- applyOps env [op]
@@ -589,7 +590,8 @@ test_split_units_consolidation_dated_before_split_and_stated_issuance = do
 
 test_split_units_reissuance_dated_before_split_and_stated_issuance : Script ()
 test_split_units_reissuance_dated_before_split_and_stated_issuance =
-  earlyEventRefused ("REISS-1", earlyReissuance ["S-C"] [earlyResult])
+  forA_ [earlyReissuance ["S-C"] [earlyResult], earlyReissuance ["W-1", "S-C"] [earlyResult]] \op ->
+    earlyEventRefused ("REISS-1", op)
 
 test_split_units_events_without_quantity_dated_before_split_and_stated_issuance : Script ()
 test_split_units_events_without_quantity_dated_before_split_and_stated_issuance = forA_
@@ -607,6 +609,7 @@ test_split_units_results_outside_the_class_dated_before_split_and_stated_issuanc
 test_split_units_results_outside_the_class_dated_before_split_and_stated_issuance = forA_
   [ earlyConsolidation ["S-N", "S-N2"] (earlyResult with stock_class_id = "CLS-B")
   , earlyReissuance ["S-C"] [earlyResult with stock_class_id = "CLS-B"]
+  , earlyReissuance ["W-1"] []
   , earlyReissuance [] []
   ] earlyEventHarmless
 
@@ -710,6 +713,14 @@ test_split_units_stated_issuance_needs_the_results_of_an_early_reissuance = do
   inputs <- allInputs env
   updateWithFails env (inputs with shards = []) needsResult stateS_N
   _ <- updateOps env stateS_N
+  -- A warrant the reissuance only named needs no record when the shards show it.
+  env <- standardBook
+  _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-N" "SH-A" "CLS-A" 100.0 later), OcfRecordDataWarrantIssuance (warrantIssuance "S-C" "SH-A")]
+  _ <- applyOps env [earlyReissuance ["S-C"] []]
+  openSplit env 2.0 1.0 splitDate
+  inputs <- inputsWithoutRecord env "ISS-S-C"
+  updateWithFails env (inputs with shards = []) needsResult stateS_N
+  _ <- updateWith env inputs stateS_N
   pure ()
 
 -- T-I3: an issuance a conversion from another class wrote roots a lineage in this one.
@@ -880,7 +891,7 @@ test_split_units_writer_input_refusals = do
   out <- recordCidOf env "ISS-S-T1"
   inputs <- allInputs env
   updateWithFails env (inputs with records = filter (/= out) inputs.records)
-    "record TR-1's output security S-T1 has no stock issuance in this write"
+    "record TR-1's output security S-T1 has no issuance in this write"
     [UpdateCorrect (unitsEvent "TR-1" [("ISS-S-A1", 0.0)] ["ISS-S-T1"])]
 
 -- =============================================================================
@@ -1372,6 +1383,168 @@ test_split_units_scale_at_offset_never_forms_the_scaled_total = do
   qs === [2.0 * leg, 2.0 * leg]
   mapA (fmap (.quantity) . stateOf env) ["S-QR1", "S-QR2"] >>= (=== qs)
 
+-- A reissuance may also yield another instrument's security, which no split of the class reaches: its
+-- settlement leaves that leg out, at no offset, as the event's mark shows it did not write it.
+test_split_units_reissuance_into_a_warrant_and_stock : Script ()
+test_split_units_reissuance_into_a_warrant_and_stock = do
+  env <- standardBook
+  let r = StockReissuanceOcfData with
+        id = "REISS-W"; date = later; security_id = "S-A1"; comments = []
+        resulting_security_ids = ["S-R1", "W-R", "S-R2"]; reason_text = None; split_transaction_id = None
+      settled = unitsEvent "REISS-W" [("ISS-S-A1", 0.0)] ["ISS-S-R1", "ISS-S-R2"]
+  _ <- applyOps env
+    [ ApplyRecord (OcfRecordDataWarrantIssuance (warrantIssuance "W-R" "SH-A"))
+    , ApplyStockReissuance with
+        reissuance = r
+        resulting = [issuance "S-R1" "SH-A" "CLS-A" 100.0 later, issuance "S-R2" "SH-A" "CLS-A" 500.0 later] ]
+  openSplit env 1.0 3.0 splitDate
+  warrant <- recordCidOf env "ISS-W-R"
+  inputs <- allInputs env
+  unmarked <- withoutShardOf env IdNamespaceUnwrittenOutput (unwrittenOutputId "REISS-W" "W-R") inputs
+  updateWithFails env unmarked "no shard in this write covers the unwritten output mark of record REISS-W for security W-R"
+    [UpdateCorrect settled]
+  _ <- updateWith env (inputs with records = filter (/= warrant) inputs.records)
+    [UpdateCorrect settled, UpdateCorrect (unitsState "S-R1" 0.0), UpdateCorrect (unitsState "S-R2" 100.0)]
+  closeSplit env
+  qs <- mapA (fmap (.quantity) . issuanceData env) ["ISS-S-R1", "ISS-S-R2"]
+  qs === [33.3333333333, 166.6666666667]
+  mapA (fmap (.quantity) . stateOf env) ["S-R1", "S-R2"] >>= (=== qs)
+
+-- Two events may result in one stock lot, which one of them writes: it settles once, with that event.
+-- An event that names its own source as a result writes nothing, settles and is undone like any other.
+test_split_units_two_events_into_one_lot : Script ()
+test_split_units_two_events_into_one_lot = do
+  let lot = issuance "S-N" "SH-A" "CLS-A" 1000.0 later
+      convert id sec quantity_converted name resulting = ApplyStockConversion with
+        conversion = StockConversionOcfData with
+          id; date = later; quantity_converted; security_id = sec; comments = []
+          resulting_security_ids = [name]; balance_security_id = None
+        resulting; balance = None
+      reissue id sec name resulting = ApplyStockReissuance with
+        reissuance = StockReissuanceOcfData with
+          id; date = later; security_id = sec; resulting_security_ids = [name]; comments = []
+          reason_text = None; split_transaction_id = None
+        resulting
+  forA_ [ ("CONV-1", "CONV-2", [convert "CONV-1" "S-A1" 600.0 "S-N" [lot], convert "CONV-2" "S-A2" 400.0 "S-N" []])
+        , ("REISS-1", "REISS-2", [reissue "REISS-1" "S-A1" "S-N" [lot], reissue "REISS-2" "S-A2" "S-N" []]) ] \(e1, e2, ops) -> do
+    env <- standardBook
+    _ <- applyOps env ops
+    withSplit env 2.0 1.0 splitDate
+      [ unitsEvent e1 [("ISS-S-A1", 0.0)] ["ISS-S-N"], unitsEvent e2 [("ISS-S-A2", 0.0)] []
+      , unitsState "S-N" 0.0 ]
+    (.quantity) <$> stateOf env "S-N" >>= (=== 2000.0)
+    (.quantity) <$> issuanceData env "ISS-S-N" >>= (=== 2000.0)
+  -- Kept for the event that only named it when the one that wrote it is deleted, the lot is a root.
+  env <- standardBook
+  a <- stateOf env "S-A1"
+  _ <- applyOps env [convert "CONV-1" "S-A1" 600.0 "S-N" [lot], convert "CONV-2" "S-A2" 400.0 "S-N" []]
+  n <- stateOf env "S-N"
+  _ <- restateOps env
+    [ RestateDelete "CONV-1", RestateSetState (restatementOf a) with seq = Some (a.seq + 1)
+    , RestateEdit (OcfRecordDataStockIssuance lot with quantity = 400.0), RestateSetState (restatementOf n) with quantity = 400.0 ]
+  withSplit env 2.0 1.0 splitDate
+    [unitsIssuance "ISS-S-N" SplitScaled, unitsEvent "CONV-2" [("ISS-S-A2", 0.0)] [], unitsState "S-N" 0.0]
+  (.quantity) <$> stateOf env "S-N" >>= (=== 800.0)
+  env <- standardBook
+  ended <- stateOf env "S-A2"
+  _ <- applyOps env [convert "CONV-1" "S-A2" 400.0 "S-A2" []]
+  hasState env "S-A2" >>= (=== False)
+  withSplit env 2.0 1.0 splitDate [unitsEvent "CONV-1" [("ISS-S-A2", 0.0)] []]
+  _ <- restateOps env [RestateDelete "CONV-1", RestateSetState (restatementOf ended) with seq = Some (ended.seq + 1)]
+  (.quantity) <$> stateOf env "S-A2" >>= (=== 400.0)
+
+-- A reissuance or conversion may repeat a resulting security, which is one output at its first place:
+-- settled once, listed once and counted once in the offsets of what follows it.
+test_split_units_repeated_results_are_one_output : Script ()
+test_split_units_repeated_results_are_one_output = do
+  env <- standardBook
+  let r = StockReissuanceOcfData with
+        id = "REISS-R"; date = later; security_id = "S-A1"; comments = []
+        resulting_security_ids = ["S-R1", "S-R1", "S-R2", "S-R1"]; reason_text = None; split_transaction_id = None
+      c = StockConversionOcfData with
+        id = "CONV-R"; date = later; security_id = "S-A2"; quantity_converted = 100.0; comments = []
+        resulting_security_ids = ["S-C1", "S-CR", "S-C1"]; balance_security_id = Some "S-CR"
+  _ <- applyOps env
+    [ ApplyStockReissuance with
+        reissuance = r
+        resulting = [issuance "S-R1" "SH-A" "CLS-A" 100.0 later, issuance "S-R2" "SH-A" "CLS-A" 500.0 later]
+    , ApplyStockConversion with
+        conversion = c
+        resulting = [issuance "S-C1" "SH-A" "CLS-A" 100.0 later]
+        balance = Some (issuance "S-CR" "SH-A" "CLS-A" 300.0 later) ]
+  openSplit env 1.0 3.0 splitDate
+  restateOpsFails env "record REISS-R's outputs in stock class CLS-A are"
+    [unitsEvent "REISS-R" [("ISS-S-A1", 0.0)] ["ISS-S-R1", "ISS-S-R1", "ISS-S-R2", "ISS-S-R1"]]
+  _ <- restateOps env
+    [ unitsEvent "REISS-R" [("ISS-S-A1", 0.0)] ["ISS-S-R1", "ISS-S-R2"]
+    , unitsState "S-R1" 0.0, unitsState "S-R2" 100.0
+    , unitsEvent "CONV-R" [("ISS-S-A2", 0.0)] ["ISS-S-C1", "ISS-S-CR"]
+    , unitsState "S-C1" 0.0, unitsState "S-CR" 100.0 ]
+  closeSplit env
+  qs <- mapA (fmap (.quantity) . issuanceData env) ["ISS-S-R1", "ISS-S-R2", "ISS-S-C1", "ISS-S-CR"]
+  qs === [33.3333333333, 166.6666666667, 33.3333333333, 100.0]
+  mapA (fmap (.quantity) . stateOf env) ["S-R1", "S-R2", "S-C1", "S-CR"] >>= (=== qs)
+
+-- A lineage root that names the event which repeats it takes the ID of its first place.
+test_split_units_repeated_result_roots_a_lineage_once : Script ()
+test_split_units_repeated_result_roots_a_lineage_once = do
+  env <- standardBook
+  _ <- applyRecords env
+    [ OcfRecordDataStockClass (stockClass "CLS-B")
+    , OcfRecordDataStockIssuance (issuance "S-B1" "SH-B" "CLS-B" 100.0 d2024) ]
+  let iss = derived env "S-B1" 0 DerivedRoleResultingIssuance 0
+      sec = derived env "S-B1" 0 DerivedRoleResultingSecurity 0
+      c = StockConversionOcfData with
+        id = "CONV-1"; date = later; quantity_converted = 100.0; security_id = "S-B1"; comments = []
+        resulting_security_ids = [sec, sec]; balance_security_id = None
+  _ <- applyOps env [ApplyStockConversion with
+    conversion = c; resulting = [(issuance sec "SH-B" "CLS-A" 50.0 later) with id = iss]; balance = None]
+  withSplit env 2.0 1.0 splitDate
+    [ SplitUnitsIssuance SplitUnitsIssuanceOp with
+        split_id = sid; issuance_id = iss; mode = SplitScaled
+        written_by = Some SplitUnitsWriter with record_id = "CONV-1"; source_seq = 0
+    , unitsState sec 0.0 ]
+  (.quantity) <$> stateOf env sec >>= (=== 100.0)
+
+-- A stock event may name a warrant whose security ID, once a correction deletes the warrant, another
+-- event's stock output takes. That lot settles with the event that wrote it, or as the primary
+-- issuance it is, and never as an output of the event that only named it.
+test_split_units_name_another_record_took_is_no_output : Script ()
+test_split_units_name_another_record_took_is_no_output = do
+  let r = StockReissuanceOcfData with
+        id = "REISS-W"; date = later; security_id = "S-A1"; comments = []
+        resulting_security_ids = ["S-R1", "W-R"]; reason_text = None; split_transaction_id = None
+      t = StockTransferOcfData with
+        id = "TR-W"; date = later; security_id = "S-A2"; quantity = 400.0
+        resulting_security_ids = ["W-R"]; balance_security_id = None
+        comments = []; consideration_text = None
+      lot = (issuance "W-R" "SH-B" "CLS-A" 400.0 later) with id = "ISS-W-LOT"
+      settledReissuance = [unitsEvent "REISS-W" [("ISS-S-A1", 0.0)] ["ISS-S-R1"], unitsState "S-R1" 0.0]
+      warrantDeleted = do
+        env <- standardBook
+        _ <- applyOps env
+          [ ApplyRecord (OcfRecordDataWarrantIssuance (warrantIssuance "W-R" "SH-A"))
+          , ApplyStockReissuance with reissuance = r; resulting = [issuance "S-R1" "SH-A" "CLS-A" 600.0 later] ]
+        _ <- restateOps env [RestateDelete "ISS-W-R"]
+        pure env
+      settledLot env q = do
+        closeSplit env
+        (.quantity) <$> issuanceData env "ISS-W-LOT" >>= (=== q)
+        (.quantity) <$> stateOf env "W-R" >>= (=== q)
+        (.quantity) <$> stateOf env "S-R1" >>= (=== 200.0)
+  -- Written by another event.
+  env <- warrantDeleted
+  _ <- applyOps env [ApplyStockTransfer with transfer = t; resulting = [lot]; balance = None]
+  openSplit env 1.0 3.0 splitDate
+  _ <- restateOps env (settledReissuance <> [unitsEvent "TR-W" [("ISS-S-A2", 0.0)] ["ISS-W-LOT"], unitsState "W-R" 0.0])
+  settledLot env 133.3333333333
+  -- A primary issuance.
+  env <- warrantDeleted
+  _ <- applyRecords env [OcfRecordDataStockIssuance lot]
+  openSplit env 1.0 3.0 splitDate
+  _ <- restateOps env (settledReissuance <> [unitsIssuance "ISS-W-LOT" SplitStated, unitsState "W-R" 0.0])
+  settledLot env 400.0
+
 -- Only the offsets a leg starts at are added up: nothing requires a reissuance's legs to sum to its
 -- source, and two legs of 6e27 total 1.2e28, beyond a Decimal, though each offset fits and each leg
 -- settles to 3e27 under 1:2. The total, needed only for a balance, is never formed.
@@ -1514,48 +1687,48 @@ test_split_units_writer_is_found_after_the_write_changed_it = do
 test_split_units_named_balance_the_event_did_not_write : Script ()
 test_split_units_named_balance_the_event_did_not_write = do
   let wholeCancel bal = StockCancellationOcfData with
-        id = "CAN-W"; date = later; quantity = 600.0; reason_text = "x"; security_id = "S-A1"
+        id = "CAN-P"; date = later; quantity = 600.0; reason_text = "x"; security_id = "S-A1"
         comments = []; balance_security_id = Some bal
       namedBook bal = do
         env <- standardBook
         _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-P" "SH-B" "CLS-A" 100.0 later)]
         _ <- applyOps env [ApplyStockCancellation with cancellation = wholeCancel bal; balance = None]
-        marked env "CAN-W" >>= (=== True)
+        marked env "CAN-P" >>= (=== True)
         openSplit env 2.0 1.0 splitDate
         pure env
       settledAlone env = do
         (.quantity) <$> issuanceData env "ISS-S-P" >>= (=== 100.0)
         (.quantity) <$> stateOf env "S-P" >>= (=== 100.0)
-        transfer <- recordDataOf env "CAN-W"
+        transfer <- recordDataOf env "CAN-P"
         case transfer of
           OcfRecordDataStockCancellation x -> x.quantity === 1200.0
-          _ -> fail "CAN-W is not a cancellation"
+          _ -> fail "CAN-P is not a cancellation"
   -- The named security settled first, as the primary issuance it is.
   env <- namedBook "S-P"
   _ <- restateOps env [unitsIssuance "ISS-S-P" SplitStated, unitsState "S-P" 0.0]
-  restateOpsFails env "outputs in stock class CLS-A are []" [unitsEvent "CAN-W" [("ISS-S-A1", 0.0)] ["ISS-S-P"]]
-  _ <- restateOps env [unitsEvent "CAN-W" [("ISS-S-A1", 0.0)] []]
+  restateOpsFails env "outputs in stock class CLS-A are []" [unitsEvent "CAN-P" [("ISS-S-A1", 0.0)] ["ISS-S-P"]]
+  _ <- restateOps env [unitsEvent "CAN-P" [("ISS-S-A1", 0.0)] []]
   settledAlone env
   closeSplit env
   -- The event settled first leaves the named security out of its lineage.
   env <- namedBook "S-P"
-  _ <- restateOps env [unitsEvent "CAN-W" [("ISS-S-A1", 0.0)] []]
-  restateOpsFails env "stock issuance ISS-S-P was not written by record CAN-W"
+  _ <- restateOps env [unitsEvent "CAN-P" [("ISS-S-A1", 0.0)] []]
+  restateOpsFails env "stock issuance ISS-S-P was not written by record CAN-P"
     [SplitUnitsIssuance SplitUnitsIssuanceOp with
       split_id = sid; issuance_id = "ISS-S-P"; mode = SplitStated
-      written_by = Some SplitUnitsWriter with record_id = "CAN-W"; source_seq = 0]
+      written_by = Some SplitUnitsWriter with record_id = "CAN-P"; source_seq = 0]
   _ <- restateOps env [unitsIssuance "ISS-S-P" SplitStated, unitsState "S-P" 0.0]
   settledAlone env
   closeSplit env
-  -- The named security settled as a root without the shard of CAN-W's mark: the register reads
+  -- The named security settled as a root without the shard of CAN-P's mark: the register reads
   -- the mark only when given, so the root asks for no extra input.
   env <- namedBook "S-P"
-  inputs <- allInputs env >>= withoutShardOf env IdNamespaceUnwrittenBalance "CAN-W"
+  inputs <- allInputs env >>= withoutShardOf env IdNamespaceUnwrittenBalance "CAN-P"
   _ <- updateWith env inputs [UpdateCorrect (unitsIssuance "ISS-S-P" SplitStated)]
   (.quantity) <$> issuanceData env "ISS-S-P" >>= (=== 100.0)
   -- A named security that does not exist.
   env <- namedBook "S-GHOST"
-  _ <- restateOps env [unitsEvent "CAN-W" [("ISS-S-A1", 0.0)] []]
+  _ <- restateOps env [unitsEvent "CAN-P" [("ISS-S-A1", 0.0)] []]
   closeSplit env
 
 -- Deleting a marked event releases its mark, so a record written again under its ID with a
@@ -1617,6 +1790,36 @@ test_split_units_deleted_event_releases_a_resulting_output_it_also_named = do
   _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "S-W" "SH-A" "CLS-A" 600.0 later) with id = "ISS-NEW")]
   pure ()
 
+-- A transfer may name the balance it wrote as a result too: it settles once, as the balance, after
+-- what the transfer took, and leaves the other results their places. An edit keeps both names, and a
+-- delete releases the balance once.
+test_split_units_transfer_names_its_balance_as_a_result : Script ()
+test_split_units_transfer_names_its_balance_as_a_result = do
+  env <- standardBook
+  ended <- stateOf env "S-A1"
+  let t = StockTransferOcfData with
+        id = "TR-1"; date = later; security_id = "S-A1"; quantity = 200.0
+        resulting_security_ids = ["S-R", "S-X", "S-Y"]; balance_security_id = Some "S-R"
+        comments = []; consideration_text = None
+  _ <- applyOps env [ApplyStockTransfer with
+    transfer = t
+    resulting = [issuance "S-X" "SH-B" "CLS-A" 100.0 later, issuance "S-Y" "SH-B" "CLS-A" 100.0 later]
+    balance = Some (issuance "S-R" "SH-A" "CLS-A" 400.0 later)]
+  _ <- restateOps env [RestateEdit (OcfRecordDataStockTransfer t with comments = ["corrected"])]
+  restateOpsFails env "cannot change the securities record TR-1 wrote"
+    [RestateEdit (OcfRecordDataStockTransfer t with resulting_security_ids = ["S-X", "S-Y"])]
+  -- f(200) = 200/7, floored, and the balance takes the remainder of f(600) = 600/7.
+  withSplit env 1.0 7.0 splitDate
+    [ unitsEvent "TR-1" [("ISS-S-A1", 0.0)] ["ISS-S-X", "ISS-S-Y", "ISS-S-R"]
+    , unitsState "S-X" 0.0, unitsState "S-Y" 100.0, unitsState "S-R" 200.0 ]
+  mapA (fmap (.quantity) . stateOf env) ["S-X", "S-Y", "S-R"] >>= (=== [14.2857142857, 14.2857142857, 57.1428571428])
+  _ <- restateOps env
+    [ RestateDelete "TR-1", RestateSetState (restatementOf ended) with seq = Some (ended.seq + 1)
+    , RestateEndState "S-R", RestateDelete "ISS-S-R"
+    , RestateEndState "S-X", RestateDelete "ISS-S-X"
+    , RestateEndState "S-Y", RestateDelete "ISS-S-Y" ]
+  hasRecord env "ISS-S-R" >>= (=== False)
+
 -- The mark is set only when the event is written. A correction that later deletes a named output
 -- leaves an event no settlement can take, so the writer withdraws the split before the first
 -- settlement (README, step 2), and restates the event once the class is unfrozen: the shard
@@ -1634,7 +1837,7 @@ test_split_units_event_whose_output_a_correction_deleted = do
   _ <- restateOps env [RestateEndState "S-P", RestateDelete "ISS-S-P"]
   marked env "CAN-1" >>= (=== False)
   openSplit env 2.0 1.0 splitDate
-  restateOpsFails env "output security S-P has no stock issuance in this write" [unitsEvent "CAN-1" [("ISS-S-A1", 0.0)] []]
+  restateOpsFails env "output security S-P has no issuance in this write" [unitsEvent "CAN-1" [("ISS-S-A1", 0.0)] []]
   restateOpsFails env "stock class CLS-A is frozen for a split, so record CAN-1 is not corrected"
     [RestateEdit (OcfRecordDataStockCancellation cancel with comments = ["corrected"])]
   _ <- updateOps env [UpdateWithdrawSplit "CLS-A", UpdateUnfreezeClass "CLS-A"]
@@ -1951,6 +2154,32 @@ test_split_units_window_refuses_corrections_of_a_cross_class_writer = do
   closeSplit env
   _ <- restateOps env [RestateEdit (OcfRecordDataStockConversion c with comments = ["fixed"])]
   pure ()
+
+-- A stock output's derived IDs count its place among all the securities its event names, other
+-- instruments' included, so its settlement as a lineage root derives the same ones.
+test_split_units_written_by_counts_every_named_output : Script ()
+test_split_units_written_by_counts_every_named_output = do
+  env <- standardBook
+  _ <- applyRecords env
+    [ OcfRecordDataStockClass (stockClass "CLS-B")
+    , OcfRecordDataStockIssuance (issuance "S-B1" "SH-B" "CLS-B" 100.0 d2024)
+    , OcfRecordDataWarrantIssuance (warrantIssuance "W-R" "SH-B") ]
+  let issuanceAt = derived env "S-B1" 0 DerivedRoleResultingIssuance
+      securityAt = derived env "S-B1" 0 DerivedRoleResultingSecurity
+      convertInto i = ApplyStockConversion with
+        conversion = StockConversionOcfData with
+          id = "CONV-1"; date = later; quantity_converted = 100.0; security_id = "S-B1"; comments = []
+          resulting_security_ids = ["W-R", securityAt i]; balance_security_id = None
+        resulting = [(issuance "S-AC" "SH-B" "CLS-A" 50.0 later) with id = issuanceAt i; security_id = securityAt i]
+        balance = None
+  applyOpsFails env "has this cap table's derived form and cannot be claimed" [convertInto 0]
+  _ <- applyOps env [convertInto 1]
+  withSplit env 2.0 1.0 splitDate
+    [ SplitUnitsIssuance SplitUnitsIssuanceOp with
+        split_id = sid; issuance_id = issuanceAt 1; mode = SplitScaled
+        written_by = Some SplitUnitsWriter with record_id = "CONV-1"; source_seq = 0
+    , unitsState (securityAt 1) 0.0 ]
+  (.quantity) <$> stateOf env (securityAt 1) >>= (=== 100.0)
 
 -- A consumed issuance is the source that its consumer's settlement, and a lineage root naming it
 -- (`written_by`), read, so it stays while the consumer does, in a split window and after it.
@@ -2834,4 +3063,21 @@ test_split_units_freeze_after_a_correction_naming_an_unwritten_balance = do
   _ <- updateOps env [correct "held", UpdateFreezeClass "CLS-A", UpdateUnfreezeClass "CLS-A"]
   _ <- restateOps env [RestateEndState "S-P", RestateDelete "ISS-S-P"]
   _ <- updateOps env ([correct "gone"] <> splitOps 2.0 1.0 splitDate <> [UpdateUnfreezeClass "CLS-A"])
+  pure ()
+
+-- Nor is a result a conversion named but did not write, whatever took its security ID since: a lot of a
+-- frozen class there keeps no correction of the conversion out, before the freeze or after it.
+test_split_units_correction_naming_an_unwritten_result : Script ()
+test_split_units_correction_naming_an_unwritten_result = do
+  env <- standardBook
+  let c = StockConversionOcfData with
+        id = "CONV-W"; date = later; quantity_converted = 600.0; security_id = "S-A1"; comments = []
+        resulting_security_ids = ["W-R"]; balance_security_id = None
+      correct note = UpdateCorrect (RestateEdit (OcfRecordDataStockConversion c with comments = [note]))
+  _ <- applyRecords env [OcfRecordDataStockClass (stockClass "CLS-B"), OcfRecordDataWarrantIssuance (warrantIssuance "W-R" "SH-A")]
+  _ <- applyOps env [ApplyStockConversion with conversion = c; resulting = []; balance = None]
+  _ <- restateOps env [RestateDelete "ISS-W-R"]
+  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "W-R" "SH-B" "CLS-B" 100.0 d2024) with id = "ISS-W-LOT")]
+  _ <- updateOps env [correct "before", UpdateFreezeClass "CLS-B"]
+  _ <- updateOps env [correct "after", UpdateUnfreezeClass "CLS-B"]
   pure ()
