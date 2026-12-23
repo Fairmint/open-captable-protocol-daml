@@ -51,10 +51,50 @@ does not date a lot that is fully vested or vests by tranches, unless a split li
 on vesting terms it does, as a snapshot does, and while a hold is open the register refuses one
 after the ledger date. An acceleration or a terminal event may be dated before the lot's last event,
 a terminal event even before its issuance. An acceleration dated before a split the lot has taken is
-scaled by it; a terminal event dated so is refused. A retraction carries no quantity, so for it a
-split between does not matter. On a lot that vests by tranches, an acceleration written after a
+scaled by it; a terminal event dated so is refused until the SDK restates the lot to a date before
+the split (`RestateSetState`, with its issuance among the inputs), which an open hold prevents, as
+does a hold placed or lifted after the event's date, or an issuance itself dated on or after the
+split: correct one of the two dates first. A retraction carries no quantity, so for it a split
+between does not matter. On a lot that vests by tranches, an acceleration written after a
 later-dated one takes that one's shares first, so the lot vests less than in date order, never more:
 the SDK restates its vesting in the same write.
+
+No event changes a live lot's quantity, only splits do, so a correction keeps the lot and its stock
+issuance in step: the lot holds the issuance's quantity brought through its class's splits since,
+for the same stakeholder, in the same class and not dated before it. To correct one, give both and
+correct them together (`RestateEdit` and `RestateSetState`); for a lot that has ended, give the
+record that consumed it instead of its state. Two corrections are therefore not possible and are
+made with new records: a smaller quantity for a lot that ever carried a settlement hold, whose
+issuance may not shrink (cancel the difference), and another quantity or stakeholder for a lot that
+a trade wrote, whose issuance is never edited. The register does not compare vesting; the SDK does.
+
+A stock event is deleted whole, in one restatement: each lot it consumed is recreated or its
+issuance deleted, and the lots it wrote go too, unless every lot it consumed goes and no event
+deleted with it wrote one. To collapse a chain of events onto its last lot, delete it from its
+start, one event an update. A stock issuance whose lot a record consumed is deleted only with that
+record. So an event that wrote an issuance under a register-chosen ID is never deleted, and one
+whose output has hold history is not deleted while its source comes back; correct them with new
+records. Delete a lot's accelerations with its issuance: the register cannot see one left behind,
+which is on no lot. It can still be deleted later, with the shard covering the security's
+`retired_output` mark or its released ID.
+
+To write an event again under the same security IDs after its lot moved on, recreate that lot with
+`derived_ids` False, end it and delete its issuance, all in the restatement that deletes the record
+that consumed it. The ledger cannot check a recreated state, so the SDK gives a `seq` above every
+one the security used, those of the write that ended it included, and `derived_ids` True when the
+ended state has it or an ID, an object's or a security's, was ever derived from the security: one
+derived in the write that ended it is in no state on the ledger, and one of a record since deleted
+would be derived a second time once the security starts again at seq 0. When in doubt, give True and
+write the corrected lot under a new security ID.
+
+The register refuses an incomplete deletion, not every wrong correction. Before the write, the SDK
+checks that:
+
+- an event's figures still add up after an edit of one of them;
+- an output moved across a split was brought into the new units;
+- after an update that deletes an event, the class's live lots total what the corrected records
+  give: a lot kept in one correction may come back at its source in a later one, and the register
+  cannot link the two.
 
 A split may take any date OCF allows: backdated, in the future, on another split's date or before
 it. Recording one on its frozen class opens a split window, closed by `UpdateUnfreezeClass`. While
@@ -148,9 +188,8 @@ complete before it unfreezes.
      marks it `retired_output`, so no other record writes that security and is scaled as the event's
      output. Once C is unfrozen, the event is corrected with the shard covering that mark in place
      of the issuance; the deletion itself needs the shards covering both marks. Such an output that
-     a record consumed keeps its issuance while the event and that record both stay: the record
-     still reads the lot. Delete either with it; deleted with the record, the output is retired the
-     same way;
+     a record consumed keeps its issuance while that record stays; deleted with the record, the
+     output is retired the same way;
    - an event whose settlement would exceed the synchronizer's request size (10 MB by default). It
      reads every source's and output's issuance and, for each dated on or after Ds, up to three ID
      shards, so in a large book it can be over ten times the size of the event itself: about 2.5 KB
@@ -221,8 +260,6 @@ complete before it unfreezes.
    dated before Ds, give each resulting security's issuance too, or the shard covering its retired
    output mark. Without one the settlement aborts, since an event dated before Ds and left out would
    let the lot's shares double unseen. A state or record the window already settled serves as well.
-   A lot with neither, whose consuming record a correction deleted without recreating its state,
-   cannot be settled so: check for one in step 2.
 
    The offsets these take are the ones the register marked when it scaled the origin issuance
    (`split_offset`; 0 for an origin dated before Ds or stated). Offsets are kept modulo S's ratio

@@ -26,6 +26,9 @@ module Fairmint.OpenCapTable.Book
   , lookupRecord
   , lookupRecordData
   , lookupSecurity
+  , recordsOn
+  , consumersOf
+  , recordsNaming
   , addRecord
   , removeRecord
   , requireRecord
@@ -68,12 +71,12 @@ import DA.Foldable (forA_)
 import DA.List (dedup, sortOn)
 import qualified DA.Map as Map
 import DA.Map (Map)
-import DA.Optional (isNone, isSome)
+import DA.Optional (fromOptional, isNone, isSome, mapOptional)
 import qualified DA.Set as Set
 import qualified DA.Text as T
 import Fairmint.OpenCapTable.Ids
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.References (Requirement, issuanceSecurityId)
+import Fairmint.OpenCapTable.References (Requirement, consumedSecurities, issuanceSecurityId, outputSecurities, securitiesOn)
 import Fairmint.OpenCapTable.State
 import Fairmint.OpenCapTable.Types.Core (Context(..))
 
@@ -130,7 +133,8 @@ data BookInputs = BookInputs
     --   writer-chosen issuance ID, of each security whose stock issuance a restatement deletes, and
     --   of each security a stock event a restatement deletes names as its output;
     -- * the retired output mark (`markRetiredOutput`) of each security whose stock issuance a
-    --   restatement deletes with its state ended here while the event that wrote it stays; a
+    --   restatement deletes without releasing the security ID: the event that wrote it stays, the
+    --   record that consumed it is deleted with it, or an ID was derived from it or its own is; a
     --   correction of a record on a security whose issuance a restatement deleted gives it, or the
     --   shard covering the released security ID, in place of that issuance to show it has no lot
     shards : [ContractId OcfIdShard]
@@ -140,9 +144,11 @@ data BookInputs = BookInputs
     -- (its resulting and balance securities; for a balance a whole event only named, the shard
     -- covering its unwritten balance mark instead; for a security whose issuance a restatement
     -- deleted with its state, the shard covering its released ID or retired output mark), which is
-    -- how the write learns its stock class. An issuance edit that changes its class also needs its security's state among
-    -- `states`, or the record that consumed the lot here, and for a consolidation that record's
-    -- resulting issuance. A delete of a stock issuance whose security carries a written output mark
+    -- how the write learns its stock class. An issuance edit that changes its quantity, stakeholder
+    -- or class, or moves it later or across a split of its class, also needs its security's state among
+    -- `states`, or the record that consumed the lot here (for a class change and a consolidation,
+    -- with that record's resulting issuance). A state restatement that recreates a state, changes
+    -- one of these or moves it back needs its origin issuance. A delete of a stock issuance whose security carries a written output mark
     -- also needs the event that wrote it, with the issuances of the securities that event consumed
     -- and wrote, as for a correction of the event.
     -- A split unit settlement also needs the records it settles, the origin issuance of each
@@ -204,6 +210,11 @@ data Book = Book
     records : Map Text RecordEntry
     -- security ID -> object ID of the issuance that carries it
     securities : Map Text Text
+    -- security ID -> object IDs of the records on it (`securitiesOn`), and of the stock events that
+    -- name it as an output (`outputSecurities`), so that a correction or a split settlement of many
+    -- lots does not scan every record for each of them
+    records_on : Map Text (Set.Set Text)
+    records_naming : Map Text (Set.Set Text)
     -- object IDs of records created by this write, with their contract IDs
     created_records : Map Text OcfRecordCid
     -- deferred reference requirements, newest first, checked after the last operation
@@ -245,6 +256,8 @@ loadBook ctx inputs = do
         shards = Map.empty
         records = Map.empty
         securities = Map.empty
+        records_on = Map.empty
+        records_naming = Map.empty
         created_records = Map.empty
         requirements = []
   b1 <- foldlA loadState empty (dedup inputs.states)
@@ -291,6 +304,16 @@ indexRecord objectId entry b =
     securities = case issuanceSecurityId entry.ocf_data of
       Some sec -> Map.insert sec objectId b.securities
       None -> b.securities
+    records_on = foldl (indexUnder objectId) b.records_on (securitiesOn entry.ocf_data)
+    records_naming = foldl (indexUnder objectId) b.records_naming (outputSecurities entry.ocf_data)
+
+indexUnder : Text -> Map Text (Set.Set Text) -> Text -> Map Text (Set.Set Text)
+indexUnder objectId index sec = Map.insert sec (Set.insert objectId (fromOptional Set.empty (Map.lookup sec index))) index
+
+dropUnder : Text -> Map Text (Set.Set Text) -> Text -> Map Text (Set.Set Text)
+dropUnder objectId index sec = case Set.delete objectId <$> Map.lookup sec index of
+  Some rest | not (Set.null rest) -> Map.insert sec rest index
+  _ -> Map.delete sec index
 
 -- =============================================================================
 -- STATES
@@ -398,6 +421,26 @@ lookupRecordData objectId b = (.ocf_data) <$> lookupRecord objectId b
 lookupSecurity : Text -> Book -> Optional OcfRecordData
 lookupSecurity sec b = Map.lookup sec b.securities >>= (`lookupRecordData` b)
 
+-- | The records in the working set that are on a security (`securitiesOn`), by object ID.
+recordsOn : Text -> Book -> [(Text, RecordEntry)]
+recordsOn = indexedRecords (.records_on)
+
+-- | The records in the working set that consumed (ended) a security. A record that consumes is on
+-- nothing else (`securitiesOn`), so the one found under the security consumed it: a consolidation's
+-- list is not searched again for each of its sources.
+consumersOf : Text -> Book -> [RecordEntry]
+consumersOf sec b = filter (not . null . consumedSecurities . (.ocf_data)) (map snd (recordsOn sec b))
+
+-- | The stock events in the working set that name a security as an output, by object ID: a whole event
+-- may name a balance it did not write (`markUnwrittenBalance`).
+recordsNaming : Text -> Book -> [(Text, RecordEntry)]
+recordsNaming = indexedRecords (.records_naming)
+
+indexedRecords : (Book -> Map Text (Set.Set Text)) -> Text -> Book -> [(Text, RecordEntry)]
+indexedRecords index sec b =
+  mapOptional (\objectId -> (\e -> (objectId, e)) <$> lookupRecord objectId b)
+    (optional [] Set.toList (Map.lookup sec (index b)))
+
 requireRecord : Text -> Book -> Update RecordEntry
 requireRecord objectId b = case lookupRecord objectId b of
   Some e -> pure e
@@ -425,6 +468,8 @@ removeRecord objectId b = do
     securities = case issuanceSecurityId entry.ocf_data of
       Some sec -> Map.delete sec b.securities
       None -> b.securities
+    records_on = foldl (dropUnder objectId) b.records_on (securitiesOn entry.ocf_data)
+    records_naming = foldl (dropUnder objectId) b.records_naming (outputSecurities entry.ocf_data)
     created_records = Map.delete objectId b.created_records
 
 -- =============================================================================
@@ -585,12 +630,11 @@ releaseWrittenOutput sec b = do
     pure b1 with
       shards = Map.insert prefix (ShardSlot with original = None; claimed = Set.delete hash slot.claimed) b1.shards
 
--- | Marks a security whose issuance a restatement deleted with its ended state, or with the record
--- that consumed it, while the stock event that wrote it (`markWrittenOutput`) stays. That event's
--- split unit settlement reads its outputs by security ID, so the ID stays claimed for good rather
--- than released: no other record writes the security and is scaled as the event's output. The
--- mark shows instead that the security has no lot (`refuseFrozenClass`). Never released: the ID
--- never is.
+-- | Marks a security whose issuance a restatement deleted without releasing its ID, since the record
+-- that consumed it goes too, an ID was derived from it or its own is, or the stock event that wrote
+-- it (`markWrittenOutput`) stays. That event's split unit settlement reads its outputs by security
+-- ID, so no other record may write the security and be scaled as the event's output. The mark shows
+-- instead that the security has no lot (`refuseFrozenClass`). Never released: the ID never is.
 markRetiredOutput : Text -> Book -> Update Book
 markRetiredOutput = markSecurity IdNamespaceRetiredOutput "retired output"
 
