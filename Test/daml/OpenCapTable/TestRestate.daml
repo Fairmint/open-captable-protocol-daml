@@ -1,6 +1,7 @@
 -- Corrections through CapTable_Update: mirrored edits and deletes, and the stock states they affect.
 module OpenCapTable.TestRestate where
 
+import DA.Action (when)
 import DA.Assert ((===))
 import DA.Foldable (forA_)
 import qualified DA.Date as D
@@ -28,6 +29,7 @@ import Fairmint.OpenCapTable.OCF.StockReissuance (StockReissuanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockRetraction (StockRetractionOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..))
 import Fairmint.OpenCapTable.References (stockIssuanceKey)
+import OpenCapTable.EquityFixtures (acceleration, accelerationRecord)
 import OpenCapTable.Harness
 import OpenCapTable.StockHelpers (eventDate, recordSplit, warrantIssuance)
 import OpenCapTable.TestHolds (withoutShardOf)
@@ -659,9 +661,9 @@ test_restate_output_kept_without_its_source = do
   _ <- restateOps env [RestateDelete (ObjectKey OcfObjectTypeTxStockTransfer "TR-1"), RestateDelete (stockIssuanceKey "ISS-S-A2")]
   total env >>= (=== 1000.0)
 
--- An issuance under a register-chosen ID is never deleted, so an event that wrote one is not either
--- while its source comes back. Nor does the source, recreated, ended and issued again, free its IDs
--- for a second event to derive the kept output's again.
+-- An issuance under a register-chosen ID is never deleted, so an event that wrote one is not either,
+-- even with its source: a split settles such an issuance only through its event. Nor does the source,
+-- recreated, ended and issued again, free its IDs for a second event to derive the kept output's again.
 test_restate_event_with_a_derived_output_stays : Script ()
 test_restate_event_with_a_derived_output_stays = do
   env <- standardBook
@@ -669,10 +671,11 @@ test_restate_event_with_a_derived_output_stays = do
   s.derived_ids === False
   let sec = derived env "S-A2" 0 DerivedRoleResultingSecurity 0
       output = (issuance sec "SH-B" "CLS-A" 400.0 eventDate) with id = derived env "S-A2" 0 DerivedRoleResultingIssuance 0
-      refused = updateOpsFails env "deletes the security's stock issuance in the same restatement"
+      refused = updateOpsFails env "under a register-chosen ID, which is never deleted, so the record stays too"
       ApplyStockTransfer with transfer; resulting = _; balance = _ = moved "TR-1" "S-A2" 400.0 sec None eventDate
   _ <- applyOps env [ApplyStockTransfer with transfer; resulting = [output]; balance = None]
   refused (map UpdateCorrect [RestateDelete (ObjectKey OcfObjectTypeTxStockTransfer "TR-1"), again s])
+  refused (map UpdateCorrect [RestateDelete (ObjectKey OcfObjectTypeTxStockTransfer "TR-1"), RestateDelete (stockIssuanceKey "ISS-S-A2")])
   refused (map UpdateCorrect ([RestateDelete (ObjectKey OcfObjectTypeTxStockTransfer "TR-1"), again s] <> gone "S-A2")
     <> [UpdateCreate (ApplyRecord (OcfRecordDataStockIssuance (issuance "S-A2" "SH-A" "CLS-A" 400.0 d2024)))])
   total env >>= (=== 1000.0)
@@ -779,7 +782,7 @@ test_restate_output_moved_across_a_split = do
   (.quantity) <$> stateOf env "S-B" >>= (=== 800.0)
 
 -- Two certificates converted, or reissued, into one: one event writes the lot and the other names it,
--- in either order. The event that only named the lot is deleted without it, the one that wrote it with
+-- in either order. The event that only named the lot is deleted without it, the last event left with
 -- it.
 test_restate_two_events_into_one_lot : Script ()
 test_restate_two_events_into_one_lot = do
@@ -803,14 +806,79 @@ test_restate_two_events_into_one_lot = do
       [a, b] <- mapA (stateOf env) ["S-A1", "S-A2"]
       _ <- applyOps env written
       total env >>= (=== 1000.0)
-      restateOpsFails env "which wrote security S-N" [RestateDelete writer, again a]
       _ <- restateOps env
         [ RestateDelete other, again b, RestateEdit (OcfRecordDataStockIssuance lot with quantity = 600.0)
         , RestateSetState (restatementOf a) with
             security_id = "S-N"; issue_date = eventDate; last_event_date = eventDate; origin_transaction_id = "ISS-S-N" ]
       total env >>= (=== 1000.0)
+      restateOpsFails env "which wrote security S-N" [RestateDelete writer, again a]
       _ <- restateOps env ([RestateDelete writer, again a] <> gone "S-N")
       total env >>= (=== 1000.0)
+
+-- Which of two events wrote a shared lot is only their order, so the wrong one goes and the lot stays for
+-- the other, even one that hold history keeps for good.
+test_restate_shared_lot_stays_for_the_other_event : Script ()
+test_restate_shared_lot_stays_for_the_other_event = forA_ [True, False] \wrong_wrote -> do
+  env <- standardBook
+  a <- stateOf env "S-A1"
+  let lot = issuance "S-N" "SH-A" "CLS-A" 1000.0 eventDate
+      convert id sec quantity_converted writes = ApplyStockConversion with
+        conversion = StockConversionOcfData with
+          id; date = eventDate; quantity_converted; security_id = sec; comments = []
+          resulting_security_ids = ["S-N"]; balance_security_id = None
+        resulting = if writes then [lot] else []; balance = None
+      wrong = convert "E-1" "S-A1" 600.0 wrong_wrote
+      right = convert "E-2" "S-A2" 400.0 (not wrong_wrote)
+  _ <- applyOps env (if wrong_wrote then [wrong, right] else [right, wrong])
+  moveLot env "S-N" (D.date 2024 D.Apr 1)
+  n <- stateOf env "S-N"
+  let correct = map UpdateCorrect
+        [ RestateDelete (ObjectKey OcfObjectTypeTxStockConversion "E-1"), again a, RestateEdit (OcfRecordDataStockIssuance lot with quantity = 400.0)
+        , RestateSetState (restatementOf n) with quantity = 400.0 ]
+  when wrong_wrote do
+    inputs <- allInputs env
+    other <- recordCidOf env "E-2"
+    updateWithFails env (inputs with records = filter (/= other) inputs.records)
+      "unless another event that results in it is among the inputs" correct
+  _ <- updateOps env correct
+  total env >>= (=== 1000.0)
+
+-- A chain is collapsed onto its last lot from its start, one event a restatement: in one, the lot
+-- between them counts as a source whose shares could be back.
+test_restate_chain_collapsed_from_its_start : Script ()
+test_restate_chain_collapsed_from_its_start = do
+  env <- standardBook
+  _ <- applyOps env [moved "TR-1" "S-A2" 400.0 "S-B" None eventDate]
+  _ <- applyOps env [moved "TR-2" "S-B" 400.0 "S-C" None eventDate]
+  let first = [RestateDelete (ObjectKey OcfObjectTypeTxStockTransfer "TR-1"), RestateDelete (stockIssuanceKey "ISS-S-A2")]
+      second = [RestateDelete (ObjectKey OcfObjectTypeTxStockTransfer "TR-2"), RestateDelete (stockIssuanceKey "ISS-S-B")]
+  restateOpsFails env "which wrote security S-C, deletes the security's stock issuance" (first <> second)
+  _ <- restateOps env first
+  _ <- restateOps env second
+  total env >>= (=== 1000.0)
+
+-- An acceleration left on a lot a correction deleted can still be deleted when the security ID stays
+-- claimed: the lot went with the record that consumed it, an ID was derived from it, or its own was.
+test_restate_acceleration_left_on_a_deleted_lot : Script ()
+test_restate_acceleration_left_on_a_deleted_lot = forA_ [0, 1, 2] \kind -> do
+  env <- standardBook
+  a <- stateOf env "S-A2"
+  let sec = if kind == 2 then derived env "S-A2" 0 DerivedRoleResultingSecurity 0 else "S-B"
+      accId = derived env sec 0 DerivedRoleEvent 0
+      undo = [RestateDelete (ObjectKey OcfObjectTypeTxStockTransfer "TR-1"), again a]
+  _ <- applyOps env [moved "TR-1" "S-A2" 400.0 sec None eventDate]
+  when (kind == 1) do
+    _ <- applyRecords env [OcfRecordDataStockAcceptance (StockAcceptanceOcfData with id = accId; date = eventDate; security_id = sec; comments = [])]
+    pure ()
+  _ <- applyRecords env [accelerationRecord ((acceleration "VA-1" sec 10.0) with date = eventDate)]
+  _ <- if kind == 0
+    then do
+      _ <- applyOps env [moved "TR-2" sec 400.0 "S-C" None eventDate]
+      restateOps env (undo <> [RestateDelete (ObjectKey OcfObjectTypeTxStockTransfer "TR-2"), RestateDelete (stockIssuanceKey ("ISS-" <> sec))] <> gone "S-C")
+    else restateOps env (undo <> gone sec)
+  total env >>= (=== 1000.0)
+  _ <- restateOps env [RestateDelete (ObjectKey OcfObjectTypeTxVestingAcceleration "VA-1")]
+  hasRecord env "VA-1" >>= (=== False)
 
 -- A transfer of `q` shares to SH-B, with the balance kept by SH-A for a partial one.
 moved : Text -> Text -> Decimal -> Text -> Optional (Text, Decimal) -> Date -> ApplyOperation

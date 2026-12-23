@@ -66,8 +66,9 @@ after the ledger date. An acceleration or a terminal event may be dated before t
 a terminal event even before its issuance. An acceleration dated before a split the lot has taken is
 scaled by it; a terminal event dated so is refused until the SDK restates the lot to a date before
 the split (`RestateSetState`, with its issuance among the inputs), which an open hold prevents, as
-does a hold placed or lifted after the event's date. A retraction carries no quantity, so for it a
-split between does not matter. On a lot that vests by tranches, an acceleration written after a
+does a hold placed or lifted after the event's date, or an issuance itself dated on or after the
+split: correct one of the two dates first. A retraction carries no quantity, so for it a split
+between does not matter. On a lot that vests by tranches, an acceleration written after a
 later-dated one takes that one's shares first, so the lot vests less than in date order, never more:
 the SDK restates its vesting in the same write.
 
@@ -82,16 +83,23 @@ a trade wrote, whose issuance is never edited. The register does not compare ves
 
 A stock event is deleted whole, in one restatement: each lot it consumed is recreated or its
 issuance deleted, and the lots it wrote go too, unless every lot it consumed goes and no event
-deleted with it wrote one. A stock issuance whose lot a record consumed is deleted only with that
-record. So an event whose output is never deleted (a register-chosen ID, or hold history) is not
-deleted while its source comes back; correct it with new records.
+deleted with it wrote one, or a conversion or reissuance that stays results in the lot too (give it,
+with the shard covering its `unwritten_output` mark). To collapse a chain of events onto its last
+lot, delete it from its start, one event an update. A stock issuance whose lot a record consumed is
+deleted only with that record. So an event that wrote an issuance under a register-chosen ID is
+never deleted, and one whose output has hold history and no other event is not deleted while its
+source comes back; correct them with new records. Delete a lot's accelerations with its issuance:
+the register cannot see one left behind, which is on no lot. It can still be deleted later, with the
+shard covering the security's `retired_output` mark or its released ID.
 
 To write an event again under the same security IDs after its lot moved on, recreate that lot with
 `derived_ids` False, end it and delete its issuance, all in the restatement that deletes the record
 that consumed it. The ledger cannot check a recreated state, so the SDK gives a `seq` above every
 one the security used, those of the write that ended it included, and `derived_ids` True when the
-ended state has it or any record of the book has an ID derived from the security: one derived in the
-write that ended it is in no state on the ledger.
+ended state has it or an ID, an object's or a security's, was ever derived from the security: one
+derived in the write that ended it is in no state on the ledger, and one of a record since deleted
+would be derived a second time once the security starts again at seq 0. When in doubt, give True and
+write the corrected lot under a new security ID.
 
 The register refuses an incomplete deletion, not every wrong correction. Before the write, the SDK
 checks that:
@@ -107,7 +115,9 @@ checks that:
 Several conversions or reissuances may result in one stock lot. One of them writes it, whole, and
 the others name it. A split window that finds their sources in different units (one stated, one
 scaled) has no single way to settle that lot, and the register does not see it: the SDK checks for
-it before the first settlement.
+it before the first settlement, and for one event whose source and named lot are in different units.
+Transfers do not share a lot: OCF issues each transferee's shares anew, and the lots a transfer
+writes hold exactly its quantity.
 
 A split may take any date OCF allows: backdated, in the future, on another split's date or before
 it. Recording one on its frozen class opens a split window, closed by `UpdateUnfreezeClass`. While
@@ -175,12 +185,14 @@ complete before it unfreezes.
      other than 0 under a ratio that is not a whole number (an acceleration only when the issuance
      is stated and names tranches or vesting terms): S applies to the record, or to the result, on
      its own, so it would no longer read in its source's units. The register refuses the issuance's
-     settlement for each but an acceleration, by the inputs step 3 asks for. They do not date an
-     acceleration, which takes no shares, so it is refused only when it is among the inputs, and the
-     check for one left out is the SDK's: it would read in other units than its lot, though no share
-     count would change. A retraction, an acceptance, a vesting start or event, and a consolidation
-     or reissuance with no result in C carry no quantity of C, so they do not stop the settlement,
-     whatever their date;
+     settlement for each but an acceleration and a reissuance into a stock lot it only named (a
+     primary issuance or another event's), by the inputs step 3 asks for: the check for that
+     reissuance is the SDK's, or the lot would take S on shares already stated after it. Those
+     inputs do not date an acceleration, which takes no shares, so it is refused only when it is
+     among the inputs, and the check for one left out is the SDK's: it would read in other units
+     than its lot, though no share count would change. A retraction, an acceptance, a vesting start
+     or event, and a consolidation or reissuance with no result in C carry no quantity of C, so they
+     do not stop the settlement, whatever their date;
    - a positive quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div_at`
      vectors);
    - a scaled issuance whose tranches total 10^28 shares or more once scaled, beyond a Decimal
@@ -211,7 +223,9 @@ complete before it unfreezes.
    - an event whose settlement would exceed the synchronizer's request size (10 MB by default). It
      reads every source's and output's issuance and, for each dated on or after Ds, up to three ID
      shards, so in a large book it can be over ten times the size of the event itself: about 2.5 KB
-     for each source of a consolidation, or some 4,000 sources.
+     for each source of a consolidation, or some 4,000 sources. Writing, editing or deleting an
+     event reads its sources and outputs too, so one of several thousand meets the same limit
+     outside a window: raise the synchronizer's maximum request size for such a book.
 
    The register does not check that a lineage still sums after a correction. An ended source is not
    on the ledger to read, so it takes as written an edit of an event's quantity, of its balance's
