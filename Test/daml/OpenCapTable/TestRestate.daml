@@ -4,6 +4,7 @@ module OpenCapTable.TestRestate where
 import DA.Assert ((===))
 import DA.Foldable (forA_)
 import qualified DA.Date as D
+import DA.List ((!!))
 import Daml.Script
 
 import Fairmint.OpenCapTable.CapTable
@@ -17,9 +18,12 @@ import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
 import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
 import Fairmint.OpenCapTable.OCF.Stakeholder (OcfName(..))
 import Fairmint.OpenCapTable.OCF.StockAcceptance (StockAcceptanceOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockCancellation (StockCancellationOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockConsolidation (StockConsolidationOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockRetraction (StockRetractionOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..))
 import OpenCapTable.Harness
-import OpenCapTable.StockHelpers (recordSplit)
+import OpenCapTable.StockHelpers (eventDate, recordSplit)
 
 test_restate_edit_record : Script ()
 test_restate_edit_record = do
@@ -242,6 +246,7 @@ test_restate_recreate_needs_consuming_record_delete = do
         accelerated_since_snapshot = None
         seq = Some 5
         hold_events_through = None
+        derived_ids = False
   restateOpsFails env "only with the deletion of the record that consumed it" [RestateSetState restored]
   restateOpsFails env "give a seq" [RestateSetState restored with seq = None]
   _ <- restateOps env [RestateDelete "RET-1", RestateSetState restored]
@@ -249,11 +254,11 @@ test_restate_recreate_needs_consuming_record_delete = do
   s.seq === 5
   s.quantity === 400.0
 
--- A restatement may move a state's last event date back, to correct a misdated event, when no split
--- of its class lies between the two dates (the stated quantity's units stay the same); across a split
--- it may not. The state's own invariants still hold (it never predates its issuance).
-test_restate_never_moves_last_event_back : Script ()
-test_restate_never_moves_last_event_back = do
+-- A restatement may move a state's last event date back, to correct a misdated event or to write one
+-- dated before it, across a split of its class too: the quantity must then be the issuance's in that
+-- date's units. The state's own invariants still hold (it never predates its issuance).
+test_restate_moves_last_event_back : Script ()
+test_restate_moves_last_event_back = do
   env <- standardBook
   dateLot env "S-A1" (D.date 2025 D.Jun 1)
   s <- stateOf env "S-A1"
@@ -262,15 +267,44 @@ test_restate_never_moves_last_event_back = do
   restateOpsFails env "precondition" [RestateSetState (restatementOf s) with issue_date = D.addDays s.last_event_date 1]
   _ <- restateOps env [RestateSetState (restatementOf s) with last_event_date = D.date 2024 D.Jun 1]
   (.last_event_date) <$> stateOf env "S-A1" >>= (=== D.date 2024 D.Jun 1)
-  -- With a split recorded in between, the date stays.
-  dateLot env "S-A1" (D.date 2025 D.Jun 1)
-  s2 <- stateOf env "S-A1"
   recordSplit env "SPLIT-BETWEEN" "CLS-A" 2.0 1.0 (D.date 2024 D.Sep 1)
-  restateOpsFails env "last event date back only within its class and split epoch"
-    [RestateSetState (restatementOf s2) with last_event_date = D.date 2024 D.Jun 1]
+  moveLot env "S-A1" (D.date 2025 D.Jun 1)
+  s2 <- stateOf env "S-A1"
+  s2.quantity === 2.0 * s.quantity
+  let back q = [RestateSetState (restatementOf s2) with last_event_date = D.date 2024 D.Jun 1; quantity = q]
+  restateOpsFails env "a restatement corrects both" (back s2.quantity)
+  _ <- restateOps env (back s.quantity)
+  moveLot env "S-A1" (D.date 2025 D.Jun 2)
+  (.quantity) <$> stateOf env "S-A1" >>= (=== s2.quantity)
+
+-- A cancellation that arrives late, dated before a split its lot has taken, is written after the lot is
+-- restated to a date before the split, a lot whose holds all came before the event included. The
+-- balance takes the split.
+test_restate_late_cancellation_dated_before_a_split : Script ()
+test_restate_late_cancellation_dated_before_a_split = do
+  env <- standardBook
+  let early = D.date 2025 D.Mar 1
+  moveLot env "S-A2" early
+  recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 (D.date 2025 D.May 1)
+  onDate (D.date 2025 D.Jun 10)
+  held <- stateOf env "S-A2"
+  _ <- restateOps env [RestateSetState (restatementOf held) with last_event_date = D.date 2025 D.Jun 10; quantity = 800.0]
+  s <- stateOf env "S-A2"
+  let april = D.date 2025 D.Apr 20
+      late = ApplyStockCancellation with
+        cancellation = StockCancellationOcfData with
+          id = "CX-1"; date = april; quantity = 40.0; reason_text = "x"; security_id = "S-A2"
+          balance_security_id = Some "S-B"; comments = []
+        balance = Some (issuance "S-B" "SH-A" "CLS-A" 360.0 april)
+      back = (restatementOf s) with last_event_date = early; quantity = 400.0
+  applyOpsFails env "precedes a split of stock class CLS-A" [late]
+  restateOpsFails env "a restatement corrects both" [RestateSetState back with quantity = 800.0]
+  _ <- updateOps env [UpdateCorrect (RestateSetState back), UpdateCreate late]
+  moveLot env "S-B" (D.date 2025 D.Jun 10)
+  (.quantity) <$> stateOf env "S-B" >>= (=== 720.0)
 
 -- Deleting a stock issuance must show its lot is gone: its state ends in the same restatement, or
--- the record that consumed it is among the inputs. Otherwise a reissue could give the security a
+-- the record that consumed it is deleted with it. Otherwise a reissue could give the security a
 -- second state, and a held lot would lose the origin its draw copies.
 test_restate_issuance_delete_needs_its_lot_gone : Script ()
 test_restate_issuance_delete_needs_its_lot_gone = do
@@ -302,10 +336,10 @@ test_restate_security_id_stays_claimed_after_events = do
   s' <- stateOf env "S-A3"
   s'.seq === 0
 
--- A lot a recorded event consumed is gone, so its issuance can be deleted with that record among
--- the inputs; the security ID stays claimed, since the event used it.
-test_restate_issuance_delete_after_its_consumer : Script ()
-test_restate_issuance_delete_after_its_consumer = do
+-- The issuance of a lot a recorded event consumed stays while that record does, which could never be
+-- corrected without it; with it, the security ID stays claimed, since the event used it.
+test_restate_issuance_delete_with_its_consumer : Script ()
+test_restate_issuance_delete_with_its_consumer = do
   env <- standardBook
   let ret = StockRetractionOcfData with id = "RET-1"; date = D.date 2024 D.Mar 1; reason_text = "x"; security_id = "S-A2"; comments = []
   _ <- applyRecords env [OcfRecordDataStockRetraction ret]
@@ -316,7 +350,8 @@ test_restate_issuance_delete_after_its_consumer = do
       batch_id = None
       inputs = inputs with records = filter (/= retCid) inputs.records
       operations = [UpdateCorrect (RestateDelete "ISS-S-A2")])
-  _ <- restateOps env [RestateDelete "ISS-S-A2"]
+  restateOpsFails env "stock issuance ISS-S-A2 was consumed by record RET-1, which stays" [RestateDelete "ISS-S-A2"]
+  _ <- restateOps env [RestateDelete "ISS-S-A2", RestateDelete "RET-1"]
   hasRecord env "ISS-S-A2" >>= (=== False)
   applyRecordsFails env "security ID already used: S-A2" [OcfRecordDataStockIssuance (issuance "S-A2" "SH-A" "CLS-A" 400.0 d2024)]
 
@@ -411,6 +446,34 @@ test_restate_class_deleted_before_a_lot_moves_out_of_it = forA_ [True, False] \c
   hasRecord env "CLS-X" >>= (=== False)
   hasRecord env "ISS-S-X" >>= (=== True)
 
+-- So does a live lot, its state and its issuance in either order too.
+test_restate_class_deleted_before_a_live_lot_moves_out_of_it : Script ()
+test_restate_class_deleted_before_a_live_lot_moves_out_of_it = forA_ [[0, 1, 2], [0, 2, 1], [1, 0, 2], [2, 0, 1], [2, 1, 0]] \order -> do
+  env <- standardBook
+  _ <- applyRecords env
+    [ OcfRecordDataStockClass (stockClass "CLS-X")
+    , OcfRecordDataStockIssuance (issuance "S-X" "SH-A" "CLS-X" 100.0 d2024) ]
+  s <- stateOf env "S-X"
+  let ops =
+        [ RestateDelete "CLS-X"
+        , RestateSetState (restatementOf s) with stock_class_id = "CLS-A"
+        , RestateEdit (OcfRecordDataStockIssuance (issuance "S-X" "SH-A" "CLS-A" 100.0 d2024)) ]
+  _ <- restateOps env (map (ops !!) order)
+  hasRecord env "CLS-X" >>= (=== False)
+  (\st -> (st.stock_class_id, st.quantity)) <$> stateOf env "S-X" >>= (=== ("CLS-A", 100.0))
+
+-- And a lot of the class ends after it as well as before it.
+test_restate_class_deleted_before_a_lot_of_it_ends : Script ()
+test_restate_class_deleted_before_a_lot_of_it_ends = do
+  env <- standardBook
+  _ <- applyRecords env
+    [ OcfRecordDataStockClass (stockClass "CLS-X")
+    , OcfRecordDataStockIssuance (issuance "S-X" "SH-A" "CLS-X" 100.0 d2024) ]
+  _ <- restateOps env
+    [RestateDelete "CLS-X", RestateEndState "S-X", RestateDelete "ISS-S-X"]
+  hasRecord env "CLS-X" >>= (=== False)
+  hasState env "S-X" >>= (=== False)
+
 -- A successor keeps its origin issuance; an end needs the deletion of the security's own issuance.
 test_restate_successor_keeps_its_origin : Script ()
 test_restate_successor_keeps_its_origin = do
@@ -447,7 +510,7 @@ test_restate_consumer_is_found_after_the_write_changed_it = do
       other = UpdateCreate (ApplyRecord (OcfRecordDataStakeholder (stakeholderData "SH-C")))
   _ <- applyRecords env [OcfRecordDataStockRetraction ret]
   _ <- restateOps env [RestateEdit (OcfRecordDataStockRetraction ret with reason_text = "corrected"), edited]
-  updateOpsFails env "only with the end of security S-A2's state"
+  updateOpsFails env "which consumed security S-A2, recreates the security's state or deletes its stock issuance"
     [UpdateCorrect (RestateDelete "RET-1"), other, UpdateCorrect (RestateDelete "ISS-S-A2")]
   _ <- updateOps env [UpdateCorrect (RestateDelete "RET-1"), UpdateCorrect (RestateDelete "ISS-S-A2"), other]
   hasRecord env "ISS-S-A2" >>= (=== False)
@@ -470,3 +533,198 @@ test_restate_security_id_released_without_derived_ids = do
   _ <- restateOps env [RestateDelete "ISS-S-A1", RestateEndState "S-A1"]
   applyRecordsFails env "security ID already used: S-A1" [OcfRecordDataStockIssuance (issuance "S-A1" "SH-A" "CLS-A" 600.0 d2024)]
 
+-- A recreated state is the writer's word on whether an ID was ever derived from its security: without
+-- one, ending it frees the security ID; with one, the ID stays claimed.
+test_restate_recreated_state_says_whether_ids_were_derived : Script ()
+test_restate_recreated_state_says_whether_ids_were_derived = forA_ [False, True] \derived_ids -> do
+  env <- standardBook
+  s <- stateOf env "S-A2"
+  _ <- applyOps env [cancelled "CX-1" "S-A2" 400.0]
+  _ <- restateOps env ([RestateDelete "CX-1", RestateSetState (restatementOf s) with seq = Some (s.seq + 1); derived_ids] <> gone "S-A2")
+  let reissued = [OcfRecordDataStockIssuance (issuance "S-A2" "SH-A" "CLS-A" 400.0 d2024)]
+  if derived_ids
+    then applyRecordsFails env "security ID already used: S-A2" reissued
+    else applyRecords env reissued >> total env >>= (=== 1000.0)
+
+-- A stock event is deleted with the lots it wrote, so its shares never count twice beside the lot
+-- its deletion recreates. A lot it wrote that was deleted before it counts as gone.
+test_restate_event_deleted_with_its_outputs : Script ()
+test_restate_event_deleted_with_its_outputs = do
+  env <- standardBook
+  s <- stateOf env "S-A2"
+  let partial = moved "TR-1" "S-A2" 300.0 "S-B" (Some ("S-R", 100.0)) eventDate
+      undo = [RestateDelete "TR-1", again s]
+  _ <- applyOps env [partial]
+  restateOpsFails env "which wrote security S-B, deletes the security's stock issuance" undo
+  restateOpsFails env "which wrote security S-R, deletes the security's stock issuance" (undo <> gone "S-B")
+  _ <- restateOps env (undo <> gone "S-B" <> gone "S-R")
+  total env >>= (=== 1000.0)
+  s2 <- stateOf env "S-A2"
+  _ <- applyOps env [partial]
+  _ <- restateOps env (gone "S-B")
+  _ <- restateOps env ([RestateDelete "TR-1", again s2] <> gone "S-R")
+  total env >>= (=== 1000.0)
+
+-- An output not among the inputs is not taken for a deleted one.
+test_restate_event_delete_needs_its_outputs : Script ()
+test_restate_event_delete_needs_its_outputs = do
+  env <- standardBook
+  s <- stateOf env "S-A2"
+  _ <- applyOps env [moved "TR-1" "S-A2" 400.0 "S-B" None eventDate]
+  inputs <- allInputs env
+  output <- recordCidOf env "ISS-S-B"
+  updateWithFails env (inputs with records = filter (/= output) inputs.records)
+    "needs security S-B's issuance among its inputs" [UpdateCorrect (RestateDelete "TR-1"), UpdateCorrect (again s)]
+
+-- An event and its source may go while the lot it wrote stays, as an issuance of its own.
+test_restate_output_kept_without_its_source : Script ()
+test_restate_output_kept_without_its_source = do
+  env <- standardBook
+  _ <- applyOps env [moved "TR-1" "S-A2" 400.0 "S-B" None eventDate]
+  _ <- restateOps env [RestateDelete "TR-1", RestateDelete "ISS-S-A2"]
+  total env >>= (=== 1000.0)
+
+-- An issuance under a register-chosen ID is never deleted, so an event that wrote one is not either
+-- while its source comes back. Nor does the source, recreated, ended and issued again, free its IDs
+-- for a second event to derive the kept output's again.
+test_restate_event_with_a_derived_output_stays : Script ()
+test_restate_event_with_a_derived_output_stays = do
+  env <- standardBook
+  s <- stateOf env "S-A2"
+  s.derived_ids === False
+  let sec = derived env "S-A2" 0 DerivedRoleResultingSecurity 0
+      output = (issuance sec "SH-B" "CLS-A" 400.0 eventDate) with id = derived env "S-A2" 0 DerivedRoleResultingIssuance 0
+      refused = updateOpsFails env "deletes the security's stock issuance in the same restatement"
+      ApplyStockTransfer with transfer; resulting = _; balance = _ = moved "TR-1" "S-A2" 400.0 sec None eventDate
+  _ <- applyOps env [ApplyStockTransfer with transfer; resulting = [output]; balance = None]
+  refused (map UpdateCorrect [RestateDelete "TR-1", again s])
+  refused (map UpdateCorrect ([RestateDelete "TR-1", again s] <> gone "S-A2")
+    <> [UpdateCreate (ApplyRecord (OcfRecordDataStockIssuance (issuance "S-A2" "SH-A" "CLS-A" 400.0 d2024)))])
+  total env >>= (=== 1000.0)
+
+-- Nor is an event deleted while a record that consumed a lot it wrote stays.
+test_restate_event_delete_needs_what_followed : Script ()
+test_restate_event_delete_needs_what_followed = do
+  env <- standardBook
+  s <- stateOf env "S-A2"
+  _ <- applyOps env [moved "TR-1" "S-A2" 400.0 "S-B" None eventDate]
+  _ <- applyOps env [moved "TR-2" "S-B" 400.0 "S-C" None eventDate]
+  restateOpsFails env "stock issuance ISS-S-B was consumed by record TR-2, which stays"
+    [RestateDelete "TR-1", again s, RestateDelete "ISS-S-B"]
+  -- Shares kept two events down count twice as well when the lot between them and the source goes.
+  let undo = [RestateDelete "TR-2", RestateDelete "TR-1", RestateDelete "ISS-S-B"]
+  forA_ [undo, reverse undo] \ops ->
+    restateOpsFails env "which wrote security S-C, deletes the security's stock issuance" (ops <> [again s])
+  _ <- restateOps env (undo <> [again s] <> gone "S-C")
+  total env >>= (=== 1000.0)
+
+-- The lot a deleted record ended is recreated with the deletion, or its issuance goes too: a later
+-- write could do neither.
+test_restate_ended_lot_recreated_with_the_deletion : Script ()
+test_restate_ended_lot_recreated_with_the_deletion = do
+  env <- standardBook
+  s <- stateOf env "S-A2"
+  _ <- applyOps env [cancelled "CX-1" "S-A2" 400.0]
+  restateOpsFails env "which consumed security S-A2, recreates the security's state or deletes its stock issuance" [RestateDelete "CX-1"]
+  _ <- restateOps env [RestateDelete "CX-1", again s]
+  total env >>= (=== 1000.0)
+  _ <- applyOps env [cancelled "CX-1" "S-A2" 400.0]
+  _ <- restateOps env [RestateDelete "CX-1", RestateDelete "ISS-S-A2"]
+  total env >>= (=== 600.0)
+
+-- Every source of a deleted consolidation comes back, not only one of them.
+test_restate_every_source_recreated : Script ()
+test_restate_every_source_recreated = do
+  env <- standardBook
+  [a, b] <- mapA (stateOf env) ["S-A1", "S-A2"]
+  _ <- applyOps env [ApplyStockConsolidation with
+    consolidation = StockConsolidationOcfData with
+      id = "CONS-1"; date = eventDate; resulting_security_id = "S-R"; security_ids = ["S-A1", "S-A2"]; comments = []; reason_text = None
+    resulting_issuance = issuance "S-R" "SH-A" "CLS-A" 1000.0 eventDate]
+  let undo = RestateDelete "CONS-1" :: gone "S-R"
+  restateOpsFails env "which consumed security S-A2, recreates" (undo <> [again a])
+  _ <- restateOps env (undo <> [again a, again b])
+  total env >>= (=== 1000.0)
+
+-- A misdated transfer whose lot moved on is undone and written again under the same IDs, in one write
+-- or one event a write: its lot, recreated as one no event derived an ID from, ends with its issuance
+-- and frees its security ID.
+test_restate_history_written_again_under_its_ids : Script ()
+test_restate_history_written_again_under_its_ids = do
+  env <- standardBook
+  let onward = moved "TR-2" "S-B" 400.0 "S-C" None eventDate
+      undoOnward b = RestateDelete "TR-2" :: gone "S-C" <> [again b]
+      undoFirst a = gone "S-B" <> [RestateDelete "TR-1", again a]
+      write firstDate = do
+        a <- stateOf env "S-A2"
+        _ <- applyOps env [moved "TR-1" "S-A2" 400.0 "S-B" None firstDate]
+        b <- stateOf env "S-B"
+        b.issue_date === firstDate
+        _ <- applyOps env [onward]
+        total env >>= (=== 1000.0)
+        pure (a, b)
+  (a, b) <- write eventDate
+  _ <- updateOps env (map UpdateCorrect (undoOnward b <> undoFirst a)
+    <> map UpdateCreate [moved "TR-1" "S-A2" 400.0 "S-B" None (D.addDays eventDate (-3)), onward])
+  total env >>= (=== 1000.0)
+  _ <- restateOps env (undoOnward b)
+  -- The lot the write above recreated ended one seq on.
+  let a2 = a with seq = a.seq + 1
+  _ <- restateOps env (undoFirst a2)
+  _ <- write (D.addDays eventDate (-5))
+  pure ()
+
+-- A replaced transfer whose old output is cancelled in the same write is balanced, and still refused:
+-- the writer issues that lot again and cancels it.
+test_restate_kept_output_cancelled_in_the_same_write : Script ()
+test_restate_kept_output_cancelled_in_the_same_write = do
+  env <- standardBook
+  s <- stateOf env "S-A2"
+  _ <- applyOps env [moved "TR-1" "S-A2" 400.0 "S-B" None eventDate]
+  let undo = map UpdateCorrect [RestateDelete "TR-1", again s]
+      cancel = UpdateCreate (cancelled "CX-1" "S-B" 400.0)
+  updateOpsFails env "which wrote security S-B" (undo <> [cancel])
+  _ <- updateOps env (undo <> map UpdateCorrect (gone "S-B")
+    <> [UpdateCreate (ApplyRecord (OcfRecordDataStockIssuance (issuance "S-B" "SH-B" "CLS-A" 400.0 eventDate))), cancel])
+  total env >>= (=== 1000.0)
+
+-- An output moved over a split from its event keeps its shares when its quantity is brought into the
+-- new units, so the register takes the move and leaves the comparison to the SDK.
+test_restate_output_moved_across_a_split : Script ()
+test_restate_output_moved_across_a_split = do
+  env <- standardBook
+  _ <- applyOps env [moved "TR-1" "S-A2" 400.0 "S-B" None eventDate]
+  recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 (D.date 2024 D.Apr 1)
+  s <- stateOf env "S-B"
+  let after = D.date 2024 D.May 1
+  onDate after
+  _ <- restateOps env
+    [ RestateEdit (OcfRecordDataStockIssuance (issuance "S-B" "SH-B" "CLS-A" 800.0 after))
+    , RestateSetState (restatementOf s) with issue_date = after; last_event_date = after; quantity = 800.0 ]
+  (.quantity) <$> stateOf env "S-B" >>= (=== 800.0)
+
+-- A transfer of `q` shares to SH-B, with the balance kept by SH-A for a partial one.
+moved : Text -> Text -> Decimal -> Text -> Optional (Text, Decimal) -> Date -> ApplyOperation
+moved id source q to rest date = ApplyStockTransfer with
+  transfer = StockTransferOcfData with
+    id; date; security_id = source; quantity = q; resulting_security_ids = [to]
+    balance_security_id = fst <$> rest; comments = []; consideration_text = None
+  resulting = [issuance to "SH-B" "CLS-A" q date]
+  balance = (\(sec, left) -> issuance sec "SH-A" "CLS-A" left date) <$> rest
+
+cancelled : Text -> Text -> Decimal -> ApplyOperation
+cancelled id sec quantity = ApplyStockCancellation with
+  cancellation = StockCancellationOcfData with
+    id; date = eventDate; quantity; reason_text = "x"; security_id = sec; balance_security_id = None; comments = []
+  balance = None
+
+-- Recreates a lot whose consuming record is deleted, as it was when `s` was read.
+again : StockSecurity -> RestateOperation
+again s = RestateSetState (restatementOf s) with seq = Some (s.seq + 1)
+
+-- Ends a live lot and deletes its issuance.
+gone : Text -> [RestateOperation]
+gone sec = [RestateEndState sec, RestateDelete ("ISS-" <> sec)]
+
+total : Env -> Script Decimal
+total env = sum . map (\(_, s) -> s.quantity) <$> statesOf env
