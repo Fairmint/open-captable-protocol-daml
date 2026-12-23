@@ -70,13 +70,14 @@ a trade wrote, whose issuance is never edited. The register does not compare ves
 
 A stock event is deleted whole, in one restatement: each lot it consumed is recreated or its
 issuance deleted, and the lots it wrote go too, unless every lot it consumed goes and no event
-deleted with it wrote one. To collapse a chain of events onto its last lot, delete it from its
-start, one event an update. A stock issuance whose lot a record consumed is deleted only with that
-record. So an event that wrote an issuance under a register-chosen ID is never deleted, and one
-whose output has hold history is not deleted while its source comes back; correct them with new
-records. Delete a lot's accelerations with its issuance: the register cannot see one left behind,
-which is on no lot. It can still be deleted later, with the shard covering the security's
-`retired_output` mark or its released ID.
+deleted with it wrote one, or a conversion or reissuance that stays results in the lot too (give it,
+with the shard covering its `unwritten_output` mark). To collapse a chain of events onto its last
+lot, delete it from its start, one event an update. A stock issuance whose lot a record consumed is
+deleted only with that record. So an event that wrote an issuance under a register-chosen ID is
+never deleted, and one whose output has hold history and no other event is not deleted while its
+source comes back; correct them with new records. Delete a lot's accelerations with its issuance:
+the register cannot see one left behind, which is on no lot. It can still be deleted later, with the
+shard covering the security's `retired_output` mark or its released ID.
 
 To write an event again under the same security IDs after its lot moved on, recreate that lot with
 `derived_ids` False, end it and delete its issuance, all in the restatement that deletes the record
@@ -101,7 +102,9 @@ checks that:
 Several conversions or reissuances may result in one stock lot. One of them writes it, whole, and
 the others name it. A split window that finds their sources in different units (one stated, one
 scaled) has no single way to settle that lot, and the register does not see it: the SDK checks for
-it before the first settlement.
+it before the first settlement, and for one event whose source and named lot are in different units.
+Transfers do not share a lot: OCF issues each transferee's shares anew, and the lots a transfer
+writes hold exactly its quantity.
 
 A split may take any date OCF allows: backdated, in the future, on another split's date or before
 it. Recording one on its frozen class opens a split window, closed by `UpdateUnfreezeClass`. While
@@ -169,12 +172,14 @@ complete before it unfreezes.
      other than 0 under a ratio that is not a whole number (an acceleration only when the issuance
      is stated and names tranches or vesting terms): S applies to the record, or to the result, on
      its own, so it would no longer read in its source's units. The register refuses the issuance's
-     settlement for each but an acceleration, by the inputs step 3 asks for. They do not date an
-     acceleration, which takes no shares, so it is refused only when it is among the inputs, and the
-     check for one left out is the SDK's: it would read in other units than its lot, though no share
-     count would change. A retraction, an acceptance, a vesting start or event, and a consolidation
-     or reissuance with no result in C carry no quantity of C, so they do not stop the settlement,
-     whatever their date;
+     settlement for each but an acceleration and a reissuance into a stock lot it only named (a
+     primary issuance or another event's), by the inputs step 3 asks for: the check for that
+     reissuance is the SDK's, or the lot would take S on shares already stated after it. Those
+     inputs do not date an acceleration, which takes no shares, so it is refused only when it is
+     among the inputs, and the check for one left out is the SDK's: it would read in other units
+     than its lot, though no share count would change. A retraction, an acceptance, a vesting start
+     or event, and a consolidation or reissuance with no result in C carry no quantity of C, so they
+     do not stop the settlement, whatever their date;
    - a positive quantity that floors to zero (`scaleAt`, mirrored by the `floor_mul_div_at`
      vectors);
    - a scaled issuance whose tranches total 10^28 shares or more once scaled, beyond a Decimal
