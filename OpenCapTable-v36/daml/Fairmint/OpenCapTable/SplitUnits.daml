@@ -63,6 +63,7 @@ import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
 import Fairmint.OpenCapTable.Types.Monetary (OcfMonetary(..))
 import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
 import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
+import Fairmint.OpenCapTable.VestingState (clampSchedule)
 
 -- =============================================================================
 -- OPERATIONS
@@ -312,15 +313,6 @@ splitUnitsEvent (touched, b) op = do
         (abort ("record " <> id <> " has an output dated before split " <> sp.split_id
           <> " in units the split already applies to" <> byHand))
       refuseFlooredPartition
-      -- A tranche lot folds an acceleration into its schedule, so its state, scaled as one
-      -- schedule, vests f(v + q) by the acceleration's date (v vested before it) where its
-      -- issuance's scaled tranches and this record give f(v) + f(q), which can be 10^-10 less: holds
-      -- would be bounded by shares no settled record vests. A whole ratio never floors.
-      case d of
-        OcfRecordDataVestingAcceleration _ | mode == SplitScaled && not (null first.vestings) && not (wholeSplit sp) ->
-          abort ("acceleration " <> id <> " is on security " <> head ev.sources <> ", which vests by tranches, and split "
-            <> sp.split_id <> " floors, so its settled tranches could vest more than its issuance and accelerations" <> byHand)
-        _ -> pure ()
       touched1 <- touchRecord op.record touched b1
       b2 <- case mode of
         SplitScaled -> do
@@ -511,15 +503,16 @@ scaledQuantity sp objectId field o x = do
       <> " to zero; retire the fraction with a record dated before the split, or withdraw the split"))
   pure x'
 
--- An issuance's tranches in the split's units at its offset, negative ones included. A schedule of zero tranches vests
--- nothing and stays one; a schedule that vested something must not vanish, which would leave the
--- issuance with no vesting.
-scaledVestings : RecordedSplit -> Text -> Decimal -> [OcfVesting] -> Update [OcfVesting]
-scaledVestings sp objectId o ts
-  | all (\t -> t.amount == 0.0) ts = pure ts
-  | otherwise = case scaleBalanceTranches sp.ratio o ts of
-      [] -> abort ("split " <> sp.split_id <> " floors every vesting tranche of stock issuance " <> objectId <> " to zero")
-      ts' -> pure ts'
+-- An issuance's tranches in the split's units at its offset, negative ones included. A schedule the
+-- lot vests nothing by (`clampSchedule`: zero tranches, a negative one, or any on zero shares) stays
+-- one, as the state's does: when every tranche floors away they stay as zero tranches, since an
+-- issuance with none would vest at once or on its terms. A schedule that vested something must not
+-- vanish.
+scaledVestings : RecordedSplit -> Decimal -> StockIssuanceOcfData -> Update [OcfVesting]
+scaledVestings sp o iss = case scaleBalanceTranches sp.ratio o iss.vestings of
+  [] | null (clampSchedule iss.quantity iss.vestings) -> pure (map (\t -> t with amount = 0.0) iss.vestings)
+     | otherwise -> abort ("split " <> sp.split_id <> " floors every vesting tranche of stock issuance " <> iss.id <> " to zero")
+  ts -> pure ts
 
 -- Whether a split's ratio is a whole number, so that it never floors: f(x + y) = f(x) + f(y).
 wholeSplit : RecordedSplit -> Bool
@@ -547,7 +540,7 @@ settleIssuance mode sp o iss (touched, b) = do
       e <- requireEpoch iss.stock_class_id b
       requireDateOrder sp e.splits ("stock issuance " <> iss.id) iss.date (Some iss.share_price.amount)
       quantity <- scaledQuantity sp iss.id "quantity" o iss.quantity
-      vestings <- scaledVestings sp iss.id o iss.vestings
+      vestings <- scaledVestings sp o iss
       b' <- rewriteRecord (OcfRecordDataStockIssuance iss with
         quantity; vestings; share_price = dividedPrice sp iss.share_price) b
       markSplitOffset key sp.split_id (splitOffset sp o) b'
@@ -579,7 +572,10 @@ requireEarlierEventsRead mode sp o iss b =
         <> sp.split_id <> " took its shares"))
     forA_ (recordsOn iss.security_id b) \(key, entry) -> do
       let quantityDate = case entry.ocf_data of
-            OcfRecordDataVestingAcceleration x -> Some x.date
+            -- It takes no shares, and a scaled lot's schedule took it in its own units, which floor alone
+            -- by at most 10^-10. On a fully vested issuance it accelerates nothing.
+            OcfRecordDataVestingAcceleration x
+              | mode == SplitStated && (not (null iss.vestings) || isSome iss.vesting_terms_id) -> Some x.date
             OcfRecordDataStockTransfer x -> Some x.date
             OcfRecordDataStockCancellation x -> Some x.date
             OcfRecordDataStockRepurchase x -> Some x.date
@@ -754,10 +750,9 @@ scanOffsets add o xs = case xs of
 -- front of its source, at the source's offset. An acceleration's quantity is of vesting, not a
 -- piece of the lot: it stands on its own (offset 0), and OCF stores any quantity, so one of zero
 -- or less, or one that floors to zero, accelerates nothing and is scaled toward zero like any
--- other. Each record floors on its own, so several on one lot on vesting terms may sum below its
--- state's accelerated shares, which are one total scaled whole (`applyOneAt`). On a tranche lot
--- the state folds them into its schedule, which they could no longer match, so
--- `splitUnitsEvent` refuses them under a ratio that floors.
+-- other. Each record floors on its own, so those on one lot may sum below what its state vests by
+-- them, by at most 10^-10 each: on vesting terms one total scaled whole (`applyOneAt`), on tranches a
+-- schedule they are folded into. A lot accelerated before a split and never settled reads the same.
 scaledEvent : RecordedSplit -> Decimal -> Text -> OcfRecordData -> Update (Optional OcfRecordData)
 scaledEvent sp o objectId d = case d of
   OcfRecordDataStockTransfer x -> do
