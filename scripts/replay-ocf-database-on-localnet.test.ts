@@ -438,9 +438,10 @@ void test('names the rule of a contract message and none of its data', () => {
     'Stock plan … stock class not found: …'
   );
   assert.equal(ruleOf('security hold is stopped', contractMessages), 'security … is stopped');
+  const typed = messagesIn('abort ("split " <> id <> " is a " <> show actual <> ", not one of " <> show types)');
   assert.equal(
-    ruleOf('Stock class split stock class is a OcfObjectTypeStockPlan, not one of [Zebulon]', contractMessages),
-    'Stock class split … is a …, not one of …'
+    ruleOf('split stock class is a OcfObjectTypeStockPlan, not one of [Zebulon]', typed),
+    'split … is a …, not one of …'
   );
   for (const other of ['Zebulon Quux 12,500.00', 'Zebulon is stopped', '']) {
     assert.equal(ruleOf(other, contractMessages), 'a message that is not one of the contracts');
