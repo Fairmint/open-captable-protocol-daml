@@ -1,6 +1,7 @@
 #!/usr/bin/env ts-node
 /**
- * Script to upgrade DAML package versions. Supports both major and minor version upgrades.
+ * Bumps a DAML package's version and every reference to it. `minor` increments the patch number; `major` renames the
+ * `-vNN` folder and resets the version to 0.0.1.
  *
  * Usage: npm run upgrade-package -- --package <name> --type <major|minor>
  *
@@ -30,7 +31,6 @@ interface PackageInfo {
 
 const ROOT_DIR = path.join(__dirname, '..');
 
-/** Parse command line arguments */
 function parseArgs(): UpgradeOptions {
   const args = process.argv.slice(2);
   let packageName = '';
@@ -57,7 +57,7 @@ function parseArgs(): UpgradeOptions {
   return { packageName, upgradeType };
 }
 
-/** Find the package folder that matches the given package name (returns highest version) */
+/** The highest `<packageName>-vNN` folder, else a folder named exactly `packageName`. */
 function findPackageFolder(packageName: string): string {
   const entries = fs.readdirSync(ROOT_DIR, { withFileTypes: true });
   let highestVersion = -1;
@@ -66,7 +66,6 @@ function findPackageFolder(packageName: string): string {
 
   for (const entry of entries) {
     if (entry.isDirectory()) {
-      // Match patterns like "OpenCapTable-v36", "OpenCapTableApi-v01", etc.
       const match = entry.name.match(new RegExp(`^${packageName}-(v(\\d+))$`, 'i'));
       if (match) {
         const version = parseInt(match[2], 10);
@@ -75,14 +74,12 @@ function findPackageFolder(packageName: string): string {
           highestFolder = entry.name;
         }
       }
-      // Also match exact name without version suffix (e.g., "CantonPayments")
       if (entry.name === packageName) {
         exactMatch = entry.name;
       }
     }
   }
 
-  // Prefer versioned folder over exact match
   if (highestFolder) {
     return highestFolder;
   }
@@ -93,7 +90,6 @@ function findPackageFolder(packageName: string): string {
   throw new Error(`Package folder not found for: ${packageName}`);
 }
 
-/** Read the daml.yaml file and extract version information */
 function readDamlYaml(folderPath: string): { name: string; version: string } {
   const yamlPath = path.join(ROOT_DIR, folderPath, 'daml.yaml');
   const content = fs.readFileSync(yamlPath, 'utf8');
@@ -105,16 +101,13 @@ function readDamlYaml(folderPath: string): { name: string; version: string } {
   };
 }
 
-/** Get package information for upgrade */
 function getPackageInfo(packageName: string, upgradeType: 'major' | 'minor'): PackageInfo {
   const currentFolder = findPackageFolder(packageName);
   const match = currentFolder.match(/^(.+)-(v(\d+))$/);
 
-  // Check if package has version suffix
   const hasVersionSuffix = match !== null;
 
   if (!hasVersionSuffix) {
-    // Package doesn't have version suffix (e.g., "CantonPayments")
     if (upgradeType === 'major') {
       throw new Error(
         `Package ${currentFolder} does not have a version suffix and does not support major upgrades. Only minor upgrades are supported.`
@@ -123,7 +116,6 @@ function getPackageInfo(packageName: string, upgradeType: 'major' | 'minor'): Pa
 
     const { version: currentFullVersion } = readDamlYaml(currentFolder);
 
-    // Minor upgrade - increment patch version
     const versionParts = currentFullVersion.split('.');
     if (versionParts.length !== 3) {
       throw new Error(`Invalid version format: ${currentFullVersion}`);
@@ -132,7 +124,7 @@ function getPackageInfo(packageName: string, upgradeType: 'major' | 'minor'): Pa
 
     return {
       currentFolder,
-      currentMajorVersion: '', // No major version for packages without suffix
+      currentMajorVersion: '',
       currentFullVersion,
       newFullVersion: versionParts.join('.'),
     };
@@ -157,7 +149,6 @@ function getPackageInfo(packageName: string, upgradeType: 'major' | 'minor'): Pa
     info.newFolder = `${baseName}-${info.newMajorVersion}`;
     info.newFullVersion = '0.0.1';
   } else {
-    // Minor upgrade - increment patch version
     const versionParts = currentFullVersion.split('.');
     if (versionParts.length !== 3) {
       throw new Error(`Invalid version format: ${currentFullVersion}`);
@@ -169,7 +160,6 @@ function getPackageInfo(packageName: string, upgradeType: 'major' | 'minor'): Pa
   return info;
 }
 
-/** Update daml.yaml file with new version */
 function updateDamlYaml(folderPath: string, newVersion: string, newName?: string): void {
   const yamlPath = path.join(ROOT_DIR, folderPath, 'daml.yaml');
   const content = fs.readFileSync(yamlPath, 'utf8');
@@ -184,7 +174,6 @@ function updateDamlYaml(folderPath: string, newVersion: string, newName?: string
   console.log(`✓ Updated ${yamlPath}`);
 }
 
-/** Recursively search and replace in files */
 function searchAndReplaceInFiles(
   directory: string,
   oldText: string,
@@ -199,7 +188,7 @@ function searchAndReplaceInFiles(
     for (const entry of entries) {
       const fullPath = path.join(dir, entry.name);
 
-      // Skip node_modules, build output, DAR backups (immutable history) and a local wiki checkout
+      // DAR backups are immutable history, and a local wiki checkout is another repository
       if (entry.isDirectory()) {
         if (
           ['node_modules', '.daml', '.git', 'lib', 'libs', 'generated', 'dars', 'published-dars', 'wiki'].includes(
@@ -228,12 +217,10 @@ function searchAndReplaceInFiles(
   return replacementCount;
 }
 
-/** Escape special characters for regex */
 function escapeRegExp(string: string): string {
   return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** Perform major upgrade */
 function performMajorUpgrade(info: PackageInfo): void {
   console.log('\n🚀 Performing MAJOR upgrade...\n');
   console.log(`Package: ${info.currentFolder}`);
@@ -241,7 +228,6 @@ function performMajorUpgrade(info: PackageInfo): void {
   console.log(`New version: ${info.newMajorVersion} (${info.newFullVersion})`);
   console.log();
 
-  // Step 1: Rename folder
   const oldPath = path.join(ROOT_DIR, info.currentFolder);
   const newPath = path.join(ROOT_DIR, info.newFolder!);
 
@@ -252,21 +238,18 @@ function performMajorUpgrade(info: PackageInfo): void {
   fs.renameSync(oldPath, newPath);
   console.log(`✓ Renamed folder: ${info.currentFolder} → ${info.newFolder}\n`);
 
-  // Step 2: Update daml.yaml in the renamed folder
   const newPackageName = info.currentFolder.replace(info.currentMajorVersion, info.newMajorVersion!);
   updateDamlYaml(info.newFolder!, info.newFullVersion, newPackageName);
   console.log();
 
-  // Step 3: Search and replace version strings
   console.log('Updating references across the repository...\n');
 
-  // Replace full version strings (e.g., "ExamplePackage-v01-0.2.3" → "ExamplePackage-v02-0.0.1")
+  // Full version strings first: replacing the folder name would leave them with the old version number.
   const oldFullVersionString = `${info.currentFolder}-${info.currentFullVersion}`;
   const newFullVersionString = `${info.newFolder}-${info.newFullVersion}`;
   console.log(`Replacing: ${oldFullVersionString} → ${newFullVersionString}`);
   searchAndReplaceInFiles(ROOT_DIR, oldFullVersionString, newFullVersionString);
 
-  // Replace major version strings (e.g., "CantonPayments" → "CantonPayments")
   console.log(`\nReplacing: ${info.currentFolder} → ${info.newFolder}`);
   searchAndReplaceInFiles(ROOT_DIR, info.currentFolder, info.newFolder!);
 
@@ -278,7 +261,6 @@ function performMajorUpgrade(info: PackageInfo): void {
   console.log(`4. Commit: git add -A && git commit -m "Upgrade ${info.newFolder} to ${info.newFullVersion}"`);
 }
 
-/** Perform minor upgrade */
 function performMinorUpgrade(info: PackageInfo): void {
   console.log('\n🔄 Performing MINOR upgrade...\n');
   console.log(`Package: ${info.currentFolder}`);
@@ -286,11 +268,9 @@ function performMinorUpgrade(info: PackageInfo): void {
   console.log(`New version: ${info.newFullVersion}`);
   console.log();
 
-  // Step 1: Update daml.yaml
   updateDamlYaml(info.currentFolder, info.newFullVersion);
   console.log();
 
-  // Step 2: Search and replace version strings
   console.log('Updating references across the repository...\n');
 
   const oldFullVersionString = `${info.currentFolder}-${info.currentFullVersion}`;
@@ -310,7 +290,6 @@ function performMinorUpgrade(info: PackageInfo): void {
   console.log(`4. Commit: git add -A && git commit -m "Upgrade ${info.currentFolder} to ${info.newFullVersion}"`);
 }
 
-/** Main function */
 function main(): void {
   try {
     const options = parseArgs();

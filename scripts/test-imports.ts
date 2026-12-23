@@ -48,7 +48,7 @@ try {
   }
 
   // The v36 factory is consumed per authorization, so the JSON records identities, never a contract ID. A network is
-  // absent until its factory exists; any entry present must belong to the current package (no v34 leftovers).
+  // absent until its factory exists; any entry present must belong to the current package.
   const ocp = require(`${rootPackage.name}/ocp-factory-contract-id.json`);
   if (ocp === null || typeof ocp !== 'object' || Array.isArray(ocp)) {
     throw new Error('OCP Factory JSON must be an object keyed by network');

@@ -409,10 +409,28 @@ npm run verify-package
 `--ocf-schema-dir` unless `../ocp-canton-sdk/libs/Open-Cap-Format-OCF` is checked out) and with the
 extension in `ocf-extension/`, whose schemas must amend no OCF schema.
 
-The LocalNet OCF replay and cross-participant traffic scripts drove the ledger through
-`ocp-canton-sdk`, which does not support v36 yet. They were removed and return with SDK support; the
-last versions are in git history, the scripts before `0a15f5c` and the `replay-ocf-database`
-workflow, with its `sdk_ref` input, at `7d693fa`.
+The `replay-ocf-database` workflow rebuilds every cap table of the dev or production OCF database on
+LocalNet and reports each object that the OCF schema, the SDK or the contracts refuse, by rule. It
+only reads the database, behind the `development-data` and `production-data` environments, and needs
+an `sdk_ref` until an SDK with v36 support is published. The report holds rules, counts and aliases
+of one run, and says how much of the database it covers: a run that did not finish every portal is
+`INCOMPLETE`, also when it was cut off, and one that found no object is `EMPTY`. The replay reads
+the view `latest_ocf_objects`, which leaves out portals and objects whose on-chain sync is off; the
+report counts those if the database role may also read `ocf_objects` and `portal`. The log names
+real portals and objects and is uploaded only encrypted. To replay against v34, give the workflow
+the head of `claude/replay-ocf-database-v34` as its `target_sha`.
+
+`npm run replay-ocf:localnet -- --books <directory>` replays JSON files instead, one array of OCF
+objects per book. After `npm run codegen`, and with `@open-captable-protocol/canton` installed
+(`npm install --no-save --legacy-peer-deps <SDK tarball>`), it needs no database and no LocalNet:
+
+```bash
+dpm sandbox -c scripts/localnet-replay/sandbox.conf --json-api-port 3975
+FAIRMINT_TEST_USER_ID=participant_admin npm run replay-ocf:localnet -- --books <directory>
+```
+
+The cross-participant traffic scripts did not come back with v36; the last versions are in git
+history, before `0a15f5c`.
 
 See
 [Development and Testing](https://github.com/Fairmint/open-captable-protocol-daml/wiki/Development-and-Testing)

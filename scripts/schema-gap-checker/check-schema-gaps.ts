@@ -9,14 +9,13 @@
  * - `-- Fairmint OCF extension: <path>`: a schema of the declared Fairmint extension (the records of the `ocf.stock-hold`
  *   profile), resolved under `ocf-extension/schema/`.
  *
- * For each annotated type it checks that every schema property is a DAML field (records), that the constructors are the
- * type name plus each OCF value in PascalCase, in OCF order (enums), and that every OCF Date property is a DAML `Date`,
- * `Optional Date` or `[Date]`. It also requires an annotation on every `*OcfData` type in `OCF/`, forbids `Time` and
- * nested optional dates in the OCF and Types modules, and checks the extension against its registry below: exactly the
- * declared types carry extension annotations, the extension holds exactly the declared schemas (no amended copy of an
- * OCF schema), each record composes exactly OCF's Transaction and SecurityTransaction and lists every field itself (no
- * extension primitive), the profile file takes exactly the declared arrays, and sample records and profile files
- * validate against the complete schemas, OCF's included.
+ * It checks that:
+ *
+ * - Every schema property is a DAML field (records), and every OCF Date is a DAML `Date`, `Optional Date` or `[Date]`;
+ * - Constructors are the type name plus each OCF value in PascalCase, in OCF order (enums);
+ * - Every `*OcfData` type in `OCF/` is annotated, and no OCF or Types module uses `Time` or a nested optional date;
+ * - The extension matches {@link DECLARED_EXTENSION} (see {@link checkExtensionLayout}), and sample records validate
+ *   against the complete schemas.
  *
  * Usage: npx tsx scripts/schema-gap-checker/check-schema-gaps.ts [--package OpenCapTable-v36] [--api-package
  * OpenCapTableApi-v01] [--ocf-schema-dir /path/to/schema] [--extension-schema-dir /path/to/ocf-extension/schema]
@@ -34,22 +33,14 @@ const DEFAULT_EXTENSION_SCHEMA_DIR = path.join(ROOT_DIR, 'ocf-extension', 'schem
 const EXTENSION_URL_MARKER = '/ocf-extension/schema/';
 const OCF_URL_MARKER = '/schema/';
 
-// ---------------------------------------------------------------------------
-// The declared Fairmint OCF extension (ocf-extension/README.md)
-// ---------------------------------------------------------------------------
-
+/** The declared Fairmint OCF extension (ocf-extension/README.md). */
 export const DECLARED_EXTENSION = {
   /** The coalition profile the extension implements; its records live in the profile file, never in OCF's files. */
   profile: { id: 'ocf.stock-hold', version: '1.1.0', file: 'files/StockHoldProfileFile.schema.json' },
-  /** The profile file's arrays and the record schema each one takes. */
   profileArrays: {
     stock_holds: 'objects/transactions/hold/StockHold.schema.json',
     stock_hold_cancellations: 'objects/transactions/hold/StockHoldCancellation.schema.json',
   } as Record<string, string>,
-  /**
-   * Each record schema, its `object_type` and its `required` list (the profile's). A record composes only OCF's
-   * primitives and lists its own fields.
-   */
   records: {
     'objects/transactions/hold/StockHold.schema.json': {
       objectType: 'TX_STOCK_HOLD',
@@ -71,10 +62,7 @@ export const DECLARED_EXTENSION = {
 /** The record types the DAML `OcfObjectType` enum appends after OCF's values (they are not OCF object types). */
 const EXTENSION_OBJECT_TYPES = ['TX_STOCK_HOLD', 'TX_STOCK_HOLD_CANCELLATION'];
 
-// ---------------------------------------------------------------------------
-// Allowlists — properties that are never flagged as missing
-// ---------------------------------------------------------------------------
-
+/** Schema properties never reported as missing. */
 const GLOBAL_ALLOWLIST = new Set(['object_type']);
 
 /** Schema properties a type deliberately does not store. Entries that no longer apply fail the check. */
@@ -90,10 +78,6 @@ const ENUM_RULES: Record<string, { omit?: RegExp; append?: string[] }> = {
   // OCF's seven TX_PLAN_SECURITY_* aliases normalize to TX_EQUITY_COMPENSATION_*; the hold records come last.
   OcfObjectType: { omit: /^TX_PLAN_SECURITY_/, append: EXTENSION_OBJECT_TYPES },
 };
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
 
 export type AnnotationKind = 'ocf' | 'extension';
 
@@ -144,10 +128,6 @@ interface Problem {
   typeName: string;
   message: string;
 }
-
-// ---------------------------------------------------------------------------
-// Schema resolution
-// ---------------------------------------------------------------------------
 
 /** Resolve a schema URL (a `$ref` or an OCF annotation) to its root and relative path. */
 export function resolveSchemaUrl(url: string): { root: AnnotationKind; relativePath: string } | null {
@@ -234,10 +214,6 @@ export function collectSchema(filePath: string, roots: SchemaRoots): SchemaInfo 
   }
   return info;
 }
-
-// ---------------------------------------------------------------------------
-// DAML scanning
-// ---------------------------------------------------------------------------
 
 const OCF_ANNOTATION_RE = /^--\s+OCF(?:\s*\([^)]*\))?\s*:\s*(https?:\/\/\S+)/;
 const EXTENSION_ANNOTATION_RE = /^--\s+Fairmint OCF extension:\s*(\S+)/;
@@ -351,7 +327,6 @@ export function scanDamlSource(source: string, sourceFile: string): { types: Dam
   return { types, problems };
 }
 
-/** Recursively find all .daml files under a directory. */
 function findDamlFiles(dir: string): string[] {
   const results: string[] = [];
   if (!fs.existsSync(dir)) return results;
@@ -365,10 +340,6 @@ function findDamlFiles(dir: string): string[] {
   }
   return results.sort();
 }
-
-// ---------------------------------------------------------------------------
-// Rules
-// ---------------------------------------------------------------------------
 
 /** `REGISTER_SETTLEMENT` → `RegisterSettlement`; `NOT APPLICABLE` → `NotApplicable`. */
 export function pascalCase(value: string): string {
@@ -489,13 +460,12 @@ function refKey(value: unknown): string {
   return resolved ? `${resolved.root}:${resolved.relativePath}` : '?';
 }
 
-/** The OCF primitives every record composes, in order, and nothing else. */
+/** The OCF primitives every extension record composes, in this order. */
 const RECORD_PRIMITIVES = [
   'primitives/objects/transactions/Transaction.schema.json',
   'primitives/objects/transactions/SecurityTransaction.schema.json',
 ];
 
-/** Every `$ref` in a schema, at any depth. */
 function refsIn(value: unknown): string[] {
   if (Array.isArray(value)) return value.flatMap(refsIn);
   if (!isRecord(value)) return [];
@@ -516,11 +486,10 @@ export function declaredExtensionSchemas(): string[] {
 }
 
 /**
- * The extension holds exactly the declared schemas, none an amended copy of an OCF schema; each record composes exactly
- * OCF's Transaction and SecurityTransaction, refers to no OCF Object or extension primitive, declares its own
- * `object_type` const, `id` and `comments` (OCF's Object would pin `object_type` to OCF's enum) and lists every field
- * of the primitives it composes, and forbids any other; the profile file takes exactly the declared arrays. `ocfFields`
- * gives the property names of an OCF schema.
+ * Checks the extension's schemas: exactly the declared ones, none an amended copy of an OCF schema. Each record
+ * composes exactly OCF's Transaction and SecurityTransaction, lists every field of both, declares its own `object_type`
+ * const, `id` and `comments` (OCF's Object would pin `object_type` to OCF's enum), and forbids any other field. The
+ * profile file takes exactly the declared arrays. `ocfFields` gives the property names of an OCF schema.
  */
 export function checkExtensionLayout(
   extensionFiles: string[],
@@ -608,10 +577,6 @@ export function checkExtensionLayout(
   }
   return problems;
 }
-
-// ---------------------------------------------------------------------------
-// Extension records against the complete schemas
-// ---------------------------------------------------------------------------
 
 export interface ExtensionSample {
   /** Extension schema, relative to its root. */
@@ -793,7 +758,6 @@ function schemaFiles(dir: string): string[] {
   });
 }
 
-/** The extension's records validate against its declared schemas, OCF's included. */
 function checkExtensionRecords(roots: SchemaRoots): string[] {
   const extension = declaredExtensionSchemas()
     .map((relativePath) => path.join(roots.extension, relativePath))
@@ -801,10 +765,6 @@ function checkExtensionRecords(roots: SchemaRoots): string[] {
   const schemas = [...schemaFiles(roots.ocf), ...extension].map((file) => localizeSchemaUrls(readSchema(file)));
   return checkExtensionSamples(schemas, EXTENSION_SAMPLES);
 }
-
-// ---------------------------------------------------------------------------
-// Main
-// ---------------------------------------------------------------------------
 
 function parseArg(name: string): string | undefined {
   const args = process.argv.slice(2);
@@ -882,7 +842,6 @@ function main(): void {
     }
   }
 
-  // Extension registry: exactly the declared types carry extension annotations, each for its declared schema.
   const extensionTypes = allTypes.filter((t) => t.annotations.some((a) => a.kind === 'extension'));
   for (const type of extensionTypes) {
     const declared = DECLARED_EXTENSION.types[type.typeName];
