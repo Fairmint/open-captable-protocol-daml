@@ -144,7 +144,11 @@ complete before it unfreezes.
      of the issuance; the deletion itself needs the shards covering both marks. Such an output that
      a record consumed keeps its issuance while the event and that record both stay: the record
      still reads the lot. Delete either with it; deleted with the record, the output is retired the
-     same way.
+     same way;
+   - an event whose settlement would exceed the synchronizer's request size (10 MB by default). It
+     reads every source's and output's issuance and, for each dated on or after Ds, up to three ID
+     shards, so in a large book it can be over ten times the size of the event itself: about 2.5 KB
+     for each source of a consolidation, or some 4,000 sources.
 
    The register does not check that a lineage still sums after a correction. An ended source is not
    on the ledger to read, so it takes as written an edit of an event's quantity, of its balance's
@@ -373,10 +377,12 @@ npm run verify-package
 `--ocf-schema-dir` unless `../ocp-canton-sdk/libs/Open-Cap-Format-OCF` is checked out) and with the
 extension in `ocf-extension/`, whose schemas must amend no OCF schema.
 
-The LocalNet OCF replay and cross-participant traffic scripts drove the ledger through
-`ocp-canton-sdk`, which does not support v36 yet. They were removed and return with SDK support; the
-last versions are in git history, the scripts before `0a15f5c` and the `replay-ocf-database`
-workflow, with its `sdk_ref` input, at `7d693fa`.
+The `replay-ocf-database` workflow rebuilds every cap table of the dev or production OCF database on
+LocalNet. It only reads the database, behind the `development-data` and `production-data`
+environments. Its scripts, and the cross-participant traffic scripts, drive the ledger through
+`ocp-canton-sdk`, which does not support v36 yet, so they are not on `main`: give the workflow a
+`target_sha` that has them. The last v34 commit that does is on `claude/replay-ocf-database-v34`.
+The replay log names real portals and objects and is uploaded only encrypted.
 
 See
 [Development and Testing](https://github.com/Fairmint/open-captable-protocol-daml/wiki/Development-and-Testing)

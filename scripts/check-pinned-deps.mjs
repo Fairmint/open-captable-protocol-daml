@@ -35,8 +35,8 @@ function findPackageJsonFiles(dir, files = []) {
 
 /**
  * Manifests Git tracks or would track: committed and untracked files, minus gitignored paths and the contents of
- * submodules or nested checkouts (LocalNet's `libs/`, third-party submodules), which follow their own version rules.
- * Falls back to walking the tree when Git is unavailable.
+ * submodules or nested checkouts, which follow their own version rules. Falls back to walking the tree when Git is
+ * unavailable.
  */
 function listPackageJsonFiles(rootDir) {
   let output;

@@ -1,7 +1,7 @@
 #!/usr/bin/env tsx
 /**
- * Validates the combined `lib/` after codegen: required bundled paths exist and Node can load `lib/index.js` (consumer
- * smoke test). Also checks `openCapTableDarPath` stays off the browser-safe root entry.
+ * Validates the merged `lib/` after codegen: required bundled paths exist, Node can load `lib/index.js`, and
+ * `openCapTableDarPath` stays off the browser-safe root entry.
  */
 
 import { spawnSync } from 'child_process';
@@ -30,7 +30,10 @@ const REQUIRED_RELATIVE_FILES = [
   'openCapTableDarPath.js',
 ];
 
-/** V35 has no Splice dependency and no delivery-proof package; either tree in `lib/` means a stale bundle config. */
+/**
+ * OpenCapTable-v36 has no Splice dependency and no delivery-proof package; either tree in `lib/` means a stale bundle
+ * config.
+ */
 const FORBIDDEN_RELATIVE_DIRS = [
   'Splice',
   'Fairmint/OpenCapTableDeliveryProof',
@@ -64,7 +67,7 @@ function assertNodeLoadsLibIndex(): void {
   }
 }
 
-/** Ensures `openCapTableDarPath` exists and root `index.js` does not pull `fs` (browser-safe entry). */
+/** The DAR helpers need `fs`, so they must stay off the root entry, which browsers load. */
 function assertOpenCapTableDarSubpathAndRootSeparation(): void {
   const snippet = `
     const m = require('./lib/openCapTableDarPath');
