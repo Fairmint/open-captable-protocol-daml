@@ -90,8 +90,10 @@ name it.
 | transfers into it, or leaves it as a balance                                                       | writes it: only one record may                                                                  |
 
 A balance stays with its source's stakeholder, also after a correction of either. The register does
-not add up quantities on these securities: whether a grant is over-exercised, or a partial event's
-parts add up, is the SDK's to report.
+not add up quantities on these securities. The SDK reports what the ledger does not check: a grant
+exercised beyond its quantity, a partial event whose parts do not add up, an exercise already
+recorded with a date after an end recorded later, and transfers that name each other's source as
+their result.
 
 A stock lot counts the records that only name it too (`references`). The issuance of any security
 stays while a record names, ends or wrote it: the records go first, or in the same update. An update
