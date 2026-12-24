@@ -6,15 +6,11 @@ import qualified DA.Date as D
 import DA.Foldable (forA_)
 import Daml.Script
 
-import Fairmint.OpenCapTable.Apply (ApplyOperation(..))
 import Fairmint.OpenCapTable.Holds (SettleBuyer(..), SettleLot(..))
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.Restate (RestateOperation(..))
-import Fairmint.OpenCapTable.SplitUnits (SplitUnitsIssuanceOp(..), SplitUnitsStateOp(..))
-import Fairmint.OpenCapTable.State
+import Fairmint.OpenCapTable.StockLot
 import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..), OcfQuantitySourceType(..))
 import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
-import Fairmint.OpenCapTable.Update (UpdateOperation(..))
 import Fairmint.OpenCapTable.VestingState (clampSchedule)
 import Fairmint.OpenCapTable.OCF.EquityCompensationIssuance (EquityCompensationIssuanceOcfData(..), validateEquityCompensationIssuanceOcfData)
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..), validateStockIssuanceOcfData)
@@ -77,13 +73,13 @@ test_vesting_quantity_any_total_is_recorded = do
   let s = stockIssuance 100.0 partialVestings
       e = ecIssuance 100.0 excessiveVestings
       w = wIssuance (Some 100.0) (Some OcfQuantitySourceTypeInstrumentFixed) [tranche 101.0]
-  _ <- applyRecords env [OcfRecordDataStockIssuance s, OcfRecordDataEquityCompensationIssuance e, OcfRecordDataWarrantIssuance w]
+  _ <- writeRecords env [OcfRecordDataStockIssuance s, OcfRecordDataEquityCompensationIssuance e, OcfRecordDataWarrantIssuance w]
   expectRecord env (OcfRecordDataStockIssuance s)
   expectRecord env (OcfRecordDataEquityCompensationIssuance e)
   expectRecord env (OcfRecordDataWarrantIssuance w)
   -- A stock lot's tranches go on its state, which covers part of its quantity.
-  st <- stateOf env "SEC-STOCK"
-  st.vesting === StockVestingTranches partialVestings
+  st <- lotOf env "SEC-STOCK"
+  st.vesting === LotVestingTranches partialVestings
   st.quantity === 100.0
 
 onDay : Int -> Decimal -> OcfVesting
@@ -120,10 +116,10 @@ test_vesting_quantity_rounded_up_tranches : Script ()
 test_vesting_quantity_rounded_up_tranches = do
   env <- standardBook
   let s = stockIssuance 100.0 (map (`onDay` 2.0833333334) [1 .. 48])
-  _ <- applyRecords env [OcfRecordDataStockIssuance s]
+  _ <- writeRecords env [OcfRecordDataStockIssuance s]
   expectRecord env (OcfRecordDataStockIssuance s)
-  st <- stateOf env "SEC-STOCK"
-  st.vesting === StockVestingTranches (map (`onDay` 2.0833333334) [1 .. 47] <> [onDay 48 2.0833333302])
+  st <- lotOf env "SEC-STOCK"
+  st.vesting === LotVestingTranches (map (`onDay` 2.0833333334) [1 .. 47] <> [onDay 48 2.0833333302])
   (fullyCovered st, vestedAt st (D.addDays testDate 48)) === (True, 100.0)
   let d = D.addDays testDate 60
   onDate d
@@ -132,38 +128,20 @@ test_vesting_quantity_rounded_up_tranches = do
   draw <- drawLot env "SEC-STOCK" 40.0 1.0 []
   buyer <- SettleBuyerExisting <$> stakeholderCidOf env "SH-B"
   _ <- settle env "T-1" d buyer [SettleDraw draw]
-  hasState env "SEC-STOCK" >>= (=== False)
+  isOpen env "SEC-STOCK" >>= (=== False)
 
--- A split scales a record's negative tranches as it scales the others, and the lot's schedule stays
--- the one its record gives, whether the lot takes the split at its next event or in the split's
--- window with its issuance.
+-- A split scales the schedule a record with negative tranches gives, and the record stays as written.
 test_vesting_quantity_negative_tranche_under_a_split : Script ()
 test_vesting_quantity_negative_tranche_under_a_split = do
   let splitDay = D.addDays testDate 10
-      raw = [onDay 1 50.0, onDay 2 (-20.0), onDay 3 70.0]
-      third = split "SPLIT-1" "CLS-A" 1.0 3.0 splitDay
+      stated = stockIssuance 100.0 [onDay 1 50.0, onDay 2 (-20.0), onDay 3 70.0]
   env <- standardBook
-  let before = stockIssuance 100.0 raw
-      after = (issuance "SEC-AFTER" "SH-A" "CLS-A" 100.0 splitDay) with id = "TX-AFTER"; vestings = raw
-  _ <- applyRecords env [OcfRecordDataStockIssuance before, OcfRecordDataStockIssuance after]
-  (.vesting) <$> stateOf env "SEC-STOCK" >>= (=== StockVestingTranches [onDay 1 30.0, onDay 3 70.0])
-  _ <- updateOps env
-    [ UpdateFreezeClass "CLS-A"
-    , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit third))
-    , UpdateCorrect (SplitUnitsIssuance SplitUnitsIssuanceOp with
-        split_id = "SPLIT-1"; issuance_id = "TX-AFTER"; mode = SplitScaled; written_by = None)
-    , UpdateCorrect (SplitUnitsState SplitUnitsStateOp with split_id = "SPLIT-1"; security_id = "SEC-AFTER"; offset = 0.0)
-    , UpdateUnfreezeClass "CLS-A" ]
+  _ <- writeRecords env [OcfRecordDataStockIssuance stated]
+  (.vesting) <$> lotOf env "SEC-STOCK" >>= (=== LotVestingTranches [onDay 1 30.0, onDay 3 70.0])
+  _ <- writeRecords env [OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 1.0 3.0 splitDay)]
   moveLot env "SEC-STOCK" splitDay
-  let scaled = [onDay 1 16.6666666666, onDay 2 (-6.6666666666), onDay 3 23.3333333333]
-      schedule = StockVestingTranches [onDay 1 10.0, onDay 3 23.3333333333]
-  record <- recordDataOf env "TX-AFTER"
-  case record of
-    OcfRecordDataStockIssuance iss -> (iss.quantity, iss.vestings) === (33.3333333333, scaled)
-    _ -> fail "TX-AFTER is a stock issuance"
-  StockVestingTranches (clampSchedule 33.3333333333 scaled) === schedule
-  (.vesting) <$> stateOf env "SEC-AFTER" >>= (=== schedule)
-  (.vesting) <$> stateOf env "SEC-STOCK" >>= (=== schedule)
+  (.vesting) <$> lotOf env "SEC-STOCK" >>= (=== LotVestingTranches [onDay 1 10.0, onDay 3 23.3333333333])
+  expectRecord env (OcfRecordDataStockIssuance stated)
 
 -- The shares a day-1 tranche vested stay vested when two tranches of a later date, listed in either
 -- order, take some back and add more.
@@ -171,100 +149,40 @@ test_vesting_quantity_same_date_tranches_in_any_order : Script ()
 test_vesting_quantity_same_date_tranches_in_any_order = do
   env <- standardBook
   let lot sec day2 = OcfRecordDataStockIssuance ((issuance sec "SH-A" "CLS-A" 100.0 testDate) with vestings = onDay 1 50.0 :: day2)
-  _ <- applyRecords env [lot "S-DOWN-UP" [onDay 2 (-50.0), onDay 2 60.0], lot "S-UP-DOWN" [onDay 2 60.0, onDay 2 (-50.0)]]
+  _ <- writeRecords env [lot "S-DOWN-UP" [onDay 2 (-50.0), onDay 2 60.0], lot "S-UP-DOWN" [onDay 2 60.0, onDay 2 (-50.0)]]
   forA_ ["S-DOWN-UP", "S-UP-DOWN"] \sec -> do
-    s <- stateOf env sec
+    s <- lotOf env sec
     map (vestedAt s . D.addDays testDate) [0, 1, 2] === [0.0, 50.0, 60.0]
 
--- A record whose lot vests nothing by it, with a tranche a split floors away, takes the split as its
--- state does, and still vests nothing: its tranches stay, at zero.
-test_vesting_quantity_dust_that_vests_nothing_under_a_split : Script ()
-test_vesting_quantity_dust_that_vests_nothing_under_a_split = do
+-- A schedule whose vested shares floor to zero vests nothing after a split: only a positive quantity
+-- may not vanish.
+test_vesting_quantity_dust_floors_away_under_a_split : Script ()
+test_vesting_quantity_dust_floors_away_under_a_split = do
   env <- standardBook
   let splitDay = D.addDays testDate 10
-      lots = [("S-NEG", 90.0, -0.0000000001), ("S-ZERO", 0.0, 0.0000000001)]
-      settled (sec, _, _) = map UpdateCorrect
-        [ SplitUnitsIssuance SplitUnitsIssuanceOp with split_id = "SPLIT-1"; issuance_id = "ISS-" <> sec; mode = SplitScaled; written_by = None
-        , SplitUnitsState SplitUnitsStateOp with split_id = "SPLIT-1"; security_id = sec; offset = 0.0 ]
-  _ <- applyRecords env [ OcfRecordDataStockIssuance ((issuance sec "SH-A" "CLS-A" q splitDay) with vestings = [onDay 11 dust]) | (sec, q, dust) <- lots ]
-  _ <- updateOps env
-    ([UpdateFreezeClass "CLS-A", UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 1.0 3.0 splitDay)))]
-      <> concatMap settled lots <> [UpdateUnfreezeClass "CLS-A"])
-  forA_ lots \(sec, q, _) -> do
-    s <- stateOf env sec
-    (s.quantity, s.vesting) === (q / 3.0, StockVestingTranches [])
-    record <- recordDataOf env ("ISS-" <> sec)
-    case record of
-      OcfRecordDataStockIssuance iss -> (iss.quantity, iss.vestings) === (q / 3.0, [onDay 11 0.0])
-      _ -> fail "not a stock issuance"
+      schedules =
+        [ ("S-DUST", [onDay 11 0.0000000001])
+        , ("S-NEARLY-CANCEL", [onDay 11 10.0, onDay 12 (-9.9999999999)])
+        , ("S-NEG", [onDay 11 (-0.0000000001)]) ]
+  _ <- writeRecords env [ OcfRecordDataStockIssuance ((issuance sec "SH-A" "CLS-A" 90.0 testDate) with vestings) | (sec, vestings) <- schedules ]
+  _ <- writeRecords env [OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 1.0 3.0 splitDay)]
+  forA_ schedules \(sec, _) -> do
+    moveLot env sec splitDay
+    s <- lotOf env sec
+    (s.quantity, s.vesting) === (30.0, LotVestingTranches [])
 
--- A schedule whose lasting vested shares floor to zero vests nothing after a split: only a positive
--- quantity may not vanish. The issuance and the state each settle in a write of their own, so a
--- window never settles the one and then refuses the other.
-test_vesting_quantity_dust_that_vests_floors_away_under_a_split : Script ()
-test_vesting_quantity_dust_that_vests_floors_away_under_a_split =
-  settlesVestingNothing [onDay 11 0.0000000001] [] [onDay 11 0.0]
-
--- The record's tranches stay, as only what they leave vested floors away.
-test_vesting_quantity_tranches_that_nearly_cancel_under_a_split : Script ()
-test_vesting_quantity_tranches_that_nearly_cancel_under_a_split =
-  settlesVestingNothing [onDay 11 10.0, onDay 12 (-9.9999999999)] [] [onDay 11 3.3333333333, onDay 12 (-3.3333333333)]
-
--- An acceleration dated before the split vested the dust, which the issuance does not show.
-test_vesting_quantity_accelerated_dust_under_a_split : Script ()
-test_vesting_quantity_accelerated_dust_under_a_split =
-  settlesVestingNothing [onDay 11 0.0]
-    [ OcfRecordDataVestingAcceleration VestingAccelerationOcfData with
-        id = "ACCEL-1"; date = D.addDays testDate 9; security_id = "S-DUST"; quantity = 0.0000000001; reason_text = "Accelerated"; comments = [] ]
-    [onDay 11 0.0]
-
--- A 1:3 split on a lot of 100 that vests 10^-10 in all, one write per step; `scaled` is the record's.
-settlesVestingNothing : [OcfVesting] -> [OcfRecordData] -> [OcfVesting] -> Script ()
-settlesVestingNothing vestings accelerations scaled = do
+-- Tranches far beyond the lot vest the lot and no more, before a split and after it.
+test_vesting_quantity_extreme_tranches_under_a_split : Script ()
+test_vesting_quantity_extreme_tranches_under_a_split = do
   env <- standardBook
   let splitDay = D.addDays testDate 10
-  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "S-DUST" "SH-A" "CLS-A" 100.0 splitDay) with vestings)]
-  forA_ accelerations \x -> applyRecords env [x]
-  before <- stateOf env "S-DUST"
-  vestedAt before (D.addDays testDate 12) === 0.0000000001
-  forA_
-    [ [UpdateFreezeClass "CLS-A", UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 1.0 3.0 splitDay)))]
-    , [UpdateCorrect (SplitUnitsIssuance SplitUnitsIssuanceOp with split_id = "SPLIT-1"; issuance_id = "ISS-S-DUST"; mode = SplitScaled; written_by = None)]
-    , [UpdateCorrect (SplitUnitsState SplitUnitsStateOp with split_id = "SPLIT-1"; security_id = "S-DUST"; offset = 0.0)]
-    , [UpdateUnfreezeClass "CLS-A"] ] (updateOps env)
-  s <- stateOf env "S-DUST"
-  (s.quantity, s.vesting) === (33.3333333333, StockVestingTranches [])
-  record <- recordDataOf env "ISS-S-DUST"
-  case record of
-    OcfRecordDataStockIssuance iss -> (iss.quantity, iss.vestings) === (33.3333333333, scaled)
-    _ -> fail "not a stock issuance"
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((issuance "S-BIG" "SH-A" "CLS-A" 100.0 testDate) with vestings = [onDay 11 9000000000000000000000000000.0])]
+  (.vesting) <$> lotOf env "S-BIG" >>= (=== LotVestingTranches [onDay 11 100.0])
+  _ <- writeRecords env [OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 2.0 1.0 splitDay)]
+  moveLot env "S-BIG" splitDay
+  (.vesting) <$> lotOf env "S-BIG" >>= (=== LotVestingTranches [onDay 11 200.0])
 
--- Tranches far beyond the lot can total more than a Decimal once scaled, so the split window refuses
--- their record. The split is then withdrawn, the record corrected to the schedule its lot vests by,
--- and the split recorded again.
-test_vesting_quantity_extreme_tranches_are_corrected_for_a_split : Script ()
-test_vesting_quantity_extreme_tranches_are_corrected_for_a_split = do
-  env <- standardBook
-  let splitDay = D.addDays testDate 10
-      raw = (issuance "S-BIG" "SH-A" "CLS-A" 100.0 splitDay) with vestings = [onDay 11 9000000000000000000000000000.0]
-      open = [UpdateFreezeClass "CLS-A", UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 2.0 1.0 splitDay)))]
-      settled = map UpdateCorrect
-        [ SplitUnitsIssuance SplitUnitsIssuanceOp with split_id = "SPLIT-1"; issuance_id = "ISS-S-BIG"; mode = SplitScaled; written_by = None
-        , SplitUnitsState SplitUnitsStateOp with split_id = "SPLIT-1"; security_id = "S-BIG"; offset = 0.0 ]
-  _ <- applyRecords env [OcfRecordDataStockIssuance raw]
-  s <- stateOf env "S-BIG"
-  s.vesting === StockVestingTranches [onDay 11 100.0]
-  _ <- updateOps env open
-  updateOpsFails env "ArithmeticError while evaluating (MUL_NUMERIC" settled
-  _ <- updateOps env [UpdateWithdrawSplit "CLS-A", UpdateUnfreezeClass "CLS-A"]
-  _ <- restateOps env [RestateEdit (OcfRecordDataStockIssuance raw with vestings = [onDay 11 100.0])]
-  _ <- updateOps env (open <> settled <> [UpdateUnfreezeClass "CLS-A"])
-  s <- stateOf env "S-BIG"
-  (s.quantity, s.vesting) === (200.0, StockVestingTranches [onDay 11 200.0])
-  expectRecord env (OcfRecordDataStockIssuance raw with
-    quantity = 200.0; vestings = [onDay 11 200.0]; share_price = raw.share_price with amount = raw.share_price.amount / 2.0)
-
--- A stock lot's zero tranches vest nothing and are left off its state (OCF allows them). Present
+-- A stock lot's zero tranches vest nothing and are left off its lot (OCF allows them). Present
 -- vestings govern ahead of vesting terms, so a schedule of only zero tranches leaves the lot with
 -- tranches covering none of its quantity: nothing has vested, on any date.
 test_vesting_quantity_zero_tranches : Script ()
@@ -272,17 +190,17 @@ test_vesting_quantity_zero_tranches = do
   env <- standardBook
   let zeroAndReal = stockIssuance 100.0 [tranche 0.0, ((tranche 40.0) with date = D.date 2026 D.Jan 1), ((tranche 0.0) with date = D.date 2027 D.Jan 1)]
       onlyZero = (issuance "SEC-ZERO" "SH-A" "CLS-A" 10.0 testDate) with id = "TX-ZERO"; vestings = [tranche 0.0, (tranche 0.0) with date = D.date 2026 D.Jan 1]
-  _ <- applyRecords env [OcfRecordDataStockIssuance zeroAndReal, OcfRecordDataStockIssuance onlyZero]
+  _ <- writeRecords env [OcfRecordDataStockIssuance zeroAndReal, OcfRecordDataStockIssuance onlyZero]
   expectRecord env (OcfRecordDataStockIssuance zeroAndReal)
-  (.vesting) <$> stateOf env "SEC-STOCK" >>= (=== StockVestingTranches [(tranche 40.0) with date = D.date 2026 D.Jan 1])
-  zero <- stateOf env "SEC-ZERO"
-  zero.vesting === StockVestingTranches []
+  (.vesting) <$> lotOf env "SEC-STOCK" >>= (=== LotVestingTranches [(tranche 40.0) with date = D.date 2026 D.Jan 1])
+  zero <- lotOf env "SEC-ZERO"
+  zero.vesting === LotVestingTranches []
   vestedAt zero (D.date 2099 D.Dec 31) === 0.0
   fullyCovered zero === False
 
 -- OCF sets no maxItems on vestings, and the register caps none: a stock lot of ten years of daily
--- tranches is written, its state carrying them all. An acceleration dated before the first tranche
--- adds one, so a cap on the state would refuse a valid event on a lot that is already at it.
+-- tranches is written, its lot carrying them all. An acceleration dated before the first tranche
+-- adds one, so a cap on the lot would refuse a valid event on a lot that is already at it.
 test_vesting_quantity_long_schedule : Script ()
 test_vesting_quantity_long_schedule = do
   env <- standardBook
@@ -290,13 +208,13 @@ test_vesting_quantity_long_schedule = do
       tranches = map (\i -> OcfVesting with date = D.addDays testDate i; amount = 1.0) [1 .. n]
       stock = stockIssuance (intToDecimal n) tranches
       trancheCount = do
-        st <- stateOf env "SEC-STOCK"
+        st <- lotOf env "SEC-STOCK"
         case st.vesting of
-          StockVestingTranches ts -> pure (length ts, vestedAt st testDate)
+          LotVestingTranches ts -> pure (length ts, vestedAt st testDate)
           other -> fail ("expected tranches, got " <> show other)
-  _ <- applyRecords env [OcfRecordDataStockIssuance stock]
+  _ <- writeRecords env [OcfRecordDataStockIssuance stock]
   expectRecord env (OcfRecordDataStockIssuance stock)
   trancheCount >>= (=== (n, 0.0))
-  _ <- applyRecords env [OcfRecordDataVestingAcceleration VestingAccelerationOcfData with
+  _ <- writeRecords env [OcfRecordDataVestingAcceleration VestingAccelerationOcfData with
     id = "ACCEL-1"; date = testDate; security_id = "SEC-STOCK"; quantity = 0.5; reason_text = "Accelerated"; comments = []]
   trancheCount >>= (=== (n + 1, 0.5))

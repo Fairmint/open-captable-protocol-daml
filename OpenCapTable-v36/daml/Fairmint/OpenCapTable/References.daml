@@ -1,28 +1,26 @@
 -- References an OCF record makes to other records, checked when the record is written against the records its write fetched or created.
 module Fairmint.OpenCapTable.References
   ( Requirement(..)
-  , Lookups(..)
   , requirementsOf
-  , checkRequirement
   , stockIssuanceKey
   , issuanceSecurityId
   , issuanceObjectTypes
   , resultingRef
+  , securityRef
+  , vestingTargets
   , consumedSecurities
   , consumedOn
-  , subjectSecurity
-  , securitiesOn
   , outputSecurities
   , resultingSecurities
   , anyInstrumentResults
   , namedBalanceOf
+  , eventQuantity
   ) where
 
 import DA.List (dedup)
 import DA.Optional (optionalToList)
 import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.State (SplitWindow(..))
 
 -- | A reference a record makes, checked after the write's last operation against the final
 -- working set, so a batch may reference a record it creates later. Definitions edited or deleted
@@ -30,9 +28,9 @@ import Fairmint.OpenCapTable.State (SplitWindow(..))
 -- live reference.
 --
 -- The register checks only the references it uses: a security's stakeholder, its stock class and
--- vesting terms, a plan's classes, the security an instrument record is on, a trigger an exercise
--- or conversion names and the split a reissuance names (which must also be past withdrawal). OCF has no referential integrity, so the
--- references the register only stores (a document's related objects, a financing's issuances, a
+-- vesting terms, a plan's classes, the security a record is on, a trigger an exercise or conversion
+-- names and the split a reissuance names. OCF has no referential integrity, so the references the
+-- register only stores (a document's related objects, a financing's issuances, a
 -- valuation's class, legends, conversion targets, an issuance's plan, a capitalization definition,
 -- a vesting record's condition) are the SDK's to check.
 data Requirement
@@ -42,27 +40,7 @@ data Requirement
     RequireSecurity with label : Text; security_id : Text; object_types : [OcfObjectType]
   | -- | The warrant or convertible issuance carrying the security has this trigger.
     RequireTrigger with label : Text; security_id : Text; trigger_id : Text
-  | -- | An issuance of one of `stateless_types` carries the security, or a stock issuance does
-    -- and a record in the working set consumed its lot: a record on a stock security with no state
-    -- in the write must show the lot is gone, since without keys the ledger cannot tell an ended
-    -- lot from one the writer left out.
-    RequireStatelessOrEnded with label : Text; security_id : Text; stateless_types : [OcfObjectType]
-  | -- | A split with this object ID exists and can no longer be withdrawn: its class's epoch is in
-    -- the write and has no window open on it with nothing settled. A withdrawal deletes the split
-    -- record and cannot find the records naming it, so none may name it while it could be withdrawn.
-    RequireFinalSplit with label : Text; split_id : Text
   deriving (Eq, Ord, Show)
-
--- | How requirements see the working set.
-data Lookups = Lookups
-  with
-    record : ObjectKey -> Optional OcfRecordData
-    security : Text -> Optional OcfRecordData
-    -- Whether a record in the working set consumed (ended) the security's lot
-    consumed : Text -> Bool
-    -- The open split window of a stock class's epoch, by class ID; None when the epoch is not in
-    -- the write
-    split_window : Text -> Optional (Optional SplitWindow)
 
 issuanceObjectTypes : [OcfObjectType]
 issuanceObjectTypes =
@@ -72,7 +50,7 @@ issuanceObjectTypes =
   , OcfObjectTypeTxWarrantIssuance
   ]
 
--- | The key of a stock issuance, which a state names by its ID alone (`origin_transaction_id`).
+-- | The key of a stock issuance, which its lot names by its ID alone (`issuance_id`).
 stockIssuanceKey : Text -> ObjectKey
 stockIssuanceKey id = ObjectKey with object_type = OcfObjectTypeTxStockIssuance; object_id = id
 
@@ -110,10 +88,17 @@ securityRef label t sec = RequireSecurity with label; security_id = sec; object_
 resultingRef : Text -> Text -> Requirement
 resultingRef label sec = RequireSecurity with label; security_id = sec; object_types = issuanceObjectTypes
 
--- | Every reference a record makes, as requirements on the working set. Stock events on a state
--- need none here for their source and outputs: the state proves the source, and the stock issuances
--- are written in the same operation with their own requirements. The operation queues what a
--- conversion or reissuance names besides them (`resultingRef`), which an edit cannot change.
+-- | The issuances a vesting record's security may be carried by. OCF names only "a security"; a
+-- convertible's issuance has no vesting in OCF, so one on it is refused.
+vestingTargets : [OcfObjectType]
+vestingTargets = [OcfObjectTypeTxEquityCompensationIssuance, OcfObjectTypeTxStockIssuance, OcfObjectTypeTxWarrantIssuance]
+
+vestingRef : Text -> Text -> Requirement
+vestingRef label sec = RequireSecurity with label; security_id = sec; object_types = vestingTargets
+
+-- | Every reference a record makes, as requirements on the working set. A stock event needs none here
+-- for the lots it ends and writes, which its operation handles (StockEvents), as it does what the
+-- event names without writing it.
 requirementsOf : OcfRecordData -> [Requirement]
 requirementsOf d = dedup $ case d of
   OcfRecordDataConvertibleAcceptance x -> [securityRef "Convertible acceptance" OcfObjectTypeTxConvertibleIssuance x.security_id]
@@ -160,7 +145,7 @@ requirementsOf d = dedup $ case d of
   OcfRecordDataStakeholder _ -> []
   OcfRecordDataStakeholderRelationshipChangeEvent x -> [stakeholderRef "Stakeholder relationship change event stakeholder" x.stakeholder_id]
   OcfRecordDataStakeholderStatusChangeEvent x -> [stakeholderRef "Stakeholder status change event stakeholder" x.stakeholder_id]
-  OcfRecordDataStockAcceptance _ -> []
+  OcfRecordDataStockAcceptance x -> [securityRef "Stock acceptance" OcfObjectTypeTxStockIssuance x.security_id]
   OcfRecordDataStockCancellation _ -> []
   OcfRecordDataStockClass _ -> []
   OcfRecordDataStockClassAuthorizedSharesAdjustment x -> [stockClassRef "Stock class authorized shares adjustment" x.stock_class_id]
@@ -180,15 +165,14 @@ requirementsOf d = dedup $ case d of
   OcfRecordDataStockPlanPoolAdjustment x -> [stockPlanRef "Stock plan pool adjustment" x.stock_plan_id]
   OcfRecordDataStockPlanReturnToPool x -> [stockPlanRef "Stock plan return to pool" x.stock_plan_id]
   OcfRecordDataStockReissuance x ->
-    map (\sp -> RequireFinalSplit with label = "Stock reissuance " <> x.id <> " split"; split_id = sp) (optionalToList x.split_transaction_id)
+    map (objectRef ("Stock reissuance " <> x.id <> " split") OcfObjectTypeTxStockClassSplit) (optionalToList x.split_transaction_id)
   OcfRecordDataStockRepurchase _ -> []
   OcfRecordDataStockRetraction _ -> []
   OcfRecordDataStockTransfer _ -> []
   OcfRecordDataValuation _ -> []
-  -- A vesting record's security is checked by its operation (Apply): its state, or its issuance
-  OcfRecordDataVestingAcceleration _ -> []
-  OcfRecordDataVestingEvent _ -> []
-  OcfRecordDataVestingStart _ -> []
+  OcfRecordDataVestingAcceleration x -> [vestingRef "Vesting acceleration" x.security_id]
+  OcfRecordDataVestingEvent x -> [vestingRef "Vesting event" x.security_id]
+  OcfRecordDataVestingStart x -> [vestingRef "Vesting start" x.security_id]
   OcfRecordDataVestingTerms _ -> []
   OcfRecordDataWarrantAcceptance x -> [securityRef "Warrant acceptance" OcfObjectTypeTxWarrantIssuance x.security_id]
   OcfRecordDataWarrantCancellation x ->
@@ -207,46 +191,6 @@ requirementsOf d = dedup $ case d of
     securityRef "Warrant transfer" OcfObjectTypeTxWarrantIssuance x.security_id
       :: map (securityRef "Warrant transfer resulting security" OcfObjectTypeTxWarrantIssuance) x.resulting_security_ids
       <> map (securityRef "Warrant transfer balance" OcfObjectTypeTxWarrantIssuance) (optionalToList x.balance_security_id)
-
--- | Checks one requirement against the working set.
-checkRequirement : Lookups -> Requirement -> Either Text ()
-checkRequirement l r = case r of
-  RequireObject with label; object ->
-    case l.record object of
-      Some _ -> pure ()
-      None -> Left (label <> " not found: " <> object.object_id)
-  RequireSecurity with label; security_id; object_types ->
-    case l.security security_id of
-      Some d | recordObjectType d `elem` object_types -> pure ()
-      Some d -> Left (label <> " security " <> security_id <> " is carried by a " <> show (recordObjectType d))
-      None -> Left (label <> " security not found: " <> security_id)
-  RequireTrigger with label; security_id; trigger_id ->
-    case l.security security_id of
-      Some (OcfRecordDataWarrantIssuance w) ->
-        if trigger_id `elem` map (.trigger_id) w.exercise_triggers then pure ()
-        else Left (label <> " trigger not found: " <> trigger_id)
-      Some (OcfRecordDataConvertibleIssuance c) ->
-        if trigger_id `elem` map (.trigger_id) c.conversion_triggers then pure ()
-        else Left (label <> " trigger not found: " <> trigger_id)
-      _ -> Left (label <> " security not found: " <> security_id)
-  RequireFinalSplit with label; split_id ->
-    case l.record (ObjectKey with object_type = OcfObjectTypeTxStockClassSplit; object_id = split_id) of
-      Some (OcfRecordDataStockClassSplit sp) -> case l.split_window sp.stock_class_id of
-        None -> Left (label <> " " <> split_id <> ": give the epoch of stock class " <> sp.stock_class_id
-          <> " to show the split can no longer be withdrawn")
-        Some (Some w) | w.split_id == split_id && not w.converted ->
-          Left (label <> " " <> split_id <> ": its window on stock class " <> sp.stock_class_id
-            <> " is open with nothing settled, so it can still be withdrawn; name it once the class unfreezes or the window settles units")
-        Some _ -> pure ()
-      _ -> Left (label <> " not found: " <> split_id)
-  RequireStatelessOrEnded with label; security_id; stateless_types ->
-    case l.security security_id of
-      Some d | recordObjectType d `elem` stateless_types -> pure ()
-      Some d | recordObjectType d == OcfObjectTypeTxStockIssuance ->
-        if l.consumed security_id then pure ()
-        else Left (label <> ": stock security " <> security_id <> " has no state in this write and no record here shows its lot ended")
-      Some d -> Left (label <> " security " <> security_id <> " is carried by a " <> show (recordObjectType d))
-      None -> Left (label <> " security not found: " <> security_id)
 
 -- | The securities a stock record consumed (ended).
 consumedSecurities : OcfRecordData -> [Text]
@@ -272,24 +216,6 @@ consumedOn d = case d of
   OcfRecordDataStockConsolidation x -> Some x.date
   _ -> None
 
--- | The security a vesting record or a stock acceptance is on: checked against its state or issuance
--- when written, and named by no requirement an edit would re-check.
-subjectSecurity : OcfRecordData -> Optional Text
-subjectSecurity d = case d of
-  OcfRecordDataVestingStart x -> Some x.security_id
-  OcfRecordDataVestingEvent x -> Some x.security_id
-  OcfRecordDataVestingAcceleration x -> Some x.security_id
-  OcfRecordDataStockAcceptance x -> Some x.security_id
-  _ -> None
-
--- | The securities a record is on, by which the working set indexes it (`Book`): those it consumed, or
--- the one it is a vesting record, a stock acceptance or a hold record of.
-securitiesOn : OcfRecordData -> [Text]
-securitiesOn d = case d of
-  OcfRecordDataStockHold x -> [x.security_id]
-  OcfRecordDataStockHoldCancellation x -> [x.security_id]
-  _ -> consumedSecurities d <> optionalToList (subjectSecurity d)
-
 -- | The securities a stock event names as its outputs: its resulting securities, then its balance.
 outputSecurities : OcfRecordData -> [Text]
 outputSecurities d = resultingSecurities d <> optionalToList (namedBalanceOf d)
@@ -302,8 +228,7 @@ resultingSecurities d = case d of
   _ -> anyInstrumentResults d
 
 -- | The results of a stock conversion or reissuance, which OCF does not limit to stock, so the event
--- may name one it does not write (`markUnwrittenOutput` in Book). A transfer and a consolidation
--- write each of theirs.
+-- may name one it does not write. A transfer and a consolidation write each of theirs.
 anyInstrumentResults : OcfRecordData -> [Text]
 anyInstrumentResults d = case d of
   OcfRecordDataStockConversion x -> x.resulting_security_ids
@@ -317,4 +242,13 @@ namedBalanceOf d = case d of
   OcfRecordDataStockCancellation x -> x.balance_security_id
   OcfRecordDataStockRepurchase x -> x.balance_security_id
   OcfRecordDataStockConversion x -> x.balance_security_id
+  _ -> None
+
+-- | The quantity a stock event states, if it states one.
+eventQuantity : OcfRecordData -> Optional Decimal
+eventQuantity d = case d of
+  OcfRecordDataStockTransfer x -> Some x.quantity
+  OcfRecordDataStockCancellation x -> Some x.quantity
+  OcfRecordDataStockRepurchase x -> Some x.quantity
+  OcfRecordDataStockConversion x -> Some x.quantity_converted
   _ -> None

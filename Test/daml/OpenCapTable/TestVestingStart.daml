@@ -1,15 +1,14 @@
--- Vesting starts, ported from v34's TestVestingStart: starts on option and RSU grants and on warrants, the validator, starts on stock (an event that consumes the state and may be backdated), restatement and IDs. Vesting condition references are in TestVestingConditionReferences.
+-- Vesting starts, ported from v34's TestVestingStart: starts on option and RSU grants and on warrants, the validator, starts on stock (a record alone), corrections and IDs. Vesting condition references are in TestVestingConditionReferences.
 module OpenCapTable.TestVestingStart where
 
 import DA.Assert ((===))
 import qualified DA.Date as D
+import DA.Foldable (mapA_)
 import Daml.Script
 
 import Fairmint.OpenCapTable.Ids (DerivedRole(..))
-import Fairmint.OpenCapTable.Apply (ApplyOperation(..))
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.Restate (RestateOperation(..))
-import Fairmint.OpenCapTable.State
+import Fairmint.OpenCapTable.Update (UpdateOperation(..))
 import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
 import Fairmint.OpenCapTable.Types.Vesting (OcfCompensationType(..))
 import Fairmint.OpenCapTable.OCF.StockRetraction (StockRetractionOcfData(..))
@@ -44,7 +43,7 @@ grantBook = ecBookWith (grantOnTerms "EC-1" "start" OcfVestingStartTrigger)
 stockBook : Script Env
 stockBook = do
   env <- standardBook
-  _ <- applyRecords env
+  _ <- writeRecords env
     [ termsRecord (termsWith "VT-S" "start" OcfVestingStartTrigger)
     , OcfRecordDataStockIssuance (stockOnTerms "S-V" "VT-S")
     ]
@@ -66,7 +65,7 @@ test_vesting_start_option_grant = do
     vesting_condition_id = "vesting-start"
     comments = []
   -- A start on a grant touches no stock state.
-  statesOf env >>= assertMsg "no stock state" . null
+  lotsOf env >>= assertMsg "no stock state" . null
 
 test_vesting_start_with_comments : Script ()
 test_vesting_start_with_comments = do
@@ -121,85 +120,51 @@ test_vesting_start_validation = do
 -- STOCK
 -- =============================================================================
 
--- On stock, a start is a non-terminal event: it consumes the state and creates its successor.
-test_vesting_start_on_stock_consumes_state : Script ()
-test_vesting_start_on_stock_consumes_state = do
+-- On stock, a vesting start is a record alone: it takes any date, before the lot's last event or ahead of
+-- the ledger, and changes nothing on the lot.
+test_vesting_start_on_stock : Script ()
+test_vesting_start_on_stock = do
   env <- stockBook
-  before <- stateOf env "S-V"
-  beforeCid <- stateCidOf env "S-V"
-  let s = (vestingStart "VS-1" "S-V" "start") with comments = ["Commencement"]
-  _ <- applyRecords env [startRecord s]
-  expectRecord env (startRecord s)
-  after <- stateOf env "S-V"
-  after === (before with seq = 1)
-  after.vesting === StockVestingOnTerms "VT-S"
-  afterCid <- stateCidOf env "S-V"
-  assertMsg "the state was consumed and recreated" (afterCid /= beforeCid)
-  -- The writer-chosen ID was claimed.
-  applyRecordsFails env "ID already used: VS-1" [startRecord s]
+  dateLot env "S-V" (D.date 2024 D.Jun 1)
+  before <- lotOf env "S-V"
+  let e = (vestingStart "VS-1" "S-V" "start") with date = D.date 2024 D.Mar 1; comments = ["Recorded"]
+      ahead = (vestingStart "VS-2" "S-V" "start") with date = D.date 2099 D.Jan 1
+  _ <- writeRecords env [startRecord e, startRecord ahead]
+  mapA_ (expectRecord env . startRecord) [e, ahead]
+  lotOf env "S-V" >>= (=== before)
+  writeRecordsFails env "ID already used: VS-1" [startRecord e]
 
--- A vesting start carries no quantity: it may be dated before or after the lot's last event, or ahead
--- of the ledger, and leaves the last event date where it was.
-test_vesting_start_on_stock_backdated : Script ()
-test_vesting_start_on_stock_backdated = do
+-- IDs of the derived form are the register's own.
+test_vesting_start_derived_id_refused : Script ()
+test_vesting_start_derived_id_refused = do
   env <- stockBook
-  let accepted = D.date 2024 D.Jun 1
-  dateLot env "S-V" accepted
-  (.last_event_date) <$> stateOf env "S-V" >>= (=== accepted)
-  let s = (vestingStart "VS-1" "S-V" "start") with date = D.date 2024 D.Jan 15
-  _ <- applyRecords env [startRecord s]
-  expectRecord env (startRecord s)
-  _ <- applyRecords env [startRecord ((vestingStart "VS-2" "S-V" "start") with date = D.date 2099 D.Jan 1)]
-  st <- stateOf env "S-V"
-  st.last_event_date === accepted
-  st.seq === 3
+  writeRecordsFails env "derived form" [startRecord (vestingStart (derived env "S-V" 0 DerivedRoleTransfer) "S-V" "start")]
 
--- A start on stock may take the event's derived ID, which needs no claim and is never restated.
-test_vesting_start_on_stock_derived_id : Script ()
-test_vesting_start_on_stock_derived_id = do
+-- OCF allows a vesting record on any security, an ended one included.
+test_vesting_start_on_ended_stock : Script ()
+test_vesting_start_on_ended_stock = do
   env <- stockBook
-  -- A derived ID of another event on the security is refused.
-  applyRecordsFails env "derived form" [startRecord (vestingStart (derived env "S-V" 3 DerivedRoleEvent 0) "S-V" "start")]
-  let did = derived env "S-V" 0 DerivedRoleEvent 0
-      s = vestingStart did "S-V" "start"
-  _ <- applyRecords env [startRecord s]
-  expectRecord env (startRecord s)
-  (.seq) <$> stateOf env "S-V" >>= (=== 1)
-  restateOpsFails env "was written by a register choice and is never restated" [RestateEdit (startRecord (s with comments = ["x"]))]
-  restateOpsFails env "was written by a register choice and is never restated" [RestateDelete (ObjectKey OcfObjectTypeTxVestingStart did)]
-
--- A vesting record on a stock security whose state has ended is a record on its issuance.
-test_vesting_start_on_retired_stock : Script ()
-test_vesting_start_on_retired_stock = do
-  env <- stockBook
-  _ <- applyRecords env [OcfRecordDataStockRetraction StockRetractionOcfData with id = "RET-1"; date = D.date 2024 D.Feb 1; reason_text = "Issued in error"; security_id = "S-V"; comments = []]
-  hasState env "S-V" >>= (=== False)
-  -- OCF allows a vesting record on any security, an ended one included: with the retraction among
-  -- the write's inputs showing the lot ended, the record is stored against the stock issuance.
-  _ <- applyRecords env [startRecord (vestingStart "VS-1" "S-V" "start")]
+  _ <- writeRecords env [OcfRecordDataStockRetraction StockRetractionOcfData with id = "RET-1"; date = D.date 2024 D.Feb 1; reason_text = "Issued in error"; security_id = "S-V"; comments = []]
+  isOpen env "S-V" >>= (=== False)
+  _ <- writeRecords env [startRecord (vestingStart "VS-1" "S-V" "start")]
   expectRecord env (startRecord (vestingStart "VS-1" "S-V" "start"))
-  -- Without that evidence the ledger cannot tell an ended lot from one the writer left out.
-  inputs <- allInputs env
-  retCid <- recordCidOf env "RET-1"
-  applyWithFails env (inputs with records = filter (/= retCid) inputs.records) "no record here shows its lot ended"
-    [ApplyRecord (startRecord (vestingStart "VS-2" "S-V" "start"))]
 
 -- =============================================================================
--- RESTATEMENT AND IDS
+-- CORRECTIONS AND IDS
 -- =============================================================================
 
 test_vesting_start_restate : Script ()
 test_vesting_start_restate = do
   env <- grantBook
   let s = vestingStart "VS-1" "EC-1" "start"
-  _ <- applyRecords env [startRecord s]
-  restateOpsFails env "changes nothing" [RestateEdit (startRecord s)]
+  _ <- writeRecords env [startRecord s]
+  updateOpsFails env "changes nothing" [UpdateEdit (startRecord s)]
   let s' = s with date = D.date 2024 D.Feb 1; comments = ["Corrected commencement date"]
-  _ <- restateOps env [RestateEdit (startRecord s')]
+  _ <- updateOps env [UpdateEdit (startRecord s')]
   expectRecord env (startRecord s')
   -- An ID names a record within its type, so another type's edit finds none.
-  restateOpsFails env "TX_VESTING_EVENT record VS-1 is not in this write" [RestateEdit (eventRecord (vestingEvent "VS-1" "EC-1" "start"))]
-  _ <- restateOps env [RestateDelete (ObjectKey OcfObjectTypeTxVestingStart "VS-1")]
+  updateOpsFails env "TX_VESTING_EVENT record VS-1 is not in this write" [UpdateEdit (eventRecord (vestingEvent "VS-1" "EC-1" "start"))]
+  _ <- updateOps env [UpdateDelete (ObjectKey OcfObjectTypeTxVestingStart "VS-1")]
   expectNoRecord env "VS-1"
   -- The delete released the ID.
   accept env valid startRecord s
@@ -207,12 +172,12 @@ test_vesting_start_restate = do
 test_vesting_start_ids_unique : Script ()
 test_vesting_start_ids_unique = do
   env <- grantBook
-  _ <- applyRecords env [startRecord (vestingStart "VS-1" "EC-1" "start")]
-  applyRecordsFails env "ID already used: VS-1" [startRecord ((vestingStart "VS-1" "EC-1" "start") with date = D.date 2024 D.Mar 1)]
+  _ <- writeRecords env [startRecord (vestingStart "VS-1" "EC-1" "start")]
+  writeRecordsFails env "ID already used: VS-1" [startRecord ((vestingStart "VS-1" "EC-1" "start") with date = D.date 2024 D.Mar 1)]
   -- Also within one batch.
-  applyRecordsFails env "ID already used: VS-2"
+  writeRecordsFails env "ID already used: VS-2"
     [startRecord (vestingStart "VS-2" "EC-1" "start"), startRecord ((vestingStart "VS-2" "EC-1" "start") with comments = ["again"])]
   -- On a grant there is no derived ID: the derived form cannot be claimed.
-  applyRecordsFails env "derived form" [startRecord (vestingStart (env.ctx.cap_table_id <> ":x") "EC-1" "start")]
+  writeRecordsFails env "derived form" [startRecord (vestingStart (env.ctx.cap_table_id <> ":x") "EC-1" "start")]
   -- The object and security namespaces are distinct.
   accept env valid startRecord (vestingStart "EC-1" "EC-1" "start")

@@ -22,7 +22,7 @@ import DA.Action (foldlA, unless, when)
 import DA.Foldable (forA_)
 import DA.List (dedup, head)
 import qualified DA.Map as Map
-import DA.Optional (fromSomeNote, isNone, isSome)
+import DA.Optional (fromSomeNote, isSome, optionalToList)
 import Fairmint.OpenCapTable.Book
 import Fairmint.OpenCapTable.Events
 import Fairmint.OpenCapTable.Ids
@@ -33,9 +33,11 @@ import Fairmint.OpenCapTable.OCF.StockHold (StockHoldOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockHoldCancellation (StockHoldCancellationOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuance(..), StockIssuanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..))
-import Fairmint.OpenCapTable.Splits (outstandingBound, outstandingThrough, showOutstanding, splitsDatedIn)
-import Fairmint.OpenCapTable.State
+import Fairmint.OpenCapTable.Splits (newLot)
+import Fairmint.OpenCapTable.StockClassSplits (splitsDatedIn)
+import Fairmint.OpenCapTable.StockLot
 import Fairmint.OpenCapTable.Types.Core (Context(..))
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
 import Fairmint.OpenCapTable.Types.Monetary (OcfMonetary(..))
 import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..), OcfSecurityExemption)
 import Fairmint.OpenCapTable.Types.Vesting (OcfVesting)
@@ -60,10 +62,9 @@ data PlaceHoldLot = PlaceHoldLot
     security_id : Text
     -- Some (> 0, at most vested) for REGISTER_SETTLEMENT; None for STOP_TRANSFER
     quantity : Optional Decimal
-    -- The security's origin TX_STOCK_ISSUANCE: the hold is checked against its date and, for
-    -- REGISTER_SETTLEMENT, its quantity, and a settlement hold's result returns its legends and
-    -- exemptions for the desk's restriction-bucket check
-    origin_issuance : ContractId StockIssuance
+    -- The security's TX_STOCK_ISSUANCE, whose legends and exemptions the result returns for the
+    -- desk's restriction-bucket check
+    issuance_cid : ContractId StockIssuance
   deriving (Eq, Show)
 
 -- | The settlement hold a stop canceled.
@@ -80,32 +81,28 @@ data PlaceHoldResult = PlaceHoldResult
     security_id : Text
     stakeholder_id : Text
     stock_class_id : Text
-    -- The class's splits dated on or before the hold's date
-    split_epoch : Int
-    -- REGISTER_SETTLEMENT: the origin issuance's legends and exemptions
+    -- The issuance's legends and exemptions
     stock_legend_ids : [Text]
     security_law_exemptions : [OcfSecurityExemption]
     -- STOP_TRANSFER: the settlement hold it canceled, if any
     canceled_settlement_hold : Optional CanceledSettlementHold
-    -- The security's new state
-    state : ContractId StockSecurity
+    -- The security's new lot contract
+    lot : ContractId StockLot
   deriving (Eq, Show)
 
 data PlaceHoldsResult = PlaceHoldsResult
   with
     -- One per lot, in order
     lots : [PlaceHoldResult]
-    -- Every contract the write created: the lots' states, the hold and hold cancellation records
-    -- and the shards the history marks changed. Never an epoch: a placement only fetches it
+    -- Every contract the write created: the lots, and the hold and hold cancellation records
     created : BookResult
   deriving (Eq, Show)
 
--- | Places one hold per lot under one reference, each a non-terminal event on the lot's state.
+-- | Places one hold per lot under one reference.
 -- A call's settlement holds go on lots of one stakeholder in one class, on vested shares of lots
 -- that carry no other settlement hold and no stop. A stop holds a whole security, vested or not,
 -- and cancels its settlement hold, which it lists in its result so the TA releases that trade.
--- A placement only reads its class's epoch. A split dated after a settlement hold voids it; one
--- recorded later but dated on or before it settles the hold into its units in the split's window.
+-- A placement only reads its class's splits. A split dated after a settlement hold voids it.
 placeHolds : Context -> BookInputs -> OcfHoldType -> Text -> Date -> Text -> [PlaceHoldLot] -> Update PlaceHoldsResult
 placeHolds ctx inputs holdType reference date reasonText lots = do
   assertLedgerDate date
@@ -116,35 +113,27 @@ placeHolds ctx inputs holdType reference date reasonText lots = do
   when (reference == "") (abort "a hold needs a reference")
   b0 <- loadBook ctx inputs
   when (holdType == OcfHoldTypeRegisterSettlement) do
-    states <- mapA (\l -> requireState l.security_id b0) lots
-    let first = head states
-    unless (all (\s -> s.stakeholder_id == first.stakeholder_id && s.stock_class_id == first.stock_class_id) states)
+    held <- mapA (\l -> requireOpenLot l.security_id b0) lots
+    let first = head held
+    unless (all (\s -> s.stakeholder_id == first.stakeholder_id && s.stock_class_id == first.stock_class_id) held)
       (abort "settlement holds go on lots of one stakeholder in one class")
   (b1, pending) <- foldlA (placeOne holdType reference date reasonText) (b0, []) lots
   result <- flushBook b1
   pure PlaceHoldsResult with
-    lots = map (\(sec, mk) -> mk (fromSomeNote ("no new state for " <> sec) (Map.lookup sec result.states))) (reverse pending)
+    lots = map (\(sec, mk) -> mk (fromSomeNote ("no new lot for " <> sec) (Map.lookup sec result.lots))) (reverse pending)
     created = result
 
-placeOne : OcfHoldType -> Text -> Date -> Text -> (Book, [(Text, ContractId StockSecurity -> PlaceHoldResult)]) -> PlaceHoldLot -> Update (Book, [(Text, ContractId StockSecurity -> PlaceHoldResult)])
+placeOne : OcfHoldType -> Text -> Date -> Text -> (Book, [(Text, ContractId StockLot -> PlaceHoldResult)]) -> PlaceHoldLot -> Update (Book, [(Text, ContractId StockLot -> PlaceHoldResult)])
 placeOne holdType reference date reasonText (b0, acc) lot = do
-  (s, e) <- beginEvent b0 lot.security_id date
+  s <- beginEvent b0 lot.security_id date
   -- Hold events on a security never go back in date, so a terminal dated on or after the last one
   -- closes every hold placed before it.
   requireAfterHoldEvents s date
   when (any (\h -> h.reference == reference) s.holds)
     (abort ("reference " <> reference <> " is already open on security " <> s.security_id))
-  origin <- fetchChecked b0.context "an origin issuance" lot.origin_issuance
-  let iss = origin.ocf_data
-  unless (iss.id == s.origin_transaction_id)
-    (abort ("issuance " <> iss.id <> " is not the origin of security " <> s.security_id))
-  -- The export shows a hold on the security its issuance created, which must be outstanding on
-  -- the hold's date. A backstop: a state is never dated before its issuance (Restate,
-  -- `PendingLotAgrees`), and a restatement never moves the record past a hold.
-  when (iss.date > date)
-    (abort ("stock issuance " <> iss.id <> " is dated " <> show iss.date <> ", after the hold on security " <> s.security_id))
-  let holdId = deriveId b0.context s.security_id s.seq DerivedRoleHold 0
-  (s1, b1, legends, exemptions, canceled) <- case holdType of
+  iss <- issuanceOf s lot.issuance_cid b0
+  let holdId = deriveId b0.context s.security_id s.seq DerivedRoleHold
+  (s1, b1, canceled) <- case holdType of
     OcfHoldTypeRegisterSettlement -> do
       when (isStopped s) (abort ("security " <> s.security_id <> " is stopped"))
       unless (null (settlementHolds s))
@@ -158,25 +147,13 @@ placeOne holdType reference date reasonText (b0, acc) lot = do
       unless (q > 0.0 && q <= vested)
         (abort ("settlement hold of " <> show q <> " on security " <> s.security_id
           <> " must be positive and at most its vested " <> show vested))
-      checkOriginAgrees s iss
-      -- The profile caps the hold at the issuance's quantity in the units of its class's splits
-      -- dated after the issuance and on or before the hold, whatever a restatement made the state.
-      -- Floored at each split, as the state is, so never more than the profile's. That total may
-      -- exceed a Decimal before a later split brings it back; the cap is then a lower bound
-      -- (`outstandingThrough`), which fails closed.
-      let outstanding = outstandingThrough (splitsDatedIn iss.date date e.splits) iss.quantity
-      unless (q <= outstandingBound outstanding)
-        (abort ("settlement hold of " <> show q <> " on security " <> s.security_id <> " exceeds the "
-          <> showOutstanding outstanding <> " shares its origin issuance has outstanding on " <> show date))
-      pure (s, b0, iss.stock_legend_ids, iss.security_law_exemptions, None)
+      pure (s, b0, None)
     OcfHoldTypeStopTransfer -> do
       when (isSome lot.quantity) (abort "a stop holds the whole security and takes no quantity")
-      unless (iss.security_id == s.security_id)
-        (abort ("origin issuance " <> iss.id <> " disagrees with security " <> s.security_id))
       case settlementHolds s of
         [h] -> do
-          let cancellationId = deriveId b0.context s.security_id s.seq DerivedRoleHoldCancellation 0
-          (b', _) <- addRecord (OcfRecordDataStockHoldCancellation StockHoldCancellationOcfData with
+          let cancellationId = deriveId b0.context s.security_id s.seq DerivedRoleHoldCancellation
+          b' <- addRecord (OcfRecordDataStockHoldCancellation StockHoldCancellationOcfData with
             id = cancellationId
             date
             hold_id = h.hold_id
@@ -185,9 +162,9 @@ placeOne holdType reference date reasonText (b0, acc) lot = do
             comments = []) b0
           let withoutHold = s with holds = filter (\x -> x.hold_id /= h.hold_id) s.holds
               canceledHold = CanceledSettlementHold with hold_id = h.hold_id; reference = h.reference; hold_cancellation_id = cancellationId
-          pure (withoutHold, b', [], [], Some canceledHold)
-        _ -> pure (s, b0, [], [], None)
-  (b2, _) <- addRecord (OcfRecordDataStockHold StockHoldOcfData with
+          pure (withoutHold, b', Some canceledHold)
+        _ -> pure (s, b0, None)
+  b2 <- addRecord (OcfRecordDataStockHold StockHoldOcfData with
     id = holdId
     date
     hold_type = holdType
@@ -201,28 +178,21 @@ placeOne holdType reference date reasonText (b0, acc) lot = do
         hold_type = holdType
         reference
         date
-        split_epoch = s1.split_epoch
         quantity = lot.quantity
-  -- A state's hold event date and settlement history show its history to writes given the state;
-  -- the first hold, and the first settlement hold, also mark the security for writes that are
-  -- not, or that outlive the state.
-  let settles = holdType == OcfHoldTypeRegisterSettlement
-  b2' <- if isNone s.hold_events_through then markHoldHistory s.security_id b2 else pure b2
-  b2'' <- if settles && not s.settlement_history
-    then markSettlementHistory s.security_id b2' >>= markClassSettlementHistory s.stock_class_id
-    else pure b2'
-  b3 <- replaceState (afterHoldEvent date ((successor s1) with
-    holds = s1.holds <> [hold]; derived_ids = True; settlement_history = s1.settlement_history || settles)) b2''
-  let r stateCid = PlaceHoldResult with
+        void = False
+  b3 <- replaceLot ((successor s1) with
+    holds = s1.holds <> [hold]
+    hold_events_through = Some date
+    settlement_history = s1.settlement_history || holdType == OcfHoldTypeRegisterSettlement) b2
+  let r lotCid = PlaceHoldResult with
         hold_id = holdId
         security_id = s.security_id
         stakeholder_id = s.stakeholder_id
         stock_class_id = s.stock_class_id
-        split_epoch = s1.split_epoch
-        stock_legend_ids = legends
-        security_law_exemptions = exemptions
+        stock_legend_ids = iss.stock_legend_ids
+        security_law_exemptions = iss.security_law_exemptions
         canceled_settlement_hold = canceled
-        state = stateCid
+        lot = lotCid
   pure (b3, (s.security_id, r) :: acc)
 
 -- =============================================================================
@@ -243,8 +213,7 @@ data CancelHoldResult = CancelHoldResult
     hold_cancellation_id : Text
   deriving (Eq, Show)
 
--- | Cancels whole holds, current or voided, settlement or stop: each a non-terminal event on the
--- lot's state that writes a TX_STOCK_HOLD_CANCELLATION.
+-- | Cancels whole holds, current or void, settlement or stop, each with a TX_STOCK_HOLD_CANCELLATION.
 cancelHolds : Context -> BookInputs -> Date -> [CancelHold] -> Update ([CancelHoldResult], BookResult)
 cancelHolds ctx inputs date holds = do
   assertNotAfterLedgerDate date
@@ -262,7 +231,7 @@ cancelHolds ctx inputs date holds = do
 cancelOne : Optional Text -> Date -> CancelHold -> Book -> Update (Book, CancelHoldResult)
 cancelOne underReference date c b0 = do
   when (c.reason_text == "") (abort "a hold cancellation needs a reason")
-  (s, _) <- beginEvent b0 c.security_id date
+  s <- beginEvent b0 c.security_id date
   requireAfterHoldEvents s date
   h <- case findHold c.hold_id s of
     Some h -> pure h
@@ -271,17 +240,17 @@ cancelOne underReference date c b0 = do
     Some r -> unless (h.hold_type == OcfHoldTypeRegisterSettlement && h.reference == r)
       (abort ("hold " <> c.hold_id <> " is not a settlement hold under " <> r))
     None -> pure ()
-  let cancellationId = deriveId b0.context s.security_id s.seq DerivedRoleHoldCancellation 0
-  (b1, _) <- addRecord (OcfRecordDataStockHoldCancellation StockHoldCancellationOcfData with
+  let cancellationId = deriveId b0.context s.security_id s.seq DerivedRoleHoldCancellation
+  b1 <- addRecord (OcfRecordDataStockHoldCancellation StockHoldCancellationOcfData with
     id = cancellationId
     date
     hold_id = c.hold_id
     reason_text = c.reason_text
     security_id = s.security_id
     comments = []) b0
-  b2 <- replaceState (afterHoldEvent date ((successor s) with
+  b2 <- replaceLot ((successor s) with
     holds = filter (\x -> x.hold_id /= c.hold_id) s.holds
-    derived_ids = True)) b1
+    hold_events_through = Some date) b1
   pure (b2, CancelHoldResult with security_id = s.security_id; hold_id = c.hold_id; hold_cancellation_id = cancellationId)
 
 -- =============================================================================
@@ -312,8 +281,8 @@ data DrawLot = DrawLot
     balance_cost_basis : Optional OcfMonetary
     -- A lot on vesting terms: the balance's remaining vesting as explicit tranches; otherwise []
     balance_vestings : [OcfVesting]
-    -- The lot's origin TX_STOCK_ISSUANCE
-    origin_issuance : ContractId StockIssuance
+    -- The lot's TX_STOCK_ISSUANCE
+    issuance_cid : ContractId StockIssuance
   deriving (Eq, Show)
 
 data SettleLot
@@ -330,17 +299,17 @@ data SettleLotResult
       transfer_id : Text
       buyer_issuance_id : Text
       buyer_security_id : Text
-      buyer_state : ContractId StockSecurity
+      buyer_lot : ContractId StockLot
       balance_issuance_id : Optional Text
       balance_security_id : Optional Text
-      balance_state : Optional (ContractId StockSecurity)
+      balance_lot : Optional (ContractId StockLot)
       stock_legend_ids : [Text]
       security_law_exemptions : [OcfSecurityExemption]
   | SettleCancelResult with
       security_id : Text
       hold_id : Text
       hold_cancellation_id : Text
-      state : ContractId StockSecurity
+      lot : ContractId StockLot
   deriving (Eq, Show)
 
 data SettleResult = SettleResult
@@ -353,8 +322,8 @@ data SettleResult = SettleResult
     lots : [SettleLotResult]
     -- Total quantity delivered
     quantity : Decimal
-    -- Every contract the write created: states, records and the shards a new buyer's ID
-    -- changed. Never an epoch: a draw only fetches it
+    -- Every contract the write created: lots (each drawn one too, ended), records and the shards a
+    -- new buyer's ID changed
     created : BookResult
   deriving (Eq, Show)
 
@@ -372,8 +341,8 @@ data PendingDraw = PendingDraw
 
 -- | Draws or cancels holds of one trade, in one transaction with its cash leg. Every draw is a
 -- terminal event on a lot of one stakeholder in one class: it writes the TX_STOCK_TRANSFER, the
--- buyer's TX_STOCK_ISSUANCE and state (carrying the delivery record), and the seller's balance
--- issuance and state when shares remain. The result carries the delivered terms, which the desk
+-- buyer's TX_STOCK_ISSUANCE and lot (carrying the delivery record), and the seller's balance
+-- issuance and lot when shares remain. The result carries the delivered terms, which the desk
 -- checks against the accepted terms before it pays.
 settle : Context -> BookInputs -> Text -> Date -> SettleBuyer -> [SettleLot] -> Update SettleResult
 settle ctx inputs settlementId date buyer lots = do
@@ -391,11 +360,11 @@ settle ctx inputs settlementId date buyer lots = do
   unless (dedup (map lotSecurity lots) == map lotSecurity lots) (abort "each lot appears once")
   when (null draws) (abort "a settlement draws at least one lot; release a trade with CapTable_CancelHolds")
   b0 <- loadBook ctx inputs
-  drawStates <- mapA (\d -> requireState d.security_id b0) draws
-  let first = head drawStates
+  drawn <- mapA (\d -> requireOpenLot d.security_id b0) draws
+  let first = head drawn
       seller = first.stakeholder_id
       stockClass = first.stock_class_id
-  unless (all (\s -> s.stakeholder_id == seller && s.stock_class_id == stockClass) drawStates)
+  unless (all (\s -> s.stakeholder_id == seller && s.stock_class_id == stockClass) drawn)
     (abort "a settlement draws lots of one stakeholder in one class")
   (b1, buyerId) <- case buyer of
     SettleBuyerExisting cid -> do
@@ -403,7 +372,7 @@ settle ctx inputs settlementId date buyer lots = do
       pure (b0, sh.ocf_data.id)
     SettleBuyerNew sh -> do
       b' <- claimObjectId (recordKey (OcfRecordDataStakeholder sh)) b0
-      (b'', _) <- addRecord (OcfRecordDataStakeholder sh) b'
+      b'' <- addRecord (OcfRecordDataStakeholder sh) b'
       pure (b'', sh.id)
   when (buyerId == seller) (abort "the buyer and the seller are the same stakeholder")
   (b2, pending) <- foldlA (\(b, acc) l -> case l of
@@ -415,7 +384,7 @@ settle ctx inputs settlementId date buyer lots = do
         pure (b', Right r :: acc)) (b1, []) lots
   let total = sum (map (.quantity) draws)
   result <- flushBook b2
-  let stateOf sec = fromSomeNote ("no new state for " <> sec) (Map.lookup sec result.states)
+  let lotOf sec = fromSomeNote ("no new lot for " <> sec) (Map.lookup sec result.lots)
       toResult p = case p of
         Left d -> SettleDrawResult with
           security_id = d.lot.security_id
@@ -425,17 +394,17 @@ settle ctx inputs settlementId date buyer lots = do
           transfer_id = d.transfer_id
           buyer_issuance_id = d.buyer_issuance_id
           buyer_security_id = d.buyer_security_id
-          buyer_state = stateOf d.buyer_security_id
+          buyer_lot = lotOf d.buyer_security_id
           balance_issuance_id = d.balance_issuance_id
           balance_security_id = d.balance_security_id
-          balance_state = stateOf <$> d.balance_security_id
+          balance_lot = lotOf <$> d.balance_security_id
           stock_legend_ids = d.legends
           security_law_exemptions = d.exemptions
         Right c -> SettleCancelResult with
           security_id = c.security_id
           hold_id = c.hold_id
           hold_cancellation_id = c.hold_cancellation_id
-          state = stateOf c.security_id
+          lot = lotOf c.security_id
   pure SettleResult with
     context = ctx
     settlement_id = settlementId
@@ -448,9 +417,9 @@ settle ctx inputs settlementId date buyer lots = do
 
 drawOne : Text -> Date -> Text -> DrawLot -> Book -> Update (Book, PendingDraw)
 drawOne settlementId date buyerId d b0 = do
-  (s, e) <- beginEvent b0 d.security_id date
-  -- The draw is a terminal event: on the ledger date, after the state's last event, and never
-  -- before a hold event.
+  s <- beginEvent b0 d.security_id date
+  -- The draw is a terminal event: on the ledger date, after the lot's last event, and never before a
+  -- hold event.
   requireAfterHoldEvents s date
   when (isStopped s) (abort ("security " <> s.security_id <> " is stopped"))
   h <- case findHold d.hold_id s of
@@ -458,22 +427,14 @@ drawOne settlementId date buyerId d b0 = do
     None -> abort ("hold " <> d.hold_id <> " is not open on security " <> s.security_id)
   unless (h.hold_type == OcfHoldTypeRegisterSettlement && h.reference == settlementId)
     (abort ("hold " <> d.hold_id <> " is not a settlement hold under " <> settlementId))
-  unless (h.split_epoch == splitsOnOrBefore e.splits date)
-    (abort ("a split of the class voided hold " <> d.hold_id))
-  unless (fullyCovered s)
-    (abort ("security " <> s.security_id <> " has tranches covering less than its quantity"))
+  when h.void (abort ("hold " <> d.hold_id <> " is void: a split or a correction changed its lot; cancel it and place another"))
   let q = d.quantity
   unless (q > 0.0 && Some q <= h.quantity && q <= s.quantity)
     (abort ("draw of " <> show q <> " must be positive and at most hold " <> d.hold_id <> "'s quantity"))
-  origin <- fetchChecked b0.context "an origin issuance" d.origin_issuance
-  let src = origin.ocf_data
-  unless (src.id == s.origin_transaction_id)
-    (abort ("issuance " <> src.id <> " is not the origin of security " <> s.security_id))
-  -- The buyer's and the balance's issuances copy the origin, so it must still agree with the lot.
-  checkOriginAgrees s src
+  src <- issuanceOf s d.issuance_cid b0
   let ctx = b0.context
-      derive role = deriveId ctx s.security_id s.seq role 0
-      transferId = derive DerivedRoleEvent
+      derive role = deriveId ctx s.security_id s.seq role
+      transferId = derive DerivedRoleTransfer
       buyerIssuanceId = derive DerivedRoleResultingIssuance
       buyerSecurityId = derive DerivedRoleResultingSecurity
       remaining = s.quantity - q
@@ -487,7 +448,7 @@ drawOne settlementId date buyerId d b0 = do
     (abort ("draw on security " <> s.security_id <> " has a negative share price"))
   forA_ src.cost_basis \cb ->
     when (hasBalance && cb.amount < 0.0)
-      (abort ("origin issuance " <> src.id <> " has a negative cost basis, which a settlement cannot pro-rate"))
+      (abort ("issuance " <> src.id <> " has a negative cost basis, which a settlement cannot pro-rate"))
   let expectedBuyerBasis = OcfMonetary with amount = mulHalfEven d.share_price.amount q; currency = d.share_price.currency
       expectedBalanceBasis =
         if hasBalance
@@ -499,15 +460,15 @@ drawOne settlementId date buyerId d b0 = do
     (abort ("balance cost basis must be " <> show expectedBalanceBasis))
   -- Only vested shares trade: the draw takes the earliest vested tranches.
   balanceVestings <- case s.vesting of
-    StockVestingNone -> do
+    LotVestingNone -> do
       unless (null d.balance_vestings) (abort "a fully vested lot's balance carries no vesting")
       pure []
-    StockVestingTranches ts -> do
+    LotVestingTranches ts -> do
       unless (null d.balance_vestings) (abort "a tranche lot's balance vesting is the ledger's to compute")
       pure (if hasBalance then drawTranches q ts else [])
-    StockVestingOnTerms _ -> do
+    LotVestingOnTerms _ -> do
       let keptVested = vestedAt s date - q
-      -- The balance's state takes its tranches as written, so none may unvest.
+      -- The balance's lot takes its tranches as written, so none may unvest.
       when (any (\t -> t.amount < 0.0) d.balance_vestings)
         (abort "a balance's vestings are never negative")
       when hasBalance do
@@ -517,8 +478,9 @@ drawOne settlementId date buyerId d b0 = do
           (abort ("the balance's vestings dated on or before the draw must equal the vested " <> show keptVested <> " it keeps"))
       unless (hasBalance || null d.balance_vestings) (abort "a full draw has no balance vestings")
       pure d.balance_vestings
-  -- The transfer, the buyer's issuance and state, and the balance.
-  (b1, _) <- addRecord (OcfRecordDataStockTransfer StockTransferOcfData with
+  -- The transfer, the buyer's issuance and lot, and the balance.
+  splits <- requireSplits s.stock_class_id b0
+  b1 <- addRecord (OcfRecordDataStockTransfer StockTransferOcfData with
     id = transferId
     date
     quantity = q
@@ -541,17 +503,18 @@ drawOne settlementId date buyerId d b0 = do
         consideration_text = None
         cost_basis = Some d.buyer_cost_basis
         vesting_terms_id = None
-  (b2, _) <- addRecord (OcfRecordDataStockIssuance buyerIssuance) b1
-  b3 <- endState s.security_id b2
-  b4 <- addState ((stateForIssuance b3 e date buyerIssuance) with
+  b2 <- addRecord (OcfRecordDataStockIssuance buyerIssuance) b1
+  let event = ObjectKey with object_type = OcfObjectTypeTxStockTransfer; object_id = transferId
+  b3 <- endLot event (buyerSecurityId :: optionalToList balanceSecurityId) s b2
+  b4 <- addLot ((newLot ctx splits (Some event) date buyerIssuance) with
     delivery = Some Delivery with reference = settlementId; seller_stakeholder_id = s.stakeholder_id; transfer_id = transferId) b3
   b5 <- case (balanceIssuanceId, balanceSecurityId) of
     (Some bi, Some bs) -> do
       -- The balance is dated on the draw, so OCF reads its quantity and per-share price in the
-      -- units of every split dated on or before it: the origin's price is divided by the splits
-      -- since the origin, as a split unit settlement divides it.
+      -- units of every split dated on or before it: the issuance's price is divided by the splits
+      -- since it.
       let balancePrice = foldl (\p sp -> p with amount = divRatioHalfEven sp.ratio p.amount)
-            src.share_price (splitsDatedIn src.date date e.splits)
+            src.share_price (splitsDatedIn src.date date splits)
           balance = src with
             id = bi
             custom_id = bs
@@ -564,8 +527,8 @@ drawOne settlementId date buyerId d b0 = do
             vestings = balanceVestings
             cost_basis = expectedBalanceBasis
             vesting_terms_id = None
-      (b', _) <- addRecord (OcfRecordDataStockIssuance balance) b4
-      addState (stateForIssuance b' e date balance) b'
+      b' <- addRecord (OcfRecordDataStockIssuance balance) b4
+      addLot (newLot ctx splits (Some event) date balance) b'
     _ -> pure b4
   pure (b5, PendingDraw with
     lot = d
@@ -577,9 +540,10 @@ drawOne settlementId date buyerId d b0 = do
     legends = src.stock_legend_ids
     exemptions = src.security_law_exemptions)
 
--- A backstop: a restatement keeps a lot's origin issuance and its state in one class and under one
--- stakeholder (Restate, `PendingLotAgrees`), and the draw's outputs copy the origin.
-checkOriginAgrees : StockSecurity -> StockIssuanceOcfData -> Update ()
-checkOriginAgrees s iss =
-  unless (iss.security_id == s.security_id && iss.stakeholder_id == s.stakeholder_id && iss.stock_class_id == s.stock_class_id)
-    (abort ("origin issuance " <> iss.id <> " disagrees with security " <> s.security_id <> "'s stakeholder or class"))
+-- The issuance a hold or a draw is given for its lot, which always says what its issuance does.
+issuanceOf : StockLot -> ContractId StockIssuance -> Book -> Update StockIssuanceOcfData
+issuanceOf s cid b = do
+  given <- fetchChecked b.context "a stock issuance" cid
+  unless (given.ocf_data.id == s.issuance_id)
+    (abort ("issuance " <> given.ocf_data.id <> " is not security " <> s.security_id <> "'s"))
+  pure given.ocf_data

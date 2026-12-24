@@ -3,70 +3,36 @@ module Fairmint.OpenCapTable.Book
   ( BookInputs(..)
   , emptyInputs
   , Book(..)
-  , StateSlot(..)
-  , EpochSlot(..)
+  , Slot(..)
   , ShardSlot(..)
   , RecordEntry(..)
+  , Orphan(..)
   , BookResult(..)
   , loadBook
   , fetchChecked
-  -- states
-  , lookupState
-  , requireState
-  , replaceState
-  , endState
-  , addState
-  -- epochs
-  , requireEpoch
-  , lookupEpoch
-  , replaceEpoch
-  , addEpoch
-  , removeEpoch
+  -- lots
+  , lookupLot
+  , requireLot
+  , requireOpenLot
+  , replaceLot
+  , addLot
+  , removeLot
+  -- class splits
+  , requireSplits
+  , replaceSplits
+  , addClassSplits
+  , removeClassSplits
   -- records
-  , lookupRecord
   , lookupRecordData
   , lookupSecurity
-  , recordsOn
-  , consumersOf
-  , recordsNaming
+  , requireRecord
   , addRecord
   , removeRecord
-  , requireRecord
   -- ids
   , claimObjectId
   , claimSecurityId
   , releaseObjectId
   , releaseSecurityId
-  , coveredSecurityClaim
-  , markHoldHistory
-  , hasHoldHistory
-  , markSettlementHistory
-  , hasSettlementHistory
-  , markClassSettlementHistory
-  , hasClassSettlementHistory
-  , splitClaim
-  , splitUnitsOf
-  , claimSplitUnits
-  , splitOffsetId
-  , markSplitOffset
-  , hasSplitOffset
-  , markUnwrittenBalance
-  , hasUnwrittenBalance
-  , releaseUnwrittenBalance
-  , markWrittenOutput
-  , hasWrittenOutput
-  , releaseWrittenOutput
-  , markUnwrittenOutput
-  , hasUnwrittenOutput
-  , releaseUnwrittenOutput
-  , unwrittenOutputId
-  , coveredUnwrittenOutput
-  , coveredNamedOnly
-  , markRetiredOutput
-  , coveredRetiredOutput
-  , holdHistoryEndId
-  , markHoldHistoryEnd
-  , releaseHoldHistoryEnd
   , preSplitShard
   -- deferred checks
   , addRequirements
@@ -78,13 +44,15 @@ import DA.Foldable (forA_)
 import DA.List (dedup, sortOn)
 import qualified DA.Map as Map
 import DA.Map (Map)
-import DA.Optional (fromOptional, isNone, isSome, mapOptional)
+import DA.Optional (isNone)
 import qualified DA.Set as Set
 import qualified DA.Text as T
 import Fairmint.OpenCapTable.Ids
+import Fairmint.OpenCapTable.OcfIdShard
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.References (Requirement, anyInstrumentResults, consumedSecurities, issuanceSecurityId, namedBalanceOf, outputSecurities, resultingSecurities, securitiesOn)
-import Fairmint.OpenCapTable.State
+import Fairmint.OpenCapTable.References (Requirement, issuanceSecurityId)
+import Fairmint.OpenCapTable.StockClassSplits
+import Fairmint.OpenCapTable.StockLot
 import Fairmint.OpenCapTable.Types.Core (Context(..))
 import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), ocfObjectTypeValue)
 
@@ -92,111 +60,42 @@ import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), ocfObjectTypeValue
 -- INPUTS
 -- =============================================================================
 
--- | The existing contracts a write reads or changes. Operations name everything else by OCF ID:
--- states by security ID, epochs by stock class ID, records by object type and ID, shards by the hash
+-- | The existing contracts a write reads or changes. Operations name everything else by OCF ID: lots
+-- by security ID, class splits by stock class ID, records by object type and ID, shards by the hash
 -- an ID claims. Every contract is fetched by its template-typed ID and checked to belong to this cap
--- table.
+-- table. A write that lacks one it needs aborts and names it.
 data BookInputs = BookInputs
   with
-    -- Stock states the write consumes or reads
-    states : [ContractId StockSecurity]
-    -- Epochs of the classes whose stock states the write creates or changes, whose splits it
-    -- records, withdraws or settles units for, or whose deletion it performs, and of the class of
-    -- every record a correction edits or deletes: a stock issuance (its old and new class, and
-    -- the class of the result of a consolidation that consumed it if the edit changes its class), an
-    -- event or acceleration on a stock security or an event that wrote one (resulting or
-    -- balance), a split; of the class of the ended lot an acceleration with no state in the
-    -- write is on; and of the class of the split a reissuance written or edited here names, which
-    -- shows the split can no longer be withdrawn. Acceptances and vesting starts and events need none. Only a freeze, an
-    -- unfreeze, a split, its withdrawal, the first unit settlement of a split window and a class
-    -- delete replace an epoch, so a write built on an epoch fetched before any number of
-    -- placements, draws or other events stays valid
-    epochs : [ContractId StockClassEpoch]
-    -- The shards that cover the IDs the write claims or releases, and the shards that cover
-    -- these marks, which is how a write learns of hold records it was not given, so their absence
-    -- must be shown too:
-    -- * the hold history mark (`markHoldHistory`) of each security on which it places a first
-    --   hold, deletes a stock issuance, or recreates a state (`RestateSetState` with a seq, held
-    --   before or not);
-    -- * the settlement history mark (`markSettlementHistory`) of each security on which it
-    --   places a first settlement hold, or recreates a state with hold history, and of each
-    --   security whose stock issuance it edits to a smaller quantity, another class or an earlier
-    --   date without the security's state among the inputs, held before or not;
-    -- * the end mark (`markHoldHistoryEnd`) a writer-chosen terminal over a state with hold
-    --   history writes, and a recreate of such a state releases;
-    -- * the class settlement history mark (`markClassSettlementHistory`) of the class of each
-    --   security on which it places a first settlement hold, and of each class it deletes;
-    -- * for each split unit settlement (`SplitUnits*`): the split unit claims
-    --   (`claimSplitUnits`) of every record it settles and of every origin issuance dated on or
-    --   after the split whose units it reads (an open hold's record too, for a state), and the
-    --   split offset mark (`markSplitOffset`) of every issuance it scales and of the origin of
-    --   every state it scales whose origin is dated on or after the split;
-    -- * the unwritten balance mark (`markUnwrittenBalance`) of each whole stock event that names a
-    --   balance it does not write, and of each stock event naming a balance that a split unit
-    --   settlement reads (`SplitUnitsEvent`, `written_by`) or a restatement deletes; a correction
-    --   of an event without its named balance's issuance among the inputs gives it to show the
-    --   balance was not written. A lineage root without `written_by` reads it when given, to
-    --   refuse a balance the event did write, and needs none;
-    -- * the unwritten output mark (`markUnwrittenOutput`) of each resulting security a stock
-    --   conversion or reissuance names and does not write, and of every resulting security of one
-    --   that a split unit settlement reads (`SplitUnitsEvent`, `written_by`), that a restatement
-    --   deletes, or that wrote a security whose stock issuance a restatement deletes; a correction
-    --   gives it in place of the issuance of a security such an event only named. A lineage root
-    --   without `written_by` reads it when given;
-    -- * the written output mark (`markWrittenOutput`) of each security a stock event writes under a
-    --   writer-chosen issuance ID, of each security whose stock issuance a restatement deletes, and
-    --   of each security a stock event a restatement deletes names as its output;
-    -- * the retired output mark (`markRetiredOutput`) of each security whose stock issuance a
-    --   restatement deletes without releasing the security ID: the event that wrote it stays, the
-    --   record that consumed it is deleted with it, or an ID was derived from it or its own is; a
-    --   correction of a record on a security whose issuance a restatement deleted gives it, or the
-    --   shard covering the released security ID, in place of that issuance to show it has no lot
+    -- The lots the write reads or changes, ended ones included: each a stock event ends; each an
+    -- acceleration, snapshot, hold or correction is on; the lot of a stock issuance it deletes, or
+    -- edits in more than what the lot does not hold; the lots a stock event it deletes ended and
+    -- wrote; and the lots ended by an event whose totals it checks again (`StockEvents`)
+    lots : [ContractId StockLot]
+    -- The splits of the class of each lot whose quantity it reads or creates, of each class it
+    -- deletes and of each class whose split it records, edits or deletes
+    class_splits : [ContractId StockClassSplits]
+    -- The shards that cover the IDs the write claims or releases
     shards : [ContractId OcfIdShard]
-    -- OCF records the write's references point at, and the records a restatement edits or deletes.
-    -- A correction of an issuance, a stock event or an acceleration also needs the issuance of
-    -- each security the record consumes, is on (an acceleration's grant or warrant too) or wrote
-    -- (its resulting and balance securities; for a balance a whole event only named, the shard
-    -- covering its unwritten balance mark instead; for a security whose issuance a restatement
-    -- deleted with its state, the shard covering its released ID or retired output mark), which is
-    -- how the write learns its stock class. An issuance edit that changes its quantity, stakeholder
-    -- or class, or moves it later or across a split of its class, also needs its security's state among
-    -- `states`, or the record that consumed the lot here (for a class change and a consolidation,
-    -- with that record's resulting issuance). A state restatement that recreates a state, changes
-    -- one of these or moves it back needs its origin issuance. A delete of a stock issuance whose security carries a written output mark
-    -- also needs the event that wrote it, with the issuances of the securities that event consumed
-    -- and wrote, as for a correction of the event.
-    -- A split unit settlement also needs the records it settles, the origin issuance of each
-    -- security it reads, every output issuance of an event it settles (of any class; not a balance
-    -- the event only named), the event a derived-ID lineage root names in `written_by` with its
-    -- sources' issuances, and, for a state, the records of its open settlement holds not yet
-    -- settled for the split
+    -- The records the write's references point at, the records it edits or deletes, the issuance of
+    -- each lot it corrects, and an event whose totals it checks again, with the issuances it wrote
     records : [OcfRecordCid]
   deriving (Eq, Show)
 
 emptyInputs : BookInputs
-emptyInputs = BookInputs with states = []; epochs = []; shards = []; records = []
+emptyInputs = BookInputs with lots = []; class_splits = []; shards = []; records = []
 
 -- =============================================================================
 -- WORKING SET
 -- =============================================================================
 
--- | A stock security in the working set. `original` is the active contract the write was given;
--- it is archived when an operation first consumes the state. `current` is the state after the
--- operations so far (None once a terminal event or a restatement ended it); if `dirty`, it is
--- created when the write flushes.
-data StateSlot = StateSlot
+-- | A lot or a class's splits in the working set. `original` is the active contract the write was
+-- given, archived when an operation first changes it. `current` is what the operations so far left
+-- (None once one deleted it); if `dirty`, it is created when the write flushes.
+data Slot t = Slot
   with
-    original : Optional (ContractId StockSecurity)
+    original : Optional (ContractId t)
     archived : Bool
-    current : Optional StockSecurity
-    dirty : Bool
-  deriving (Eq, Show)
-
-data EpochSlot = EpochSlot
-  with
-    original : Optional (ContractId StockClassEpoch)
-    archived : Bool
-    current : Optional StockClassEpoch
+    current : Optional t
     dirty : Bool
   deriving (Eq, Show)
 
@@ -215,33 +114,47 @@ data RecordEntry = RecordEntry
     ocf_data : OcfRecordData
   deriving (Eq, Show)
 
+-- | A lot whose stock event the write deleted.
+data Orphan = Orphan
+  with
+    event : ObjectKey
+    -- The securities the event ended
+    sources : [Text]
+  deriving (Eq, Show)
+
 data Book = Book
   with
     context : Context
-    states : Map Text StateSlot
-    epochs : Map Text EpochSlot
+    lots : Map Text (Slot StockLot)
+    class_splits : Map Text (Slot StockClassSplits)
     shards : Map Text ShardSlot
     records : Map ObjectKey RecordEntry
     -- security ID -> key of the issuance that carries it
     securities : Map Text ObjectKey
-    -- security ID -> keys of the records on it (`securitiesOn`), and of the stock events that
-    -- name it as an output (`outputSecurities`), so that a correction or a split settlement of many
-    -- lots does not scan every record for each of them
-    records_on : Map Text (Set.Set ObjectKey)
-    records_naming : Map Text (Set.Set ObjectKey)
     -- keys of the records created by this write, with their contract IDs
     created_records : Map ObjectKey OcfRecordCid
-    -- deferred reference requirements, newest first, checked after the last operation
+    -- The rest is what the checks after the last operation read (Update).
+    -- References to resolve, newest first
     requirements : [Requirement]
+    -- records edited or deleted: each at most once
+    touched : Set.Set ObjectKey
+    -- stock events whose totals to check
+    unchecked_events : Set.Set ObjectKey
+    -- lots whose vesting an earlier operation left to an `UpdateCorrectLot`
+    uncorrected : Set.Set Text
+    -- lots, by security ID, whose stock event the write deleted
+    orphans : Map Text Orphan
+    -- lots deleted, with the securities the event that wrote each ended ([] for a primary one)
+    removed_lots : Map Text [Text]
   deriving (Eq, Show)
 
 -- | What a write created, for its result.
 data BookResult = BookResult
   with
-    -- The states created, by security ID
-    states : Map Text (ContractId StockSecurity)
-    -- The epochs created, by stock class ID
-    epochs : Map Text (ContractId StockClassEpoch)
+    -- The lots created, by security ID, ended ones included
+    lots : Map Text (ContractId StockLot)
+    -- The class splits created, by stock class ID
+    class_splits : Map Text (ContractId StockClassSplits)
     -- The ID shards created, by prefix
     shards : Map Text (ContractId OcfIdShard)
     -- The OCF records created, by object type and ID
@@ -263,43 +176,32 @@ fetchChecked ctx what cid = do
 
 loadBook : Context -> BookInputs -> Update Book
 loadBook ctx inputs = do
+  lots <- loadSlots ctx "stock lot" (.security_id) inputs.lots
+  class_splits <- loadSlots ctx "stock class's splits" (.stock_class_id) inputs.class_splits
+  let shardCids = dedup inputs.shards
+  given <- mapA (fetchChecked ctx "an ID shard") shardCids
+  -- Shorter prefixes first, so each shard needs to check only its own proper prefixes for overlap.
+  shards <- foldlA loadShard Map.empty (sortOn (T.length . fst) (zip (map (.prefix) given) (zip shardCids given)))
   let empty = Book with
         context = ctx
-        states = Map.empty
-        epochs = Map.empty
-        shards = Map.empty
+        lots
+        class_splits
+        shards
         records = Map.empty
         securities = Map.empty
-        records_on = Map.empty
-        records_naming = Map.empty
         created_records = Map.empty
         requirements = []
-  b1 <- foldlA loadState empty (dedup inputs.states)
-  b2 <- foldlA loadEpoch b1 (dedup inputs.epochs)
-  shards <- mapA (fetchChecked ctx "an ID shard") (dedup inputs.shards)
-  -- Shorter prefixes first, so each shard needs to check only its own proper prefixes for overlap.
-  b3 <- foldlA loadShard b2 (sortOn (T.length . fst) (zip (map (.prefix) shards) (zip (dedup inputs.shards) shards)))
-  foldlA loadRecord b3 (dedup inputs.records)
+        touched = Set.empty
+        unchecked_events = Set.empty
+        uncorrected = Set.empty
+        orphans = Map.empty
+        removed_lots = Map.empty
+  foldlA loadRecord empty (dedup inputs.records)
   where
-    loadState b cid = do
-      s <- fetchChecked ctx "a stock state" cid
-      when (Map.member s.security_id b.states)
-        (abort ("two active states for security " <> s.security_id))
-      pure b with
-        states = Map.insert s.security_id
-          (StateSlot with original = Some cid; archived = False; current = Some s; dirty = False) b.states
-    loadEpoch b cid = do
-      e <- fetchChecked ctx "a stock class epoch" cid
-      when (Map.member e.stock_class_id b.epochs)
-        (abort ("two active epochs for stock class " <> e.stock_class_id))
-      pure b with
-        epochs = Map.insert e.stock_class_id
-          (EpochSlot with original = Some cid; archived = False; current = Some e; dirty = False) b.epochs
-    loadShard b (_, (cid, sh)) = do
-      when (any (\n -> Map.member (T.take n sh.prefix) b.shards) [8 .. T.length sh.prefix])
+    loadShard shards (_, (cid, sh)) = do
+      when (any (\n -> Map.member (T.take n sh.prefix) shards) [8 .. T.length sh.prefix])
         (abort ("overlapping ID shards for prefix " <> sh.prefix))
-      pure b with
-        shards = Map.insert sh.prefix (ShardSlot with original = Some cid; claimed = sh.claimed) b.shards
+      pure (Map.insert sh.prefix (ShardSlot with original = Some cid; claimed = sh.claimed) shards)
     loadRecord b rcid = do
       (rctx, d) <- fetchRecord rcid
       unless (rctx == ctx) (abort ("record " <> (recordKey d).object_id <> " belongs to another cap table"))
@@ -308,180 +210,138 @@ loadBook ctx inputs = do
         (abort ("two active " <> ocfObjectTypeValue key.object_type <> " records with object ID " <> key.object_id))
       pure (indexRecord key (RecordEntry with cid = rcid; ocf_data = d) b)
 
+loadSlots : (HasFetch t, HasField "context" t Context) => Context -> Text -> (t -> Text) -> [ContractId t] -> Update (Map Text (Slot t))
+loadSlots ctx what keyOf cids = foldlA load Map.empty (dedup cids)
+  where
+    load slots cid = do
+      c <- fetchChecked ctx ("a " <> what) cid
+      when (Map.member (keyOf c) slots) (abort ("two active contracts of one " <> what <> ": " <> keyOf c))
+      pure (Map.insert (keyOf c) (Slot with original = Some cid; archived = False; current = Some c; dirty = False) slots)
+
 indexRecord : ObjectKey -> RecordEntry -> Book -> Book
-indexRecord key entry b =
-  b with
-    records = Map.insert key entry b.records
-    securities = case issuanceSecurityId entry.ocf_data of
-      Some sec -> Map.insert sec key b.securities
-      None -> b.securities
-    records_on = foldl (indexUnder key) b.records_on (securitiesOn entry.ocf_data)
-    records_naming = foldl (indexUnder key) b.records_naming (outputSecurities entry.ocf_data)
-
-indexUnder : ObjectKey -> Map Text (Set.Set ObjectKey) -> Text -> Map Text (Set.Set ObjectKey)
-indexUnder key index sec = Map.insert sec (Set.insert key (fromOptional Set.empty (Map.lookup sec index))) index
-
-dropUnder : ObjectKey -> Map Text (Set.Set ObjectKey) -> Text -> Map Text (Set.Set ObjectKey)
-dropUnder key index sec = case Set.delete key <$> Map.lookup sec index of
-  Some rest | not (Set.null rest) -> Map.insert sec rest index
-  _ -> Map.delete sec index
+indexRecord key entry b = b with
+  records = Map.insert key entry b.records
+  securities = optional b.securities (\sec -> Map.insert sec key b.securities) (issuanceSecurityId entry.ocf_data)
 
 -- =============================================================================
--- STATES
+-- LOTS AND CLASS SPLITS
 -- =============================================================================
 
-lookupState : Text -> Book -> Optional StockSecurity
-lookupState sec b = Map.lookup sec b.states >>= (.current)
+-- Archives a slot's original contract the first time an operation changes it.
+archiveOriginal : HasArchive t => Slot t -> Update ()
+archiveOriginal slot = case slot.original of
+  Some cid | not slot.archived -> archive cid
+  _ -> pure ()
 
--- | The current state of a security, or abort: an event on a security that has no state in the
--- working set (never supplied, or already consumed) fails.
-requireState : Text -> Book -> Update StockSecurity
-requireState sec b = case lookupState sec b of
+-- Puts a contract in the slot of its key, in place of the one there, if any.
+putSlot : HasArchive t => Text -> Optional t -> Map Text (Slot t) -> Update (Map Text (Slot t))
+putSlot key current slots = case Map.lookup key slots of
+  None -> pure (Map.insert key (Slot with original = None; archived = False; current; dirty = True) slots)
+  Some slot -> do
+    archiveOriginal slot
+    pure (Map.insert key (slot with archived = True; current; dirty = True) slots)
+
+lookupLot : Text -> Book -> Optional StockLot
+lookupLot sec b = Map.lookup sec b.lots >>= (.current)
+
+-- | A lot, open or ended.
+requireLot : Text -> Book -> Update StockLot
+requireLot sec b = case lookupLot sec b of
   Some s -> pure s
-  None -> abort ("no active state for security " <> sec <> " in this write")
+  None -> abort ("no lot of security " <> sec <> " in this write")
 
--- Archives the slot's original contract the first time an operation consumes it.
-consumeSlot : Text -> Book -> Update (Book, StateSlot)
-consumeSlot sec b = case Map.lookup sec b.states of
-  Some slot | isSome slot.current -> do
-    slot' <- case (slot.original, slot.archived) of
-      (Some cid, False) -> do
-        archive cid
-        pure slot with archived = True
-      _ -> pure slot
-    pure (b, slot')
-  _ -> abort ("no active state for security " <> sec <> " in this write")
+-- | A lot no event has ended.
+requireOpenLot : Text -> Book -> Update StockLot
+requireOpenLot sec b = do
+  s <- requireLot sec b
+  forA_ s.ended \e ->
+    abort ("security " <> sec <> " was ended by " <> ocfObjectTypeValue e.ended_by.object_type <> " " <> e.ended_by.object_id)
+  pure s
 
--- | Consumes the security's state and records its successor.
-replaceState : StockSecurity -> Book -> Update Book
-replaceState s b = do
-  unless (s.context == b.context) (abort "a successor state must belong to this cap table")
-  (b', slot) <- consumeSlot s.security_id b
-  pure b' with states = Map.insert s.security_id (slot with current = Some s; dirty = True) b'.states
+-- | Replaces a lot the working set has.
+replaceLot : StockLot -> Book -> Update Book
+replaceLot s b = do
+  _ <- requireLot s.security_id b
+  lots <- putSlot s.security_id (Some s) b.lots
+  pure b with lots
 
--- | Consumes the security's state without a successor.
-endState : Text -> Book -> Update Book
-endState sec b = do
-  (b', slot) <- consumeSlot sec b
-  pure b' with states = Map.insert sec (slot with current = None; dirty = False) b'.states
+-- | Adds the lot of a new security; one whose lot this write deleted may be written again.
+addLot : StockLot -> Book -> Update Book
+addLot s b = do
+  unless (isNone (lookupLot s.security_id b)) (abort ("security " <> s.security_id <> " already has a lot"))
+  lots <- putSlot s.security_id (Some s) b.lots
+  pure b with lots
 
--- | Adds the state of a new security. A security with a state in this write is refused; one whose
--- state this write ended takes the new state in the same slot, its original still archived.
-addState : StockSecurity -> Book -> Update Book
-addState s b = do
-  unless (s.context == b.context) (abort "a new state must belong to this cap table")
-  slot <- case Map.lookup s.security_id b.states of
-    None -> pure StateSlot with original = None; archived = False; current = None; dirty = False
-    Some ended | isNone ended.current -> pure ended
-    Some _ -> abort ("security " <> s.security_id <> " already has a state in this write")
-  pure b with states = Map.insert s.security_id (slot with current = Some s; dirty = True) b.states
+removeLot : Text -> Book -> Update Book
+removeLot sec b = do
+  _ <- requireLot sec b
+  lots <- putSlot sec None b.lots
+  pure b with lots
 
--- =============================================================================
--- EPOCHS
--- =============================================================================
+-- | The recorded splits of a stock class.
+requireSplits : Text -> Book -> Update [RecordedSplit]
+requireSplits cls b = (.splits) <$> requireClassSplits cls b
 
-lookupEpoch : Text -> Book -> Optional StockClassEpoch
-lookupEpoch cls b = Map.lookup cls b.epochs >>= (.current)
+requireClassSplits : Text -> Book -> Update StockClassSplits
+requireClassSplits cls b = case Map.lookup cls b.class_splits >>= (.current) of
+  Some c -> pure c
+  None -> abort ("the splits of stock class " <> cls <> " are not in this write")
 
-requireEpoch : Text -> Book -> Update StockClassEpoch
-requireEpoch cls b = case lookupEpoch cls b of
-  Some e -> pure e
-  None -> abort ("no active epoch for stock class " <> cls <> " in this write")
+replaceSplits : Text -> [RecordedSplit] -> Book -> Update Book
+replaceSplits cls splits b = do
+  c <- requireClassSplits cls b
+  class_splits <- putSlot cls (Some (c with splits)) b.class_splits
+  pure b with class_splits
 
-consumeEpochSlot : Text -> Book -> Update (Book, EpochSlot)
-consumeEpochSlot cls b = case Map.lookup cls b.epochs of
-  Some slot | isSome slot.current -> do
-    slot' <- case (slot.original, slot.archived) of
-      (Some cid, False) -> do
-        archive cid
-        pure slot with archived = True
-      _ -> pure slot
-    pure (b, slot')
-  _ -> abort ("no active epoch for stock class " <> cls <> " in this write")
+-- | Starts the list of a new stock class, whose object ID claim keeps it the only one.
+addClassSplits : Text -> Book -> Update Book
+addClassSplits cls b = do
+  class_splits <- putSlot cls (Some (StockClassSplits with context = b.context; stock_class_id = cls; splits = [])) b.class_splits
+  pure b with class_splits
 
-replaceEpoch : StockClassEpoch -> Book -> Update Book
-replaceEpoch e b = do
-  (b', slot) <- consumeEpochSlot e.stock_class_id b
-  pure b' with epochs = Map.insert e.stock_class_id (slot with current = Some e; dirty = True) b'.epochs
-
--- | Adds the epoch of a new stock class; one whose class this write deleted takes the slot.
-addEpoch : StockClassEpoch -> Book -> Update Book
-addEpoch e b = do
-  slot <- case Map.lookup e.stock_class_id b.epochs of
-    None -> pure EpochSlot with original = None; archived = False; current = None; dirty = False
-    Some ended | isNone ended.current -> pure ended
-    Some _ -> abort ("stock class " <> e.stock_class_id <> " already has an epoch in this write")
-  pure b with epochs = Map.insert e.stock_class_id (slot with current = Some e; dirty = True) b.epochs
-
-removeEpoch : Text -> Book -> Update Book
-removeEpoch cls b = do
-  (b', slot) <- consumeEpochSlot cls b
-  pure b' with epochs = Map.insert cls (slot with current = None; dirty = False) b'.epochs
+removeClassSplits : Text -> Book -> Update Book
+removeClassSplits cls b = do
+  _ <- requireClassSplits cls b
+  class_splits <- putSlot cls None b.class_splits
+  pure b with class_splits
 
 -- =============================================================================
 -- RECORDS
 -- =============================================================================
 
-lookupRecord : ObjectKey -> Book -> Optional RecordEntry
-lookupRecord key b = Map.lookup key b.records
-
 lookupRecordData : ObjectKey -> Book -> Optional OcfRecordData
-lookupRecordData key b = (.ocf_data) <$> lookupRecord key b
+lookupRecordData key b = (.ocf_data) <$> Map.lookup key b.records
 
 -- | The issuance that carries a security ID, if the working set has it.
 lookupSecurity : Text -> Book -> Optional OcfRecordData
 lookupSecurity sec b = Map.lookup sec b.securities >>= (`lookupRecordData` b)
 
--- | The records in the working set that are on a security (`securitiesOn`), by key.
-recordsOn : Text -> Book -> [(ObjectKey, RecordEntry)]
-recordsOn = indexedRecords (.records_on)
-
--- | The records in the working set that consumed (ended) a security. A record that consumes is on
--- nothing else (`securitiesOn`), so the one found under the security consumed it: a consolidation's
--- list is not searched again for each of its sources.
-consumersOf : Text -> Book -> [RecordEntry]
-consumersOf sec b = filter (not . null . consumedSecurities . (.ocf_data)) (map snd (recordsOn sec b))
-
--- | The stock events in the working set that name a security as an output, by key, whether or not
--- they wrote it (`coveredNamedOnly`).
-recordsNaming : Text -> Book -> [(ObjectKey, RecordEntry)]
-recordsNaming = indexedRecords (.records_naming)
-
-indexedRecords : (Book -> Map Text (Set.Set ObjectKey)) -> Text -> Book -> [(ObjectKey, RecordEntry)]
-indexedRecords index sec b =
-  mapOptional (\key -> (\e -> (key, e)) <$> lookupRecord key b)
-    (optional [] Set.toList (Map.lookup sec (index b)))
-
-requireRecord : ObjectKey -> Book -> Update RecordEntry
-requireRecord key b = case lookupRecord key b of
-  Some e -> pure e
+requireRecord : ObjectKey -> Book -> Update OcfRecordData
+requireRecord key b = case lookupRecordData key b of
+  Some d -> pure d
   None -> abort (ocfObjectTypeValue key.object_type <> " record " <> key.object_id <> " is not in this write")
 
 -- | Creates an OCF record now and adds it to the working set.
-addRecord : OcfRecordData -> Book -> Update (Book, OcfRecordCid)
+addRecord : OcfRecordData -> Book -> Update Book
 addRecord d b = do
   let key = recordKey d
   when (Map.member key b.records)
     (abort ("ID already used: " <> key.object_id))
   forA_ (issuanceSecurityId d) \sec ->
     when (Map.member sec b.securities) (abort ("security ID already used: " <> sec))
-  rcid <- createRecord b.context d
-  let b' = indexRecord key (RecordEntry with cid = rcid; ocf_data = d) b
-  pure ((b' with created_records = Map.insert key rcid b'.created_records), rcid)
+  cid <- createRecord b.context d
+  pure (indexRecord key (RecordEntry with cid; ocf_data = d) b) with
+    created_records = Map.insert key cid b.created_records
 
--- | Archives a record the working set holds and drops it (a restatement's edit or delete).
+-- | Archives a record and drops it from the working set, for its edit or delete.
 removeRecord : ObjectKey -> Book -> Update Book
-removeRecord key b = do
-  entry <- requireRecord key b
-  archiveRecord entry.cid
-  pure b with
-    records = Map.delete key b.records
-    securities = case issuanceSecurityId entry.ocf_data of
-      Some sec -> Map.delete sec b.securities
-      None -> b.securities
-    records_on = foldl (dropUnder key) b.records_on (securitiesOn entry.ocf_data)
-    records_naming = foldl (dropUnder key) b.records_naming (outputSecurities entry.ocf_data)
-    created_records = Map.delete key b.created_records
+removeRecord key b = case Map.lookup key b.records of
+  None -> b <$ requireRecord key b
+  Some entry -> do
+    archiveRecord entry.cid
+    pure b with
+      records = Map.delete key b.records
+      securities = optional b.securities (`Map.delete` b.securities) (issuanceSecurityId entry.ocf_data)
 
 -- =============================================================================
 -- CLAIMED IDS AND SHARDS
@@ -497,6 +357,14 @@ claimObjectId key = claimId (objectClaimHash key) "ID" key.object_id
 claimSecurityId : Text -> Book -> Update Book
 claimSecurityId sec = claimId (claimHash IdNamespaceSecurity sec) "security ID" sec
 
+-- | Releases the object ID of a deleted record.
+releaseObjectId : ObjectKey -> Book -> Update Book
+releaseObjectId key = releaseId (objectClaimHash key) key.object_id
+
+-- | Releases the security ID of a deleted issuance.
+releaseSecurityId : Text -> Book -> Update Book
+releaseSecurityId sec = releaseId (claimHash IdNamespaceSecurity sec) sec
+
 objectClaimHash : ObjectKey -> Text
 objectClaimHash key = claimHash IdNamespaceObject (objectClaimId key)
 
@@ -508,286 +376,18 @@ claimId hash what id b = do
   when (id == "") (abort "an empty ID cannot be claimed")
   when (isDerivedForm b.context id)
     (abort ("ID " <> id <> " has this cap table's derived form and cannot be claimed"))
-  (prefix, slot) <- coveringShard (hashBitList hash) ("the ID " <> id) b
+  (prefix, slot) <- coveringShard hash id b
   when (Set.member hash slot.claimed) (abort (what <> " already used: " <> id))
-  insertHash prefix slot hash b
-
--- | Marks a security at its first hold. A write is not given the states and records it leaves
--- out, and a terminal event archives a state, so the mark is how a later write learns the
--- security's hold records exist: shards partition the hash space, so the one shard covering the
--- mark shows whether it is there. Marking twice is no error.
-markHoldHistory : Text -> Book -> Update Book
-markHoldHistory = markSecurity IdNamespaceHoldHistory "hold history"
-
--- | Whether a hold was ever placed on the security (`markHoldHistory`).
-hasHoldHistory : Text -> Book -> Update Bool
-hasHoldHistory = hasSecurityMark IdNamespaceHoldHistory "hold history"
-
--- | Marks a security at its first settlement hold, the only hold type rule 7 reads: a stop
--- carries no quantity, so a security whose only holds were stops corrects its issuance's
--- quantity, class and date as one never held. Like `markHoldHistory`, never released.
-markSettlementHistory : Text -> Book -> Update Book
-markSettlementHistory = markSecurity IdNamespaceSettlementHistory "settlement history"
-
--- | Whether a settlement hold was ever placed on the security (`markSettlementHistory`).
-hasSettlementHistory : Text -> Book -> Update Bool
-hasSettlementHistory = hasSecurityMark IdNamespaceSettlementHistory "settlement history"
-
--- | Marks a stock class at its first settlement hold. Never released: its lots' hold records name
--- the class, so a class with the mark is never deleted.
-markClassSettlementHistory : Text -> Book -> Update Book
-markClassSettlementHistory cls = markKey IdNamespaceClassSettlementHistory ("the class settlement history mark of stock class " <> cls) cls
-
--- | Whether a settlement hold was ever placed in the stock class (`markClassSettlementHistory`).
-hasClassSettlementHistory : Text -> Book -> Update Bool
-hasClassSettlementHistory cls = hasKey IdNamespaceClassSettlementHistory ("the class settlement history mark of stock class " <> cls) cls
-
--- | The key of a record's split unit claim: the record's object type and ID, and the split's ID.
-splitClaim : ObjectKey -> Text -> Text
-splitClaim key splitId = encodeFields [ocfObjectTypeValue key.object_type, key.object_id, splitId]
-
--- | How a record was settled for a split, if it was (`claimSplitUnits`).
-splitUnitsOf : ObjectKey -> Text -> Book -> Update (Optional SplitMode)
-splitUnitsOf key splitId b = do
-  let claim = splitClaim key splitId
-      what = "the split units of record " <> key.object_id <> " for split " <> splitId
-  scaled <- hasKey IdNamespaceSplitScaled what claim b
-  stated <- hasKey IdNamespaceSplitStated what claim b
-  pure (if scaled then Some SplitScaled else if stated then Some SplitStated else None)
-
--- | Records that a record's units were settled for a split, once: a record settled either way is
--- refused. Never released.
-claimSplitUnits : SplitMode -> ObjectKey -> Text -> Book -> Update Book
-claimSplitUnits mode key splitId b = do
-  settled <- splitUnitsOf key splitId b
-  when (isSome settled)
-    (abort ("record " <> key.object_id <> " is already settled for split " <> splitId))
-  let ns = case mode of
-        SplitScaled -> IdNamespaceSplitScaled
-        SplitStated -> IdNamespaceSplitStated
-      hash = claimHash ns (splitClaim key splitId)
-  (prefix, slot) <- coveringShard (hashBitList hash) ("the split units of record " <> key.object_id <> " for split " <> splitId) b
-  insertHash prefix slot hash b
-
--- | The key of an issuance's split offset mark: its object type and ID, the split's ID and the offset.
-splitOffsetId : ObjectKey -> Text -> Decimal -> Text
-splitOffsetId key splitId offset = encodeFields [ocfObjectTypeValue key.object_type, key.object_id, splitId, show offset]
-
--- | Records the offset at which an issuance was scaled for a split: the shares of its source that
--- came before it in its event's partition, in pre-split units (0 for a lineage root). Its state is
--- scaled at the same offset, so the two agree. Never released.
-markSplitOffset : ObjectKey -> Text -> Decimal -> Book -> Update Book
-markSplitOffset key splitId offset =
-  markKey IdNamespaceSplitOffset ("the split offset of record " <> key.object_id <> " for split " <> splitId) (splitOffsetId key splitId offset)
-
--- | Whether an issuance was scaled for a split at this offset (`markSplitOffset`).
-hasSplitOffset : ObjectKey -> Text -> Decimal -> Book -> Update Bool
-hasSplitOffset key splitId offset =
-  hasKey IdNamespaceSplitOffset ("the split offset of record " <> key.object_id <> " for split " <> splitId) (splitOffsetId key splitId offset)
-
--- | Marks a whole stock event that names a balance security it did not write, which OCF allows
--- and does not resolve. A split unit settlement of the event reads it, so that the named security
--- is not taken for the event's output (`SplitUnitsEvent`, `written_by`).
-markUnwrittenBalance : ObjectKey -> Book -> Update Book
-markUnwrittenBalance event =
-  markKey IdNamespaceUnwrittenBalance ("the unwritten balance mark of record " <> event.object_id) (objectClaimId event)
-
--- | Whether a stock event named a balance it did not write (`markUnwrittenBalance`).
-hasUnwrittenBalance : ObjectKey -> Book -> Update Bool
-hasUnwrittenBalance event =
-  hasKey IdNamespaceUnwrittenBalance ("the unwritten balance mark of record " <> event.object_id) (objectClaimId event)
-
--- | Releases the mark of a deleted event, if it has one, so a new record under its ID starts clean.
-releaseUnwrittenBalance : ObjectKey -> Book -> Update Book
-releaseUnwrittenBalance event =
-  releaseKey IdNamespaceUnwrittenBalance ("the unwritten balance mark of record " <> event.object_id) (objectClaimId event)
-
--- | Marks a security a stock event wrote under a writer-chosen issuance ID, which a restatement may
--- delete (a derived one it never does). The event's split unit settlement reads every output's
--- issuance, so the mark is how a delete of that issuance learns its writer exists without being
--- given it (`RestateDelete`). It stays while the event does, and while it stays a delete of the
--- issuance keeps the security ID claimed, for good (`markRetiredOutput`), so no other record
--- writes that security while the event's settlement reads it as its own output (the check below
--- is a backstop). Released when the event is deleted (`releaseWrittenOutput`).
-markWrittenOutput : Text -> Book -> Update Book
-markWrittenOutput sec b = do
-  marked <- hasWrittenOutput sec b
-  when marked
-    (abort ("security " <> sec <> " is the output of a stock event that stays; delete that event to write it again"))
-  markSecurity IdNamespaceWrittenOutput "written output" sec b
-
--- | Whether a kept stock event wrote the security under a writer-chosen issuance ID (`markWrittenOutput`).
-hasWrittenOutput : Text -> Book -> Update Bool
-hasWrittenOutput = hasSecurityMark IdNamespaceWrittenOutput "written output"
-
--- | Releases the written output mark of a security a deleted event wrote, if it has one.
-releaseWrittenOutput : Text -> Book -> Update Book
-releaseWrittenOutput sec =
-  releaseKey IdNamespaceWrittenOutput ("the written output mark of security " <> sec) sec
-
--- | Marks a resulting security a stock conversion or reissuance names and does not write: another
--- instrument's, or a stock lot another event writes. A correction may delete that instrument's issuance
--- and free its security ID while the event still names it, and another record may then write a stock
--- lot under the ID. The mark is how the event's deletion and split unit settlement tell that a lot is
--- not its output.
-markUnwrittenOutput : ObjectKey -> Text -> Book -> Update Book
-markUnwrittenOutput event sec =
-  markKey IdNamespaceUnwrittenOutput (unwrittenOutputMark event sec) (unwrittenOutputId event sec)
-
--- | Whether a stock conversion or reissuance named a resulting security it did not write
--- (`markUnwrittenOutput`).
-hasUnwrittenOutput : ObjectKey -> Text -> Book -> Update Bool
-hasUnwrittenOutput event sec =
-  hasKey IdNamespaceUnwrittenOutput (unwrittenOutputMark event sec) (unwrittenOutputId event sec)
-
--- | Releases the mark of a deleted event, if it has one, so a new record under its ID starts clean.
-releaseUnwrittenOutput : ObjectKey -> Text -> Book -> Update Book
-releaseUnwrittenOutput event sec =
-  releaseKey IdNamespaceUnwrittenOutput (unwrittenOutputMark event sec) (unwrittenOutputId event sec)
-
--- | The key of an unwritten output mark: the event's object type and ID, and the security's ID.
-unwrittenOutputId : ObjectKey -> Text -> Text
-unwrittenOutputId event sec = encodeFields [ocfObjectTypeValue event.object_type, event.object_id, sec]
-
-unwrittenOutputMark : ObjectKey -> Text -> Text
-unwrittenOutputMark event sec = "the unwritten output mark of record " <> event.object_id <> " for security " <> sec
-
--- | `hasUnwrittenOutput` when a shard in the write covers the mark, else None.
-coveredUnwrittenOutput : ObjectKey -> Text -> Book -> Optional Bool
-coveredUnwrittenOutput event sec = coveredKey IdNamespaceUnwrittenOutput (unwrittenOutputId event sec)
-
--- | Whether a stock event named a security without writing it, as a resulting security
--- (`markUnwrittenOutput`) or as its balance alone (`markUnwrittenBalance`): None when no shard in the
--- write covers the mark that tells. To ask for many securities of one event, apply it to the event
--- once: its names are then listed once.
-coveredNamedOnly : OcfRecordData -> Book -> Text -> Optional Bool
-coveredNamedOnly d b =
-  let event = recordKey d
-      marked = Set.fromList (anyInstrumentResults d)
-      results = Set.fromList (resultingSecurities d)
-  in \sec ->
-    if Set.member sec marked then coveredUnwrittenOutput event sec b
-    else if namedBalanceOf d == Some sec && not (Set.member sec results)
-      then coveredKey IdNamespaceUnwrittenBalance (objectClaimId event) b
-    else Some False
-
--- | Marks a security whose issuance a restatement deleted without releasing its ID, since the record
--- that consumed it goes too, an ID was derived from it or its own is, or the stock event that wrote
--- it (`markWrittenOutput`) stays. That event's split unit settlement reads its outputs by security
--- ID, so no other record may write the security and be scaled as the event's output. The mark shows
--- instead that the security has no lot (`refuseFrozenClass`). Never released: the ID never is.
-markRetiredOutput : Text -> Book -> Update Book
-markRetiredOutput = markSecurity IdNamespaceRetiredOutput "retired output"
-
--- | Whether a security is retired (`markRetiredOutput`), when a shard in the write covers its mark,
--- else None.
-coveredRetiredOutput : Text -> Book -> Optional Bool
-coveredRetiredOutput = coveredKey IdNamespaceRetiredOutput
-
-markKey : IdNamespace -> Text -> Text -> Book -> Update Book
-markKey ns what key b = do
-  let hash = claimHash ns key
-  (prefix, slot) <- coveringShard (hashBitList hash) what b
-  if Set.member hash slot.claimed then pure b else insertHash prefix slot hash b
-
-hasKey : IdNamespace -> Text -> Text -> Book -> Update Bool
-hasKey ns what key b = do
-  let hash = claimHash ns key
-  (_, slot) <- coveringShard (hashBitList hash) what b
-  pure (Set.member hash slot.claimed)
-
--- `hasKey` when a shard in the write covers the mark, else None.
-coveredKey : IdNamespace -> Text -> Book -> Optional Bool
-coveredKey ns key b =
-  let hash = claimHash ns key
-      bits = hashBitList hash
-  in fmap (\(_, slot) -> Set.member hash slot.claimed) (coveringFrom (T.implode (take 8 bits)) (drop 8 bits) b.shards)
-
--- Releases a mark, if it is there.
-releaseKey : IdNamespace -> Text -> Text -> Book -> Update Book
-releaseKey ns what key b = do
-  let hash = claimHash ns key
-  (prefix, slot) <- coveringShard (hashBitList hash) what b
-  if not (Set.member hash slot.claimed) then pure b else do
-    b1 <- archiveShardOriginal slot b
-    pure b1 with
-      shards = Map.insert prefix (ShardSlot with original = None; claimed = Set.delete hash slot.claimed) b1.shards
-
-markSecurity : IdNamespace -> Text -> Text -> Book -> Update Book
-markSecurity ns what sec b = do
-  let hash = claimHash ns sec
-  (prefix, slot) <- coveringShard (hashBitList hash) ("the " <> what <> " mark of security " <> sec) b
-  if Set.member hash slot.claimed then pure b else insertHash prefix slot hash b
-
-hasSecurityMark : IdNamespace -> Text -> Text -> Book -> Update Bool
-hasSecurityMark ns what sec b = do
-  let hash = claimHash ns sec
-  (_, slot) <- coveringShard (hashBitList hash) ("the " <> what <> " mark of security " <> sec) b
-  pure (Set.member hash slot.claimed)
-
--- | The end mark's ID: the security, the seq its recreated state takes and its hold event date.
-holdHistoryEndId : Text -> Int -> Date -> Text
-holdHistoryEndId sec n d = encodeFields [sec, show n, show d]
-
--- | Marks the end of a state with hold history by a record a restatement may delete: the seq a
--- recreated state takes (one past the ended state's) and its hold event date. The ended state is
--- archived, so this is how the recreate proves both.
-markHoldHistoryEnd : Text -> Int -> Date -> Book -> Update Book
-markHoldHistoryEnd sec n d b = do
-  let hash = claimHash IdNamespaceHoldHistoryEnd (holdHistoryEndId sec n d)
-  (prefix, slot) <- coveringShard (hashBitList hash) ("the hold history end mark of security " <> sec) b
-  if Set.member hash slot.claimed then pure b else insertHash prefix slot hash b
-
--- | Spends the end mark a recreated state with hold history restores, so each end is recreated at
--- most once.
-releaseHoldHistoryEnd : Text -> Int -> Date -> Book -> Update Book
-releaseHoldHistoryEnd sec n d b = do
-  let hash = claimHash IdNamespaceHoldHistoryEnd (holdHistoryEndId sec n d)
-  (prefix, slot) <- coveringShard (hashBitList hash) ("the hold history end mark of security " <> sec) b
-  unless (Set.member hash slot.claimed)
-    (abort ("recreated security " <> sec <> "'s seq " <> show n <> " and hold event date " <> show d
-      <> " are not those of the state its deleted record ended"))
-  b1 <- archiveShardOriginal slot b
-  pure b1 with
-    shards = Map.insert prefix (ShardSlot with original = None; claimed = Set.delete hash slot.claimed) b1.shards
-
--- Adds a hash to the shard that covers it. A shard that would hold more than `shardSplitThreshold`
--- splits by the next bit, again until no child does.
-insertHash : Text -> ShardSlot -> Text -> Book -> Update Book
-insertHash prefix slot hash b = do
-  b1 <- archiveShardOriginal slot b
-  let claimed' = Set.insert hash slot.claimed
-      parts = if Set.size claimed' <= shardSplitThreshold then [(prefix, claimed')] else splitShard prefix claimed'
-  pure b1 with
-    shards = foldl (\m (p, c) -> Map.insert p (ShardSlot with original = None; claimed = c) m)
-      (Map.delete prefix b1.shards) parts
-
--- | Whether a security ID is claimed, when a shard in the write covers its claim, else None. Every
--- issuance claims its security ID and a stock issuance's is released only with its deletion and
--- its ended state, so an unclaimed writer-chosen ID has no issuance and no lot. A derived ID is
--- never claimed, so this shows nothing for one.
-coveredSecurityClaim : Text -> Book -> Optional Bool
-coveredSecurityClaim sec b =
-  let hash = claimHash IdNamespaceSecurity sec
-      bits = hashBitList hash
-  in fmap (\(_, slot) -> Set.member hash slot.claimed) (coveringFrom (T.implode (take 8 bits)) (drop 8 bits) b.shards)
-
--- | Releases the object ID of a record a restatement deletes.
-releaseObjectId : ObjectKey -> Book -> Update Book
-releaseObjectId key = releaseId (objectClaimHash key) key.object_id
-
--- | Releases the security ID of an issuance a restatement deletes.
-releaseSecurityId : Text -> Book -> Update Book
-releaseSecurityId sec = releaseId (claimHash IdNamespaceSecurity sec) sec
+  let claimed = Set.insert hash slot.claimed
+      parts = if Set.size claimed <= shardSplitThreshold then [(prefix, claimed)] else splitShard prefix claimed
+  replaceShard prefix slot parts b
 
 -- Releases a writer's ID claimed under `hash`. Shards never merge.
 releaseId : Text -> Text -> Book -> Update Book
 releaseId hash id b = do
-  (prefix, slot) <- coveringShard (hashBitList hash) ("the ID " <> id) b
+  (prefix, slot) <- coveringShard hash id b
   unless (Set.member hash slot.claimed) (abort ("ID " <> id <> " is not claimed"))
-  b1 <- archiveShardOriginal slot b
-  pure b1 with
-    shards = Map.insert prefix (ShardSlot with original = None; claimed = Set.delete hash slot.claimed) b1.shards
+  replaceShard prefix slot [(prefix, Set.delete hash slot.claimed)] b
 
 -- | Splits a shard by its next bit regardless of fill, for a large book's replication.
 preSplitShard : Text -> Book -> Update Book
@@ -795,18 +395,17 @@ preSplitShard prefix b = case Map.lookup prefix b.shards of
   None -> abort ("no shard with prefix " <> prefix <> " in this write")
   Some slot -> do
     when (T.length prefix >= 256) (abort ("shard " <> prefix <> " cannot split further"))
-    b1 <- archiveShardOriginal slot b
     let (zeros, ones) = partitionByBit (T.length prefix) slot.claimed
-    pure b1 with
-      shards = Map.insert (prefix <> "0") (ShardSlot with original = None; claimed = zeros)
-        (Map.insert (prefix <> "1") (ShardSlot with original = None; claimed = ones) (Map.delete prefix b1.shards))
+    replaceShard prefix slot [(prefix <> "0", zeros), (prefix <> "1", ones)] b
 
 -- The shard whose prefix starts the hash's bit string. Active shards partition the hash space, so
 -- the shortest matching prefix is the only one.
-coveringShard : [Text] -> Text -> Book -> Update (Text, ShardSlot)
-coveringShard bits what b = case coveringFrom (T.implode (take 8 bits)) (drop 8 bits) b.shards of
-  Some found -> pure found
-  None -> abort ("no shard in this write covers " <> what)
+coveringShard : Text -> Text -> Book -> Update (Text, ShardSlot)
+coveringShard hash id b =
+  let bits = hashBitList hash
+  in case coveringFrom (T.implode (take 8 bits)) (drop 8 bits) b.shards of
+    Some found -> pure found
+    None -> abort ("no shard in this write covers the ID " <> id)
 
 -- Lengthens the prefix one bit at a time until a shard in the working set has it.
 coveringFrom : Text -> [Text] -> Map Text ShardSlot -> Optional (Text, ShardSlot)
@@ -816,14 +415,15 @@ coveringFrom prefix rest shards = case Map.lookup prefix shards of
     [] -> None
     bit :: more -> coveringFrom (prefix <> bit) more shards
 
--- Archives a loaded shard the first time a write changes it.
-archiveShardOriginal : ShardSlot -> Book -> Update Book
-archiveShardOriginal slot b = case slot.original of
-  None -> pure b
-  Some cid -> do
-    archive cid
-    pure b
+-- Puts shards in place of one, whose original is archived the first time a write changes it.
+replaceShard : Text -> ShardSlot -> [(Text, Set.Set Text)] -> Book -> Update Book
+replaceShard prefix slot parts b = do
+  forA_ slot.original archive
+  pure b with
+    shards = foldl (\m (p, claimed) -> Map.insert p (ShardSlot with original = None; claimed) m)
+      (Map.delete prefix b.shards) parts
 
+-- Splits by the next bit, again until no child holds more than `shardSplitThreshold`.
 splitShard : Text -> Set.Set Text -> [(Text, Set.Set Text)]
 splitShard prefix claimed =
   let (zeros, ones) = partitionByBit (T.length prefix) claimed
@@ -841,35 +441,32 @@ partitionByBit i claimed =
   in (Set.fromList (filter (\h -> bitOf h == "0") hashes), Set.fromList (filter (\h -> bitOf h == "1") hashes))
 
 -- =============================================================================
--- DEFERRED CHECKS
+-- DEFERRED CHECKS AND FLUSH
 -- =============================================================================
 
 addRequirements : [Requirement] -> Book -> Book
 addRequirements rs b = b with requirements = reverse rs <> b.requirements
 
--- =============================================================================
--- FLUSH
--- =============================================================================
-
--- | Creates the final version of every changed state, epoch and shard, once.
+-- | Creates the final version of every changed lot, class splits and shard, once.
 flushBook : Book -> Update BookResult
 flushBook b = do
-  states <- foldlA (\acc (sec, slot) -> case (slot.dirty, slot.current) of
-      (True, Some s) -> do
-        cid <- create s
-        pure (Map.insert sec cid acc)
-      _ -> pure acc) Map.empty (Map.toList b.states)
-  epochs <- foldlA (\acc (cls, slot) -> case (slot.dirty, slot.current) of
-      (True, Some e) -> do
-        cid <- create e
-        pure (Map.insert cls cid acc)
-      _ -> pure acc) Map.empty (Map.toList b.epochs)
-  let newShards = filter (\(_, slot) -> isNone slot.original) (Map.toList b.shards)
-  shards <- foldlA (\acc (p, slot) -> do
-      cid <- create OcfIdShard with context = b.context; prefix = p; claimed = slot.claimed
-      pure (Map.insert p cid acc)) Map.empty newShards
+  lots <- flushSlots b.lots
+  class_splits <- flushSlots b.class_splits
+  let changed = filter (\(_, slot) -> isNone slot.original) (Map.toList b.shards)
+  shards <- mapA (\(prefix, slot) -> do
+    cid <- create OcfIdShard with context = b.context; prefix; claimed = slot.claimed
+    pure (prefix, cid)) changed
   pure BookResult with
-    states
-    epochs
-    shards
+    lots
+    class_splits
+    shards = Map.fromList shards
     records = b.created_records
+
+flushSlots : HasCreate t => Map Text (Slot t) -> Update (Map Text (ContractId t))
+flushSlots slots = foldlA flushOne Map.empty (Map.toList slots)
+  where
+    flushOne acc (key, slot) = case slot.current of
+      Some c | slot.dirty -> do
+        cid <- create c
+        pure (Map.insert key cid acc)
+      _ -> pure acc

@@ -3,17 +3,13 @@ module OpenCapTable.TestOcfAcceptance where
 
 import DA.Assert ((===))
 import qualified DA.Date as D
+import DA.Optional (optionalToList)
 import Daml.Script
 
-import Fairmint.OpenCapTable.Apply (ApplyOperation(..))
 import Fairmint.OpenCapTable.Holds (CancelHold(..), DrawLot(..), SettleBuyer(..), SettleLot(..))
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.Restate (RestateOperation(..))
-import Fairmint.OpenCapTable.SplitUnits (SplitUnitsIssuanceOp(..), SplitUnitsEventOp(..), SplitUnitsStateOp(..))
-import Fairmint.OpenCapTable.State
 import Fairmint.OpenCapTable.Types.Monetary (OcfMonetary(..))
-import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
-import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..), OcfRatio(..))
+import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
 import Fairmint.OpenCapTable.Types.Vesting (OcfCompensationType(..), OcfOptionType(..))
 import Fairmint.OpenCapTable.OCF.ConvertibleTransfer (ConvertibleTransferOcfData(..), validateConvertibleTransferOcfData)
 import Fairmint.OpenCapTable.OCF.StockCancellation (StockCancellationOcfData(..))
@@ -39,7 +35,7 @@ test_ocf_negative_convertible_transfer_amount = do
         balance_security_id = None
         consideration_text = Some ""
   expectTrue "a negative amount" (validateConvertibleTransferOcfData t)
-  _ <- applyRecords env
+  _ <- writeRecords env
     [ OcfRecordDataConvertibleIssuance (convertibleIssuance "CV-1-OUT" "SH-B")
     , OcfRecordDataConvertibleTransfer t
     ]
@@ -55,24 +51,25 @@ test_ocf_option_grant_type_stored = do
         exercise_price = Some (usd 1.0)
         option_grant_type = Some OcfOptionTypeIntl
       rsuNso = (equityCompensationIssuance "EC-RSU-NSO" "SH-A") with option_grant_type = Some OcfOptionTypeNso
-  _ <- applyRecords env [OcfRecordDataEquityCompensationIssuance intl, OcfRecordDataEquityCompensationIssuance rsuNso]
+  _ <- writeRecords env [OcfRecordDataEquityCompensationIssuance intl, OcfRecordDataEquityCompensationIssuance rsuNso]
   expectRecord env (OcfRecordDataEquityCompensationIssuance intl)
   expectRecord env (OcfRecordDataEquityCompensationIssuance rsuNso)
 
--- A split's comments change nothing the class's epoch or a lot holds, so they may be corrected in
--- place; its date, ratio and class may not (a correction of those rebuilds the book).
-test_ocf_split_comments_restated : Script ()
-test_ocf_split_comments_restated = do
+-- A split's comments may be corrected in place, and so may its date and ratio.
+test_ocf_split_corrected : Script ()
+test_ocf_split_corrected = do
   env <- standardBook
   let d = D.date 2025 D.Feb 1
   recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 d
   let sp = split "SPLIT-1" "CLS-A" 2.0 1.0 d
-  _ <- restateOps env [RestateEdit (OcfRecordDataStockClassSplit (sp with comments = ["Board approval 2025-01-15", ""]))]
+  _ <- updateOps env [UpdateEdit (OcfRecordDataStockClassSplit (sp with comments = ["Board approval 2025-01-15", ""]))]
   expectRecord env (OcfRecordDataStockClassSplit (sp with comments = ["Board approval 2025-01-15", ""]))
-  restateOpsFails env "split SPLIT-1 is never restated"
-    [RestateEdit (OcfRecordDataStockClassSplit (sp with split_ratio = OcfRatio with numerator = 3.0; denominator = 1.0))]
-  restateOpsFails env "split SPLIT-1 is never restated" [RestateEdit (OcfRecordDataStockClassSplit (sp with date = D.addDays d 1))]
-  restateOpsFails env "split SPLIT-1 is never restated" [RestateDelete (ObjectKey OcfObjectTypeTxStockClassSplit "SPLIT-1")]
+  let corrected = split "SPLIT-1" "CLS-A" 3.0 1.0 (D.addDays d 1)
+  _ <- updateOps env [UpdateEdit (OcfRecordDataStockClassSplit corrected)]
+  moveLot env "S-A1" d
+  (.quantity) <$> lotOf env "S-A1" >>= (=== 600.0)
+  moveLot env "S-A1" (D.addDays d 1)
+  (.quantity) <$> lotOf env "S-A1" >>= (=== 1800.0)
 
 cancelZero : Text -> Text -> Date -> Optional Text -> StockCancellationOcfData
 cancelZero id sec d balance = StockCancellationOcfData with
@@ -94,20 +91,20 @@ test_ocf_zero_quantity_lot = do
       repurchase = StockRepurchaseOcfData with
         id = "RP-0"; date = day; security_id = "S-Z3"; quantity = 0.0; price = usd 1.0
         balance_security_id = None; consideration_text = None; comments = []
-  _ <- applyRecords env (map zero ["S-Z1", "S-Z2", "S-Z3", "S-Z4"])
+  _ <- writeRecords env (map zero ["S-Z1", "S-Z2", "S-Z3", "S-Z4"])
   expectRecord env (zero "S-Z1")
   onDate day
   lot <- settlementLot env "S-Z4" 0.0000000001
   placeHoldsFails env "at most its vested" OcfHoldTypeRegisterSettlement "T-1" day [lot]
   [stop] <- placeStops env "CASE-1" day ["S-Z4"]
   _ <- cancelHolds env day [CancelHold with security_id = "S-Z4"; hold_id = stop.hold_id; reason_text = "lifted"]
-  _ <- applyOps env
-    [ ApplyStockTransfer with transfer; resulting = [issuance "S-Z1-B" "SH-B" "CLS-A" 0.0 day]; balance = None
-    , ApplyStockConversion with conversion; resulting = []; balance = None
-    , ApplyStockRepurchase with repurchase; balance = None
-    , ApplyStockCancellation with cancellation = cancelZero "CX-0" "S-Z4" day None; balance = None ]
-  mapA (hasState env) ["S-Z1", "S-Z2", "S-Z3", "S-Z4"] >>= (=== [False, False, False, False])
-  (.quantity) <$> stateOf env "S-Z1-B" >>= (=== 0.0)
+  _ <- updateOps env
+    [ UpdateCreate with record = OcfRecordDataStockTransfer transfer; outputs = [issuance "S-Z1-B" "SH-B" "CLS-A" 0.0 day]
+    , UpdateCreate with record = OcfRecordDataStockConversion conversion; outputs = []
+    , UpdateCreate with record = OcfRecordDataStockRepurchase repurchase; outputs = []
+    , UpdateCreate with record = OcfRecordDataStockCancellation (cancelZero "CX-0" "S-Z4" day None); outputs = []]
+  mapA (isOpen env) ["S-Z1", "S-Z2", "S-Z3", "S-Z4"] >>= (=== [False, False, False, False])
+  (.quantity) <$> lotOf env "S-Z1-B" >>= (=== 0.0)
 
 -- A cancellation of nothing from a lot that holds shares moves all of them to its balance, under the
 -- balance's security ID, as the record says.
@@ -115,39 +112,23 @@ test_ocf_zero_quantity_event : Script ()
 test_ocf_zero_quantity_event = do
   env <- standardBook
   let day = D.date 2025 D.Jun 2
-      op balance = ApplyStockCancellation with cancellation = cancelZero "CX-0" "S-A1" day (Some "S-A1-R"); balance
-  applyOpsFails env "needs a balance issuance" [op None]
-  applyOpsFails env "must hold the remaining 600.0" [op (Some (issuance "S-A1-R" "SH-A" "CLS-A" 0.0 day))]
-  _ <- applyOps env [op (Some (issuance "S-A1-R" "SH-A" "CLS-A" 600.0 day))]
-  hasState env "S-A1" >>= (=== False)
-  (.quantity) <$> stateOf env "S-A1-R" >>= (=== 600.0)
+      op balance = UpdateCreate with record = OcfRecordDataStockCancellation (cancelZero "CX-0" "S-A1" day (Some "S-A1-R")); outputs = optionalToList balance
+  updateOpsFails env "needs a balance issuance" [op None]
+  updateOpsFails env "must hold the remaining 600.0" [op (Some (issuance "S-A1-R" "SH-A" "CLS-A" 0.0 day))]
+  _ <- updateOps env [op (Some (issuance "S-A1-R" "SH-A" "CLS-A" 600.0 day))]
+  isOpen env "S-A1" >>= (=== False)
+  (.quantity) <$> lotOf env "S-A1-R" >>= (=== 600.0)
 
--- A split that floors leaves zero at zero, for a lot that takes it at its next event and for the
--- records and the lot its window settles; only a positive quantity may not vanish.
+-- A split that floors leaves zero at zero; only a positive quantity may not vanish.
 test_ocf_zero_quantity_under_a_split : Script ()
 test_ocf_zero_quantity_under_a_split = do
   env <- standardBook
   let splitDay = D.date 2025 D.May 1
-      late = D.date 2025 D.May 20
-  _ <- applyRecords env
-    [ OcfRecordDataStockIssuance (issuance "S-Z1" "SH-A" "CLS-A" 0.0 d2024)
-    , OcfRecordDataStockIssuance (issuance "S-Z2" "SH-A" "CLS-A" 0.0 late) ]
-  _ <- applyOps env [ApplyStockCancellation with
-    cancellation = cancelZero "CX-0" "S-A1" late (Some "S-A1-R"); balance = Some (issuance "S-A1-R" "SH-A" "CLS-A" 600.0 late)]
-  _ <- updateOps env
-    [ UpdateFreezeClass "CLS-A"
-    , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 1.0 3.0 splitDay)))
-    , UpdateCorrect (SplitUnitsIssuance SplitUnitsIssuanceOp with
-        split_id = "SPLIT-1"; issuance_id = "ISS-S-Z2"; mode = SplitScaled; written_by = None)
-    , UpdateCorrect (SplitUnitsEvent SplitUnitsEventOp with
-        split_id = "SPLIT-1"; record = ObjectKey OcfObjectTypeTxStockCancellation "CX-0"; origin_issuance_ids = ["ISS-S-A1"]; origin_offsets = [0.0]
-        output_issuance_ids = ["ISS-S-A1-R"])
-    , UpdateCorrect (SplitUnitsState SplitUnitsStateOp with split_id = "SPLIT-1"; security_id = "S-Z2"; offset = 0.0)
-    , UpdateCorrect (SplitUnitsState SplitUnitsStateOp with split_id = "SPLIT-1"; security_id = "S-A1-R"; offset = 0.0)
-    , UpdateUnfreezeClass "CLS-A" ]
+  _ <- writeRecords env [OcfRecordDataStockIssuance (issuance "S-Z1" "SH-A" "CLS-A" 0.0 d2024)]
+  recordSplit env "SPLIT-1" "CLS-A" 1.0 3.0 splitDay
   moveLot env "S-Z1" splitDay
-  lots <- mapA (stateOf env) ["S-Z1", "S-Z2", "S-A1-R"]
-  map (\s -> (s.quantity, s.split_epoch)) lots === [(0.0, 1), (0.0, 1), (200.0, 1)]
+  s <- lotOf env "S-Z1"
+  (s.quantity, map (.split_id) s.splits_applied) === (0.0, ["SPLIT-1"])
 
 -- A settlement computes with the share price and pro-rates the origin's cost basis, so it checks
 -- their signs itself; the OCF records may carry any sign.
@@ -155,12 +136,12 @@ test_ocf_settlement_checks_the_prices_it_computes_with : Script ()
 test_ocf_settlement_checks_the_prices_it_computes_with = do
   env <- standardBook
   let tradeDay = D.date 2025 D.Jun 2
-  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "S-N" "SH-A" "CLS-A" 100.0 d2024) with cost_basis = Some (usd (-5.0)))]
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((issuance "S-N" "SH-A" "CLS-A" 100.0 d2024) with cost_basis = Some (usd (-5.0)))]
   onDate tradeDay
   lot <- settlementLot env "S-N" 100.0
   _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-N" tradeDay [lot]
-  s <- stateOf env "S-N"
-  origin <- issuanceCidOf env s.origin_transaction_id
+  s <- lotOf env "S-N"
+  origin <- issuanceCidOf env s.issuance_id
   holdId <- case s.holds of
     [h] -> pure h.hold_id
     _ -> fail "expected one hold"
@@ -168,9 +149,9 @@ test_ocf_settlement_checks_the_prices_it_computes_with = do
   let draw q price = DrawLot with
         security_id = "S-N"; hold_id = holdId; quantity = q; custom_id = "BUY-S-N"
         share_price = usd price; buyer_cost_basis = usd (price * q); balance_cost_basis = None
-        balance_vestings = []; origin_issuance = origin
+        balance_vestings = []; issuance_cid = origin
   settleFails env "has a negative cost basis" "T-N" tradeDay buyer [SettleDraw (draw 60.0 2.0)]
   settleFails env "has a negative share price" "T-N" tradeDay buyer [SettleDraw (draw 100.0 (-2.0))]
   -- A whole draw pro-rates nothing, so the origin's negative cost basis is no obstacle.
   _ <- settle env "T-N" tradeDay buyer [SettleDraw (draw 100.0 2.0)]
-  hasState env "S-N" >>= (=== False)
+  isOpen env "S-N" >>= (=== False)
