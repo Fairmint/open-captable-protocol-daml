@@ -202,7 +202,7 @@ splitUnitsIssuance (touched, b) op = do
       when (isDerivedForm b.context op.issuance_id) ownClass
       -- Without keys the register sees only the events among the inputs, so the writer's SDK
       -- checks the rest (README, "Completeness check").
-      let writers = filter (\(_, entry) -> knownWriter iss.security_id entry.ocf_data b) (recordsNaming iss.security_id b)
+      let writers = filter (\(_, entry) -> knownWriter entry.ocf_data b iss.security_id) (recordsNaming iss.security_id b)
       forA_ writers \(writer, _) -> abort ("stock issuance " <> op.issuance_id <> " was written by record " <> writer.object_id
         <> "; settle it with SplitUnitsEvent, or name the record in written_by if its source is in another class")
     Some w -> do
@@ -312,15 +312,6 @@ splitUnitsEvent (touched, b) op = do
         (abort ("record " <> id <> " has an output dated before split " <> sp.split_id
           <> " in units the split already applies to" <> byHand))
       refuseFlooredPartition
-      -- A tranche lot folds an acceleration into its schedule, so its state, scaled as one
-      -- schedule, vests f(v + q) by the acceleration's date (v vested before it) where its
-      -- issuance's scaled tranches and this record give f(v) + f(q), which can be 10^-10 less: holds
-      -- would be bounded by shares no settled record vests. A whole ratio never floors.
-      case d of
-        OcfRecordDataVestingAcceleration _ | mode == SplitScaled && not (null first.vestings) && not (wholeSplit sp) ->
-          abort ("acceleration " <> id <> " is on security " <> head ev.sources <> ", which vests by tranches, and split "
-            <> sp.split_id <> " floors, so its settled tranches could vest more than its issuance and accelerations" <> byHand)
-        _ -> pure ()
       touched1 <- touchRecord op.record touched b1
       b2 <- case mode of
         SplitScaled -> do
@@ -511,15 +502,13 @@ scaledQuantity sp objectId field o x = do
       <> " to zero; retire the fraction with a record dated before the split, or withdraw the split"))
   pure x'
 
--- An issuance's tranches in the split's units at its offset, negative ones included. A schedule of zero tranches vests
--- nothing and stays one; a schedule that vested something must not vanish, which would leave the
--- issuance with no vesting.
-scaledVestings : RecordedSplit -> Text -> Decimal -> [OcfVesting] -> Update [OcfVesting]
-scaledVestings sp objectId o ts
-  | all (\t -> t.amount == 0.0) ts = pure ts
-  | otherwise = case scaleBalanceTranches sp.ratio o ts of
-      [] -> abort ("split " <> sp.split_id <> " floors every vesting tranche of stock issuance " <> objectId <> " to zero")
-      ts' -> pure ts'
+-- An issuance's tranches in the split's units at its offset, negative ones included. When every
+-- tranche floors away they stay as zero tranches: the lot then vests nothing, as its state does,
+-- while an issuance with none would vest at once or on its terms.
+scaledVestings : RecordedSplit -> Decimal -> [OcfVesting] -> [OcfVesting]
+scaledVestings sp o vestings = case scaleBalanceTranches sp.ratio o vestings of
+  [] -> map (\t -> t with amount = 0.0) vestings
+  scaled -> scaled
 
 -- Whether a split's ratio is a whole number, so that it never floors: f(x + y) = f(x) + f(y).
 wholeSplit : RecordedSplit -> Bool
@@ -547,9 +536,8 @@ settleIssuance mode sp o iss (touched, b) = do
       e <- requireEpoch iss.stock_class_id b
       requireDateOrder sp e.splits ("stock issuance " <> iss.id) iss.date (Some iss.share_price.amount)
       quantity <- scaledQuantity sp iss.id "quantity" o iss.quantity
-      vestings <- scaledVestings sp iss.id o iss.vestings
       b' <- rewriteRecord (OcfRecordDataStockIssuance iss with
-        quantity; vestings; share_price = dividedPrice sp iss.share_price) b
+        quantity; vestings = scaledVestings sp o iss.vestings; share_price = dividedPrice sp iss.share_price) b
       markSplitOffset key sp.split_id (splitOffset sp o) b'
     SplitStated -> pure b
   b2 <- claimSplitUnits mode key sp.split_id b1
@@ -579,7 +567,10 @@ requireEarlierEventsRead mode sp o iss b =
         <> sp.split_id <> " took its shares"))
     forA_ (recordsOn iss.security_id b) \(key, entry) -> do
       let quantityDate = case entry.ocf_data of
-            OcfRecordDataVestingAcceleration x -> Some x.date
+            -- It takes no shares, and a scaled lot's schedule took it in its own units, which floor alone
+            -- by at most 10^-10. On a fully vested issuance it accelerates nothing.
+            OcfRecordDataVestingAcceleration x
+              | mode == SplitStated && (not (null iss.vestings) || isSome iss.vesting_terms_id) -> Some x.date
             OcfRecordDataStockTransfer x -> Some x.date
             OcfRecordDataStockCancellation x -> Some x.date
             OcfRecordDataStockRepurchase x -> Some x.date
@@ -591,14 +582,18 @@ requireEarlierEventsRead mode sp o iss b =
         (abort ("record " <> key.object_id <> " is dated before split " <> sp.split_id <> " and is on security " <> iss.security_id
           <> ", whose issuance is dated on or after it, so the split would apply to the record in other units than to the issuance" <> byHand))
     forA_ consumers \entry -> when (optional False (< sp.date) (consumedOn entry.ocf_data)) do
+      let objectId = (recordKey entry.ocf_data).object_id
+          wrote = knownWriter entry.ocf_data b
       forA_ (resultingSecurities entry.ocf_data) \sec ->
-        when (knownWriter sec entry.ocf_data b && isNone (lookupSecurity sec b) && coveredRetiredOutput sec b /= Some True)
-          (abort ("record " <> (recordKey entry.ocf_data).object_id <> ", dated before split " <> sp.split_id <> ", needs the issuance of its resulting security "
+        when (wrote sec && isNone (lookupSecurity sec b) && coveredRetiredOutput sec b /= Some True)
+          (abort ("record " <> objectId <> ", dated before split " <> sp.split_id <> ", needs the issuance of its resulting security "
             <> sec <> " among the inputs, or the shard covering its retired or unwritten output mark, to show its class and date"))
   where
-    resultReadBefore d = any (\sec -> knownWriter sec d b && case lookupSecurity sec b of
-      Some (OcfRecordDataStockIssuance x) -> x.stock_class_id == iss.stock_class_id && x.date < sp.date
-      _ -> False) (resultingSecurities d)
+    resultReadBefore d =
+      let wrote = knownWriter d b
+      in any (\sec -> wrote sec && case lookupSecurity sec b of
+        Some (OcfRecordDataStockIssuance x) -> x.stock_class_id == iss.stock_class_id && x.date < sp.date
+        _ -> False) (resultingSecurities d)
 
 -- Settles a settlement hold's record in a mode. A hold takes the first shares of its lot, so it is
 -- scaled at its lot's offset, as a draw of it will be. Settled in the order splits were recorded,
@@ -721,12 +716,15 @@ firstPlaces seen names = case names of
 -- Whether an event record is taken to have written the security: one of its outputs, unless one it
 -- only named. The marks are read only when their shard is given, so refusing a lineage root asks for
 -- no input beyond the event; without it a resulting security counts as written and a balance does
--- not, and the writer's SDK checks (README, "Completeness check").
-knownWriter : Text -> OcfRecordData -> Book -> Bool
-knownWriter sec d b
-  | sec `notElem` outputSecurities d = False
-  | sec `elem` resultingSecurities d = coveredNamedOnly d sec b /= Some True
-  | otherwise = coveredNamedOnly d sec b == Some False
+-- not, and the writer's SDK checks (README, "Completeness check"). Apply it to the event once for
+-- many securities, as `coveredNamedOnly`.
+knownWriter : OcfRecordData -> Book -> Text -> Bool
+knownWriter d b =
+  let results = Set.fromList (resultingSecurities d)
+      outputs = Set.fromList (outputSecurities d)
+      named_only = coveredNamedOnly d b
+  in \sec -> Set.member sec outputs
+      && (if Set.member sec results then named_only sec /= Some True else named_only sec == Some False)
 
 -- The offset of each output (resulting, then balance) from its lineage root, given the source's
 -- and the resulting legs' quantities in the lineage's class (0 for a leg in another class or instrument):
@@ -754,10 +752,9 @@ scanOffsets add o xs = case xs of
 -- front of its source, at the source's offset. An acceleration's quantity is of vesting, not a
 -- piece of the lot: it stands on its own (offset 0), and OCF stores any quantity, so one of zero
 -- or less, or one that floors to zero, accelerates nothing and is scaled toward zero like any
--- other. Each record floors on its own, so several on one lot on vesting terms may sum below its
--- state's accelerated shares, which are one total scaled whole (`applyOneAt`). On a tranche lot
--- the state folds them into its schedule, which they could no longer match, so
--- `splitUnitsEvent` refuses them under a ratio that floors.
+-- other. Each record floors on its own, so those on one lot may sum below what its state vests by
+-- them, by at most 10^-10 each: on vesting terms one total scaled whole (`applyOneAt`), on tranches a
+-- schedule they are folded into. A lot accelerated before a split and never settled reads the same.
 scaledEvent : RecordedSplit -> Decimal -> Text -> OcfRecordData -> Update (Optional OcfRecordData)
 scaledEvent sp o objectId d = case d of
   OcfRecordDataStockTransfer x -> do

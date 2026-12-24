@@ -131,6 +131,14 @@ const NAMESPACES: Record<string, string> = {
 /** The namespaces whose ID is an object's: (OCF object_type, object ID). */
 const OBJECT_NAMESPACES = ['object', 'unwritten_balance'];
 
+/** The namespaces whose ID a `Book` function builds from a record's key and more fields, as Daml arguments. */
+const KEYED_NAMESPACES: Partial<Record<string, { helper: string; args: ReadonlyArray<(field: string) => string> }>> = {
+  split_scaled: { helper: 'splitClaim', args: [damlText] },
+  split_stated: { helper: 'splitClaim', args: [damlText] },
+  split_offset: { helper: 'splitOffsetId', args: [damlText, damlDecimal] },
+  unwritten_output: { helper: 'unwrittenOutputId', args: [damlText] },
+};
+
 /** Per field: its UTF-8 byte length in decimal, ":", then the field. */
 export function encodeFields(fields: string[]): string {
   return fields.map((f) => `${Buffer.byteLength(f, 'utf8')}:${f}`).join('');
@@ -244,6 +252,9 @@ function check(vectors: Vectors): string[] {
     if (!NAMESPACES[v.namespace]) errors.push(`claim hash ${v.id}: unknown namespace ${v.namespace}`);
     if (OBJECT_NAMESPACES.includes(v.namespace) && v.fields?.length !== 2)
       errors.push(`claim hash ${v.id}: needs the fields [object_type, object_id]`);
+    const keyed = KEYED_NAMESPACES[v.namespace];
+    if (keyed && v.fields?.length !== 2 + keyed.args.length)
+      errors.push(`claim hash ${v.id}: needs the fields [object_type, object_id] and ${keyed.args.length} more`);
     if (v.fields && encodeFields(v.fields) !== v.id)
       errors.push(`claim hash ${v.id}: fields encode to ${encodeFields(v.fields)}`);
     const encoding = encodeFields([v.namespace, v.id]);
@@ -306,14 +317,24 @@ export function renderDaml(vectors: Vectors): string {
     ];
   });
   const first = vectors.derived_ids[0];
+  const idFromFields = (v: Vectors['claim_hashes'][number]): string[] => {
+    if (!v.fields) return [];
+    const [objectType, objectId, ...rest] = v.fields;
+    const key = `(ObjectKey t ${damlText(objectId)})`;
+    const keyed = KEYED_NAMESPACES[v.namespace];
+    const call = OBJECT_NAMESPACES.includes(v.namespace)
+      ? `objectClaimId ${key}`
+      : keyed
+        ? [keyed.helper, key, ...keyed.args.map((toDaml, i) => toDaml(rest[i]))].join(' ')
+        : undefined;
+    return [
+      call
+        ? `  fmap (\\t -> ${call}) (ocfObjectTypeFromValue ${damlText(objectType)}) === Some ${damlText(v.id)}`
+        : `  encodeFields [${v.fields.map(damlText).join(', ')}] === ${damlText(v.id)}`,
+    ];
+  };
   const claims = vectors.claim_hashes.flatMap((v) => [
-    ...(v.fields && OBJECT_NAMESPACES.includes(v.namespace)
-      ? [
-          `  fmap (\\t -> objectClaimId (ObjectKey t ${damlText(v.fields[1])})) (ocfObjectTypeFromValue ${damlText(v.fields[0])}) === Some ${damlText(v.id)}`,
-        ]
-      : v.fields
-        ? [`  encodeFields [${v.fields.map(damlText).join(', ')}] === ${damlText(v.id)}`]
-        : []),
+    ...idFromFields(v),
     `  claimHash ${NAMESPACES[v.namespace]} ${damlText(v.id)} === ${damlText(v.hash)}`,
     `  T.take 8 (hashBits (claimHash ${NAMESPACES[v.namespace]} ${damlText(v.id)})) === ${damlText(v.shard_prefix_8)}`,
   ]);
@@ -353,6 +374,7 @@ export function renderDaml(vectors: Vectors): string {
     'import qualified DA.Text as T',
     'import Daml.Script',
     '',
+    'import Fairmint.OpenCapTable.Book (splitClaim, splitOffsetId, unwrittenOutputId)',
     'import Fairmint.OpenCapTable.Ids',
     'import Fairmint.OpenCapTable.Numeric (addOffsetMod, divRatioHalfEven, floorMulDiv, floorMulDivAt, offsetMod, sameWholeRatio, wholeRatio)',
     'import Fairmint.OpenCapTable.Types.Core (Context(..))',
