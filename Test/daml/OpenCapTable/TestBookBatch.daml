@@ -5,11 +5,9 @@ import DA.Assert ((===))
 import qualified DA.Date as D
 import Daml.Script
 
-import Fairmint.OpenCapTable.Apply hiding (applyOperation)
 import Fairmint.OpenCapTable.CapTable
 import Fairmint.OpenCapTable.Holds hiding (placeHolds, cancelHolds, settle)
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.Restate (RestateOperation(..))
 import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
 import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
 import Fairmint.OpenCapTable.Update (UpdateOperation(..))
@@ -29,7 +27,7 @@ renamed id name = OcfRecordDataStakeholder ((stakeholderData id) with
   name = OcfName with legal_name = name; first_name = None; last_name = None)
 
 creates : [OcfRecordData] -> [UpdateOperation]
-creates = map (UpdateCreate . ApplyRecord)
+creates = map write
 
 anchorOf : Env -> Script CapTable
 anchorOf env = do
@@ -51,15 +49,15 @@ test_batch_lifecycle = do
   anchor.context === env.ctx
   -- The batch's updates, in several transactions.
   _ <- batchUpdate envB "B-1" (creates [sh "SH-C"])
-  _ <- batchUpdate envB "B-1" (UpdateCorrect (RestateEdit (renamed "SH-B" "Renamed")) :: creates [sh "SH-D"])
+  _ <- batchUpdate envB "B-1" ((UpdateEdit (renamed "SH-B" "Renamed")) :: creates [sh "SH-D"])
   envE <- endBatch envB "B-1"
   None <- queryContractId env.transfer_agent envB.cap_table
   anchor' <- anchorOf envE
   anchor'.status === CapTableStatusActive
   expectRecords envE [sh "SH-C", sh "SH-D", renamed "SH-B" "Renamed"]
   -- The cap table takes every write again, and another batch may open.
-  _ <- applyRecords envE [sh "SH-E"]
-  _ <- restateOps envE [RestateDelete (ObjectKey OcfObjectTypeStakeholder "SH-E")]
+  _ <- writeRecords envE [sh "SH-E"]
+  _ <- updateOps envE [UpdateDelete (ObjectKey OcfObjectTypeStakeholder "SH-E")]
   envB2 <- beginBatch envE "B-2"
   _ <- endBatch envB2 "B-2"
   pure ()
@@ -104,26 +102,24 @@ test_batch_blocks_every_other_write = do
   _ <- settle envE "T-1" batchDay buyer [SettleDraw draw]
   pure ()
 
--- A split is recorded in a batch as in any update: its class frozen around it, before any stock
--- state changes in that update. Later updates of the batch apply it.
+-- A split is recorded in a batch as in any update, and later updates of the batch apply it.
 test_batch_records_a_split : Script ()
 test_batch_records_a_split = do
   env <- standardBook
   let splitDay = D.date 2025 D.Jan 10
-      theSplit = UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 2.0 1.0 splitDay)))
+      theSplit = (write (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 2.0 1.0 splitDay)))
   envB <- beginBatch env "B-1"
-  -- The batch is no freeze of its own: the split still needs its class frozen.
-  batchUpdateFails envB "must be frozen" "B-1" [theSplit]
-  _ <- batchUpdate envB "B-1" [UpdateFreezeClass "CLS-A", theSplit, UpdateUnfreezeClass "CLS-A"]
-  (_, e) <- epochOf envB "CLS-A"
-  (e.frozen, map (.split_id) e.splits) === (False, ["SPLIT-1"])
+  _ <- batchUpdate envB "B-1" [theSplit]
+  (_, e) <- splitsOf envB "CLS-A"
+  map (.split_id) e.splits === ["SPLIT-1"]
   let cancellation = StockCancellationOcfData with
         id = "CXL-1"; date = splitDay; security_id = "S-A1"; quantity = 200.0; reason_text = "x"
         balance_security_id = Some "S-A1-R"; comments = []
-  _ <- batchUpdate envB "B-1" [UpdateCreate ApplyStockCancellation with
-    cancellation; balance = Some (issuance "S-A1-R" "SH-A" "CLS-A" 1000.0 splitDay)]
-  s <- stateOf envB "S-A1-R"
-  (s.quantity, s.split_epoch) === (1000.0, 1)
+  _ <- batchUpdate envB "B-1" [UpdateCreate with
+    record = OcfRecordDataStockCancellation cancellation
+    outputs = [issuance "S-A1-R" "SH-A" "CLS-A" 1000.0 splitDay]]
+  s <- lotOf envB "S-A1-R"
+  (s.quantity, map (.split_id) s.splits_applied) === (1000.0, ["SPLIT-1"])
   _ <- endBatch envB "B-1"
   pure ()
 
@@ -133,13 +129,13 @@ test_batch_restored_before_it_ends : Script ()
 test_batch_restored_before_it_ends = do
   env <- standardBook
   envB <- beginBatch env "B-1"
-  _ <- batchUpdate envB "B-1" (UpdateCorrect (RestateEdit (renamed "SH-B" "Renamed")) :: creates [sh "SH-C"])
-  _ <- batchUpdate envB "B-1" [UpdateCorrect (RestateDelete (ObjectKey OcfObjectTypeStakeholder "SH-C")), UpdateCorrect (RestateEdit (sh "SH-B"))]
+  _ <- batchUpdate envB "B-1" ((UpdateEdit (renamed "SH-B" "Renamed")) :: creates [sh "SH-C"])
+  _ <- batchUpdate envB "B-1" [(UpdateDelete (ObjectKey OcfObjectTypeStakeholder "SH-C")), (UpdateEdit (sh "SH-B"))]
   envE <- endBatch envB "B-1"
   expectNoRecord envE "SH-C"
   expectRecord envE (sh "SH-B")
   -- The deleted record's ID is free again.
-  _ <- applyRecords envE [sh "SH-C"]
+  _ <- writeRecords envE [sh "SH-C"]
   pure ()
 
 test_batch_ids : Script ()
@@ -169,11 +165,7 @@ test_batch_abandoned_by_teardown = do
   env <- standardBook
   envB <- beginBatch env "B-1"
   _ <- batchUpdate envB "B-1"
-    [ UpdateFreezeClass "CLS-A"
-    , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 3.0 1.0 (D.date 2025 D.Jan 10))))
-    , UpdateUnfreezeClass "CLS-A"
-    ]
-  batchUpdateFails envB "never restated" "B-1" [UpdateCorrect (RestateDelete (ObjectKey OcfObjectTypeTxStockClassSplit "SPLIT-1"))]
+    [write (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 3.0 1.0 (D.date 2025 D.Jan 10)))]
   tearing <- submit env.transfer_agent do exerciseCmd envB.cap_table CapTable_BeginTeardown
   Some anchor <- queryContractId env.transfer_agent tearing
   anchor.status === CapTableStatusTearingDown

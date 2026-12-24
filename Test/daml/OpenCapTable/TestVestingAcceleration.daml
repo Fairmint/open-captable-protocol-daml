@@ -1,15 +1,13 @@
--- Vesting accelerations, ported from v34's TestVestingAcceleration: accelerations of option grants and warrants, the validator, the security reference, and accelerations on stock (explicit tranches moved forward, vesting terms bounded by the TA's snapshot, fully vested lots unchanged, dates before the last event and ahead of the ledger), restatement (moves between grants, the stated acceleration count) and IDs.
+-- Vesting accelerations, ported from v34's TestVestingAcceleration: accelerations of option grants and warrants, the validator, the security reference, and accelerations on stock (explicit tranches moved forward, a record alone on vesting terms and fully vested lots, dates before the last event and ahead of the ledger), corrections and IDs.
 module OpenCapTable.TestVestingAcceleration where
 
 import DA.Assert ((===))
 import qualified DA.Date as D
 import Daml.Script
 
-import Fairmint.OpenCapTable.Apply hiding (applyOperation)
 import Fairmint.OpenCapTable.Holds (CancelHold(..))
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.Restate (RestateOperation(..))
-import Fairmint.OpenCapTable.State
+import Fairmint.OpenCapTable.StockLot
 import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
 import Fairmint.OpenCapTable.Update (UpdateOperation(..))
 import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
@@ -44,9 +42,9 @@ stockWithTranches sec q ts = OcfRecordDataStockIssuance ((issuance sec "SH-A" "C
 
 trancheState : Env -> Text -> Script [OcfVesting]
 trancheState env sec = do
-  s <- stateOf env sec
+  s <- lotOf env sec
   case s.vesting of
-    StockVestingTranches ts -> pure ts
+    LotVestingTranches ts -> pure ts
     other -> fail ("expected tranches on " <> sec <> ", got " <> show other)
 
 d2025 : Date
@@ -73,8 +71,8 @@ test_vesting_acceleration_single_trigger = do
     quantity = 25000.0
     reason_text = "Single-trigger acceleration upon change of control per equity agreement Section 5.2"
     comments = []
-  -- An acceleration on a grant touches no stock state.
-  statesOf env >>= assertMsg "no stock state" . null
+  -- An acceleration on a grant touches no stock lot.
+  lotsOf env >>= assertMsg "no stock lot" . null
 
 -- All unvested shares accelerate on a termination after an acquisition.
 test_vesting_acceleration_double_trigger : Script ()
@@ -108,29 +106,28 @@ test_vesting_acceleration_warrant = do
 test_vesting_acceleration_security_reference : Script ()
 test_vesting_acceleration_security_reference = do
   env <- ecBookWith [OcfRecordDataConvertibleIssuance (convertible "C-1" "SH-A"), ecRecord (option "EC-1" "SH-A" 100.0)]
-  applyRecordsFails env "Vesting record (no stock state in this write) security not found: EC-MISSING"
+  writeRecordsFails env "Vesting acceleration security not found: EC-MISSING"
     [accelerationRecord (acceleration "ACC-1" "EC-MISSING" 1.0)]
   -- A convertible does not vest.
-  applyRecordsFails env "Vesting record (no stock state in this write) security C-1 is carried by a OcfObjectTypeTxConvertibleIssuance"
+  writeRecordsFails env "Vesting acceleration security C-1 is carried by a OcfObjectTypeTxConvertibleIssuance"
     [accelerationRecord (acceleration "ACC-1" "C-1" 1.0)]
   -- An object ID is not a security ID.
-  applyRecordsFails env "security not found: ECI-EC-1" [accelerationRecord (acceleration "ACC-1" "ECI-EC-1" 1.0)]
+  writeRecordsFails env "security not found: ECI-EC-1" [accelerationRecord (acceleration "ACC-1" "ECI-EC-1" 1.0)]
   expectNoRecord env "ACC-1"
 
 -- The security reference is checked at the batch's end, so a grant may follow its acceleration; a
--- stock lot must already have its state in the write when its acceleration is applied (a stock lot
--- with no state takes one only once a record in the write shows it ended).
+-- stock lot must already be in the write when its acceleration is, or the write states what vests.
 test_vesting_acceleration_same_batch : Script ()
 test_vesting_acceleration_same_batch = do
   env <- ecBook
   let a = acceleration "ACC-1" "EC-NEW" 10.0
-  _ <- applyRecords env [accelerationRecord a, ecRecord (option "EC-NEW" "SH-A" 100.0)]
+  _ <- writeRecords env [accelerationRecord a, ecRecord (option "EC-NEW" "SH-A" 100.0)]
   expectRecord env (accelerationRecord a)
   let lot = stockWithTranches "S-NEW" 100.0 [tranche 50.0 d2024, tranche 50.0 d2026]
       b = acceleration "ACC-2" "S-NEW" 10.0
-  applyRecordsFails env "Vesting record (no stock state in this write): stock security S-NEW has no state in this write and no record here shows its lot ended"
+  writeRecordsFails env "changes what vests on S-NEW; state it with UpdateCorrectLot"
     [accelerationRecord b, lot]
-  _ <- applyRecords env [lot, accelerationRecord b]
+  _ <- writeRecords env [lot, accelerationRecord b]
   expectRecord env (accelerationRecord b)
   trancheState env "S-NEW" >>= (=== [tranche 50.0 d2024, tranche 10.0 d2025, tranche 40.0 d2026])
 
@@ -155,373 +152,227 @@ test_vesting_acceleration_validation = do
 test_vesting_acceleration_on_stock_tranches : Script ()
 test_vesting_acceleration_on_stock_tranches = do
   env <- standardBook
-  _ <- applyRecords env
+  _ <- writeRecords env
     [ stockWithTranches "S-T1" 100.0 [tranche 50.0 d2024, tranche 50.0 d2026]
     , stockWithTranches "S-T2" 100.0 [tranche 50.0 d2024, tranche 20.0 d2026]
     , stockWithTranches "S-T3" 100.0 [tranche 25.0 d2024, tranche 25.0 d2025, tranche 25.0 d2026, tranche 25.0 d2027]
     ]
   -- On a tranche's own date, the accelerated shares join it.
   let a1 = (acceleration "ACC-1" "S-T1" 10.0) with date = d2024
-  _ <- applyRecords env [accelerationRecord a1]
+  _ <- writeRecords env [accelerationRecord a1]
   expectRecord env (accelerationRecord a1)
   trancheState env "S-T1" >>= (=== [tranche 60.0 d2024, tranche 40.0 d2026])
-  (.seq) <$> stateOf env "S-T1" >>= (=== 1)
+  (.seq) <$> lotOf env "S-T1" >>= (=== 1)
   -- Beyond the later tranches, the shares no tranche covers.
-  _ <- applyRecords env [accelerationRecord (acceleration "ACC-2" "S-T2" 40.0)]
+  _ <- writeRecords env [accelerationRecord (acceleration "ACC-2" "S-T2" 40.0)]
   trancheState env "S-T2" >>= (=== [tranche 50.0 d2024, tranche 40.0 d2025])
   -- Part of a tranche.
   let mid = D.date 2024 D.Jun 1
-  _ <- applyRecords env [accelerationRecord ((acceleration "ACC-3" "S-T3" 30.0) with date = mid)]
+  -- ACC-3 takes the earliest shares still to vest after it, ACC-2's one included.
+  _ <- writeRecords env [accelerationRecord ((acceleration "ACC-3" "S-T3" 30.0) with date = mid)]
   trancheState env "S-T3" >>= (=== [tranche 25.0 d2024, tranche 30.0 mid, tranche 20.0 d2026, tranche 25.0 d2027])
   -- OCF's quantity is any Numeric: the record keeps it as written, and the lot accelerates at most
   -- its unvested quantity at the acceleration date (100 - 55 on 2024-06-01), vesting everything.
   let a4 = (acceleration "ACC-4" "S-T3" 46.0) with date = mid
-  _ <- applyRecords env [accelerationRecord a4]
+  _ <- writeRecords env [accelerationRecord a4]
   expectRecord env (accelerationRecord a4)
   trancheState env "S-T3" >>= (=== [tranche 25.0 d2024, tranche 75.0 mid])
   -- A zero or negative quantity is recorded and accelerates nothing.
-  _ <- applyRecords env
+  _ <- writeRecords env
     [ accelerationRecord ((acceleration "ACC-5" "S-T1" 0.0) with date = d2025)
     , accelerationRecord ((acceleration "ACC-6" "S-T1" (-5.0)) with date = d2025)
     ]
   trancheState env "S-T1" >>= (=== [tranche 60.0 d2024, tranche 40.0 d2026])
 
--- On vesting terms the TA's snapshot says what has vested; the acceleration is bounded by the rest
--- and leaves the state's vesting to the TA's next snapshot.
+-- On vesting terms the TA's snapshot says what has vested, so an acceleration is a record alone: its
+-- shares count from the TA's next snapshot, and one may be dated ahead of the ledger.
 test_vesting_acceleration_on_stock_on_terms : Script ()
 test_vesting_acceleration_on_stock_on_terms = do
   env <- standardBook
-  _ <- applyRecords env
+  _ <- writeRecords env
     [ termsRecord (termsWith "VT-S" "start" OcfVestingStartTrigger)
-    , OcfRecordDataStockIssuance (stockOnTerms "S-V" "VT-S")
-    , OcfRecordDataStockIssuance (stockOnTerms "S-V2" "VT-S")
-    ]
-  _ <- applyOps env [ApplyVestingSnapshot with security_id = "S-V"; as_of = D.date 2025 D.Mar 1; vested = 40.0]
-  let day = D.date 2025 D.Jun 1
-      a = (acceleration "ACC-1" "S-V" 60.0) with date = day
-  -- 61 is recorded as written; the lot accelerates its unvested 60.
-  _ <- applyRecords env [accelerationRecord (a with quantity = 61.0)]
-  expectRecord env (accelerationRecord (a with quantity = 61.0))
-  s <- stateOf env "S-V"
-  s.vesting === StockVestingOnTerms "VT-S"
-  -- The TA's snapshot stays the vested quantity; the accelerated 60 bound later accelerations.
-  s.snapshot === Some (VestedSnapshot with as_of = D.date 2025 D.Mar 1; vested = 40.0)
-  s.accelerated_since_snapshot === Some 60.0
-  s.last_event_date === day
-  -- Without a snapshot nothing has vested, so the whole lot may accelerate.
-  _ <- applyRecords env [accelerationRecord ((acceleration "ACC-2" "S-V2" 100.5) with date = day)]
-  s2 <- stateOf env "S-V2"
-  s2.vesting === StockVestingOnTerms "VT-S"
-  s2.accelerated_since_snapshot === Some 100.0
+    , OcfRecordDataStockIssuance (stockOnTerms "S-V" "VT-S") ]
+  let march = D.date 2025 D.Mar 1
+      june = D.date 2025 D.Jun 1
+      a = (acceleration "ACC-1" "S-V" 61.0) with date = june
+      snapshot as_of vested = UpdateVestingSnapshot with security_id = "S-V"; as_of; vested
+  _ <- updateOps env [snapshot march 40.0]
+  before <- lotOf env "S-V"
+  _ <- writeRecords env [accelerationRecord a, accelerationRecord ((acceleration "ACC-2" "S-V" 1.0) with date = d2027)]
+  expectRecord env (accelerationRecord a)
+  lotOf env "S-V" >>= (=== (before with references = 2))
+  onDate june
+  lot <- settlementLot env "S-V" 41.0
+  placeHoldsFails env "at most its vested" OcfHoldTypeRegisterSettlement "T-1" june [lot]
+  updateOpsFails env "goes backwards" [snapshot june 39.0]
+  _ <- updateOps env [snapshot june 100.0]
+  [_] <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" june [lot]
+  -- Its correction changes the record alone too.
+  _ <- updateOps env [UpdateEdit (accelerationRecord (a with quantity = 60.0))]
+  _ <- updateOps env [UpdateDelete (ObjectKey OcfObjectTypeTxVestingAcceleration "ACC-1")]
+  (.snapshot) <$> lotOf env "S-V" >>= (=== Some (VestedSnapshot with as_of = june; vested = 100.0))
 
 test_vesting_acceleration_fully_vested_stock : Script ()
 test_vesting_acceleration_fully_vested_stock = do
   env <- standardBook
   -- OCF-valid on any security: on a fully vested lot it is recorded and changes no vesting.
-  _ <- applyRecords env [accelerationRecord (acceleration "ACC-1" "S-A1" 1.0)]
+  _ <- writeRecords env [accelerationRecord (acceleration "ACC-1" "S-A1" 1.0)]
   expectRecord env (accelerationRecord (acceleration "ACC-1" "S-A1" 1.0))
-  s <- stateOf env "S-A1"
-  (s.vesting, s.seq) === (StockVestingNone, 1)
+  s <- lotOf env "S-A1"
+  (s.vesting, s.seq) === (LotVestingNone, 0)
 
 -- OCF orders no transactions on a security, so an acceleration may be dated before the lot's last
--- event, holds open or not: it never lowers what has vested at any date. It carries a quantity, though,
--- so no split of the class may lie between the two.
+-- event, holds open or not: it never lowers what has vested at any date. One dated before a split the
+-- lot has taken is in the units of its date, so the split scales it.
 test_vesting_acceleration_on_stock_backdated : Script ()
 test_vesting_acceleration_on_stock_backdated = do
   env <- standardBook
-  _ <- applyRecords env
-    [ stockWithTranches "S-T" 100.0 [tranche 50.0 d2024, tranche 50.0 d2026]
-    , termsRecord (termsWith "VT-S" "start" OcfVestingStartTrigger)
-    , OcfRecordDataStockIssuance (stockOnTerms "S-V" "VT-S") ]
-  _ <- applyOps env [ApplyVestingSnapshot with security_id = "S-V"; as_of = D.date 2025 D.Mar 1; vested = 40.0]
+  let june = D.date 2024 D.Jun 1
+      march = D.date 2025 D.Mar 31
+      splitDay = D.date 2025 D.Apr 1
+  _ <- writeRecords env [stockWithTranches "S-T" 100.0 [tranche 50.0 d2024, tranche 50.0 d2026]]
   onDate d2025
   lot <- settlementLot env "S-T" 50.0
   [h] <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" d2025 [lot]
-  _ <- applyRecords env
-    [ accelerationRecord ((acceleration "ACC-1" "S-T" 10.0) with date = D.date 2024 D.Jun 1)
-    , accelerationRecord ((acceleration "ACC-2" "S-V" 10.0) with date = D.date 2024 D.Jun 1) ]
-  trancheState env "S-T" >>= (=== [tranche 50.0 d2024, tranche 10.0 (D.date 2024 D.Jun 1), tranche 40.0 d2026])
-  t <- stateOf env "S-T"
+  _ <- writeRecords env [accelerationRecord ((acceleration "ACC-1" "S-T" 10.0) with date = june)]
+  trancheState env "S-T" >>= (=== [tranche 50.0 d2024, tranche 10.0 june, tranche 40.0 d2026])
+  t <- lotOf env "S-T"
   (t.last_event_date, map (.hold_id) t.holds) === (d2025, [h.hold_id])
-  v <- stateOf env "S-V"
-  (v.last_event_date, v.accelerated_since_snapshot) === (D.date 2025 D.Mar 1, Some 10.0)
-  let splitDay = D.date 2025 D.Apr 1
   recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 splitDay
-  _ <- applyOps env [ApplyVestingSnapshot with security_id = "S-V"; as_of = splitDay; vested = 100.0]
-  -- One dated before a split the lot has taken is in the units of its date, so the split scales it.
-  _ <- applyRecords env [accelerationRecord ((acceleration "ACC-3" "S-V" 10.0) with date = D.date 2025 D.Mar 31)]
-  v' <- stateOf env "S-V"
-  (v'.last_event_date, v'.accelerated_since_snapshot) === (splitDay, Some 20.0)
+  -- One past a split dates the lot, which an open hold keeps within the ledger's reach.
+  writeRecordsFails env "carries an open hold, which could not be drawn or canceled before then"
+    [accelerationRecord ((acceleration "ACC-2" "S-T" 1.0) with date = splitDay)]
+  onDate splitDay
+  _ <- writeRecords env [accelerationRecord ((acceleration "ACC-2" "S-T" 1.0) with date = splitDay)]
+  _ <- writeRecords env [accelerationRecord ((acceleration "ACC-3" "S-T" 10.0) with date = march)]
+  trancheState env "S-T" >>= (=== [tranche 100.0 d2024, tranche 20.0 june, tranche 20.0 march, tranche 60.0 d2026])
 
 -- Written after a later-dated one on the same tranches, an acceleration takes its shares first, so the lot
--- vests less than in date order, never more. The SDK restates the schedule in the same write, a split
+-- vests less than in date order, never more. The SDK states the schedule in the same write, a split
 -- between them and an open hold notwithstanding.
 test_vesting_acceleration_written_out_of_date_order : Script ()
 test_vesting_acceleration_written_out_of_date_order = do
   env <- standardBook
-  _ <- applyRecords env [stockWithTranches "S-T" 100.0 [tranche 100.0 d2027]]
+  _ <- writeRecords env [stockWithTranches "S-T" 100.0 [tranche 100.0 d2027]]
   let (early, splitDay, late) = (D.date 2025 D.Apr 20, D.date 2025 D.May 1, D.date 2025 D.Jun 10)
       va id q d = accelerationRecord ((acceleration id "S-T" q) with date = d)
       ordered = [tranche 20.0 early, tranche 20.0 late, tranche 160.0 d2027]
   recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 splitDay
-  _ <- applyRecords env [va "ACC-2" 20.0 late]
+  _ <- writeRecords env [va "ACC-2" 20.0 late]
   onDate late
   _ <- placeStops env "CASE-1" late ["S-T"]
-  s <- stateOf env "S-T"
-  _ <- updateOps env [ UpdateCreate (ApplyRecord (va "ACC-1" 10.0 early))
-    , UpdateCorrect (RestateSetState (restatementOf s) with vesting = StockVestingTranches ordered) ]
-  s' <- stateOf env "S-T"
+  s <- lotOf env "S-T"
+  _ <- updateOps env [ (write (va "ACC-1" 10.0 early))
+    , UpdateCorrectLot (correctionOf s) with last_event_date = late; vesting = Some (LotVestingTranches ordered) ]
+  s' <- lotOf env "S-T"
   (s'.quantity, length s'.holds) === (200.0, 1)
   trancheState env "S-T" >>= (=== ordered)
-  -- Without the restatement.
+  -- Without the correction.
   env2 <- standardBook
-  _ <- applyRecords env2 [stockWithTranches "S-T" 100.0 [tranche 100.0 d2027]]
+  _ <- writeRecords env2 [stockWithTranches "S-T" 100.0 [tranche 100.0 d2027]]
   recordSplit env2 "SPLIT-1" "CLS-A" 2.0 1.0 splitDay
-  _ <- applyRecords env2 [va "ACC-2" 20.0 late]
-  _ <- applyRecords env2 [va "ACC-1" 10.0 early]
+  _ <- writeRecords env2 [va "ACC-2" 20.0 late]
+  _ <- writeRecords env2 [va "ACC-1" 10.0 early]
   trancheState env2 "S-T" >>= (=== [tranche 20.0 early, tranche 180.0 d2027])
 
 -- An acceleration dated ahead of the ledger leaves an open hold in reach, drawable and cancellable
--- today, on a lot with explicit tranches or none: they say which date each share vests on. On vesting
--- terms it would date the lot, so it waits for its date or for the hold to end.
+-- today: the tranches say which date each share vests on.
 test_vesting_acceleration_ahead_of_the_ledger : Script ()
 test_vesting_acceleration_ahead_of_the_ledger = do
   env <- standardBook
-  _ <- applyRecords env
-    [ stockWithTranches "S-T" 100.0 [tranche 50.0 d2024, tranche 50.0 d2027]
-    , termsRecord (termsWith "VT-S" "start" OcfVestingStartTrigger)
-    , OcfRecordDataStockIssuance (stockOnTerms "S-V" "VT-S") ]
-  _ <- applyOps env [ApplyVestingSnapshot with security_id = "S-V"; as_of = d2024; vested = 40.0]
+  _ <- writeRecords env [stockWithTranches "S-T" 100.0 [tranche 50.0 d2024, tranche 50.0 d2027]]
   onDate d2025
-  lots <- mapA (\sec -> settlementLot env sec 40.0) ["S-A1", "S-T", "S-V"]
+  lots <- mapA (\sec -> settlementLot env sec 40.0) ["S-A1", "S-T"]
   holds <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" d2025 lots
   let ahead id sec = accelerationRecord ((acceleration id sec 10.0) with date = d2026)
-      lift = map (\h -> CancelHold with security_id = h.security_id; hold_id = h.hold_id; reason_text = "not executed") holds
-      snapshotAhead = ApplyVestingSnapshot with security_id = "S-V"; as_of = d2026; vested = 40.0
-      outOfReach = "is after the ledger date and security S-V carries an open hold"
-  _ <- applyRecords env [ahead "ACC-1" "S-A1", ahead "ACC-2" "S-T"]
+  _ <- writeRecords env [ahead "ACC-1" "S-A1", ahead "ACC-2" "S-T"]
   trancheState env "S-T" >>= (=== [tranche 50.0 d2024, tranche 10.0 d2026, tranche 40.0 d2027])
-  applyRecordsFails env outOfReach [ahead "ACC-3" "S-V"]
-  applyOpsFails env outOfReach [snapshotAhead]
-  _ <- cancelHolds env d2025 lift
-  -- Taken while no hold is open.
-  _ <- applyRecords env [ahead "ACC-3" "S-V"]
-  (.last_event_date) <$> stateOf env "S-V" >>= (=== d2026)
+  _ <- cancelHolds env d2025 (map (\h -> CancelHold with security_id = h.security_id; hold_id = h.hold_id; reason_text = "not executed") holds)
   _ <- placeStops env "CASE-1" d2025 ["S-A1", "S-T"]
   pure ()
 
--- OCF allows an acceleration on any security, an ended stock lot included: with the retraction among
--- the write's inputs showing the lot ended, the record is stored against the stock issuance, and it
--- changes no vesting, since no state remains. Without that evidence the ledger cannot tell an ended
--- lot from one the writer left out.
-test_vesting_acceleration_on_retired_stock : Script ()
-test_vesting_acceleration_on_retired_stock = do
+-- OCF allows an acceleration on any security, an ended stock lot included: the record is stored and
+-- changes no vesting.
+test_vesting_acceleration_on_ended_stock : Script ()
+test_vesting_acceleration_on_ended_stock = do
   env <- standardBook
-  _ <- applyRecords env [OcfRecordDataStockRetraction StockRetractionOcfData with id = "RET-1"; date = D.date 2024 D.Feb 1; reason_text = "Issued in error"; security_id = "S-A2"; comments = []]
-  inputs <- allInputs env
-  retCid <- recordCidOf env "RET-1"
-  applyWithFails env (inputs with records = filter (/= retCid) inputs.records) "no record here shows its lot ended"
-    [ApplyRecord (accelerationRecord (acceleration "ACC-0" "S-A2" 1.0))]
-  _ <- applyRecords env [accelerationRecord (acceleration "ACC-1" "S-A2" 1.0)]
+  _ <- writeRecords env [OcfRecordDataStockRetraction StockRetractionOcfData with id = "RET-1"; date = D.date 2024 D.Feb 1; reason_text = "Issued in error"; security_id = "S-A2"; comments = []]
+  ended <- lotOf env "S-A2"
+  _ <- writeRecords env [accelerationRecord (acceleration "ACC-1" "S-A2" 1.0)]
   expectRecord env (accelerationRecord (acceleration "ACC-1" "S-A2" 1.0))
-  hasState env "S-A2" >>= (=== False)
+  lotOf env "S-A2" >>= (=== (ended with references = 1))
 
--- An acceleration after the event that ends a stock lot in the same write is a record on the ended
--- lot, shown ended by that event; one before it is an event on the live lot.
+-- An acceleration after the event that ends a stock lot in the same write is a record alone; one before it is an event on the live lot.
 test_vesting_acceleration_on_stock_ended_in_the_same_write : Script ()
 test_vesting_acceleration_on_stock_ended_in_the_same_write = do
   env <- standardBook
-  _ <- applyRecords env [stockWithTranches "S-T" 100.0 [tranche 50.0 d2024, tranche 50.0 d2026]]
-  let cxl = ApplyStockCancellation with
-        cancellation = StockCancellationOcfData with
+  _ <- writeRecords env [stockWithTranches "S-T" 100.0 [tranche 50.0 d2024, tranche 50.0 d2026]]
+  let cxl = UpdateCreate with
+        record = OcfRecordDataStockCancellation StockCancellationOcfData with
           id = "CXL-T"; date = d2025; security_id = "S-T"; quantity = 100.0; reason_text = "Forfeit"
           balance_security_id = None; comments = []
-        balance = None
+        outputs = []
       before = (acceleration "ACC-BEFORE" "S-T" 10.0) with date = d2025
       after = (acceleration "ACC-AFTER" "S-T" 10.0) with date = D.date 2024 D.Jun 1
-  _ <- applyOps env [ApplyRecord (accelerationRecord before), cxl, ApplyRecord (accelerationRecord after)]
+  _ <- updateOps env [write (accelerationRecord before), cxl, write (accelerationRecord after)]
   expectRecord env (accelerationRecord before)
   expectRecord env (accelerationRecord after)
-  hasState env "S-T" >>= (=== False)
+  isOpen env "S-T" >>= (=== False)
 
 -- =============================================================================
--- RESTATEMENT AND IDS
+-- CORRECTIONS AND IDS
 -- =============================================================================
 
-test_vesting_acceleration_restate : Script ()
-test_vesting_acceleration_restate = do
+test_vesting_acceleration_edit_and_delete : Script ()
+test_vesting_acceleration_edit_and_delete = do
   env <- ecBookWith [ecRecord (option "EC-1" "SH-A" 100.0)]
   let a = acceleration "ACC-1" "EC-1" 10.0
-  _ <- applyRecords env [accelerationRecord a]
-  restateOpsFails env "changes nothing" [RestateEdit (accelerationRecord a)]
+  _ <- writeRecords env [accelerationRecord a]
+  updateOpsFails env "changes nothing" [UpdateEdit (accelerationRecord a)]
   let a' = a with quantity = 12.0; reason_text = "Corrected per board minutes"
-  _ <- restateOps env [RestateEdit (accelerationRecord a')]
+  _ <- updateOps env [UpdateEdit (accelerationRecord a')]
   expectRecord env (accelerationRecord a')
-  _ <- restateOps env [RestateDelete (ObjectKey OcfObjectTypeTxVestingAcceleration "ACC-1")]
+  _ <- updateOps env [UpdateDelete (ObjectKey OcfObjectTypeTxVestingAcceleration "ACC-1")]
   expectNoRecord env "ACC-1"
   accept env valid accelerationRecord a
 
 test_vesting_acceleration_ids_unique : Script ()
 test_vesting_acceleration_ids_unique = do
   env <- standardBook
-  _ <- applyRecords env [ecRecord (option "EC-1" "SH-A" 100.0), accelerationRecord (acceleration "ACC-1" "EC-1" 10.0)]
-  applyRecordsFails env "ID already used: ACC-1" [accelerationRecord (acceleration "ACC-1" "EC-1" 5.0)]
-  applyRecordsFails env "ID already used: ACC-2"
+  _ <- writeRecords env [ecRecord (option "EC-1" "SH-A" 100.0), accelerationRecord (acceleration "ACC-1" "EC-1" 10.0)]
+  writeRecordsFails env "ID already used: ACC-1" [accelerationRecord (acceleration "ACC-1" "EC-1" 5.0)]
+  writeRecordsFails env "ID already used: ACC-2"
     [accelerationRecord (acceleration "ACC-2" "EC-1" 5.0), accelerationRecord (acceleration "ACC-2" "EC-1" 6.0)]
-  applyRecordsFails env "derived form" [accelerationRecord (acceleration (env.ctx.cap_table_id <> ":x") "EC-1" 5.0)]
+  writeRecordsFails env "derived form" [accelerationRecord (acceleration (env.ctx.cap_table_id <> ":x") "EC-1" 5.0)]
 
 -- =============================================================================
--- EDITS AND CUMULATIVE ACCELERATIONS
+-- EDITS
 -- =============================================================================
 
--- An edit may move an acceleration between two grants or warrants, which have no state, and the
--- new security is checked; a vesting record on a stock lot changed that lot's state and stays on it.
-test_vesting_acceleration_restate_checks_security : Script ()
-test_vesting_acceleration_restate_checks_security = do
+-- An edit may move an acceleration between two grants or warrants, which have no lot, and the
+-- new security is checked; one on a stock lot changed that lot and stays on it.
+test_vesting_acceleration_edit_checks_security : Script ()
+test_vesting_acceleration_edit_checks_security = do
   env <- ecBookWith [ecRecord (option "EC-1" "SH-A" 100.0), ecRecord (option "EC-2" "SH-A" 100.0)]
   let a = acceleration "ACC-1" "EC-1" 10.0
-  _ <- applyRecords env [accelerationRecord a]
-  restateOpsFails env "security not found: EC-MISSING" [RestateEdit (accelerationRecord (a with security_id = "EC-MISSING"))]
-  _ <- restateOps env [RestateEdit (accelerationRecord (a with security_id = "EC-2"))]
+  _ <- writeRecords env [accelerationRecord a]
+  updateOpsFails env "needs the contract of security EC-MISSING in this write" [UpdateEdit (accelerationRecord (a with security_id = "EC-MISSING"))]
+  _ <- updateOps env [UpdateEdit (accelerationRecord (a with security_id = "EC-2"))]
   expectRecord env (accelerationRecord (a with security_id = "EC-2"))
   -- On a stock lot the record stays where it is, and none moves onto one.
   let onStock = (acceleration "ACC-S" "S-T" 10.0) with date = D.date 2025 D.Jan 1
-  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "S-T" "SH-A" "CLS-A" 100.0 d2024) with vestings = [OcfVesting with amount = 100.0; date = D.date 2026 D.Jan 1])]
-  restateOpsFails env "security S-T is carried by a OcfObjectTypeTxStockIssuance" [RestateEdit (accelerationRecord (a with security_id = "S-T"))]
-  _ <- applyRecords env [accelerationRecord onStock]
-  restateOpsFails env "Moved vesting record ACC-S (from) security S-T is carried by a OcfObjectTypeTxStockIssuance" [RestateEdit (accelerationRecord (onStock with security_id = "EC-2"))]
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((issuance "S-T" "SH-A" "CLS-A" 100.0 d2024) with vestings = [OcfVesting with amount = 100.0; date = D.date 2026 D.Jan 1])]
+  updateOpsFails env "an edit cannot change the security of" [UpdateEdit (accelerationRecord (a with security_id = "S-T"))]
+  _ <- writeRecords env [accelerationRecord onStock]
+  updateOpsFails env "an edit cannot change the security of" [UpdateEdit (accelerationRecord (onStock with security_id = "EC-2"))]
 
--- On a lot on vesting terms an acceleration vests its shares at once, raising the snapshot, so
--- accelerations before the next snapshot together stay within the unvested quantity.
-test_vesting_acceleration_on_terms_cumulative : Script ()
-test_vesting_acceleration_on_terms_cumulative = do
-  env <- standardBook
-  _ <- applyRecords env
-    [ termsRecord (termsWith "VT-S" "start" OcfVestingStartTrigger)
-    , OcfRecordDataStockIssuance (stockOnTerms "S-V" "VT-S")
-    ]
-  _ <- applyOps env [ApplyVestingSnapshot with security_id = "S-V"; as_of = D.date 2025 D.Mar 1; vested = 40.0]
-  let day = D.date 2025 D.Jun 1
-  _ <- applyRecords env [accelerationRecord ((acceleration "ACC-1" "S-V" 60.0) with date = day)]
-  -- Nothing is left to accelerate: a second acceleration is recorded and changes nothing.
-  _ <- applyRecords env [accelerationRecord ((acceleration "ACC-2" "S-V" 60.0) with date = day)]
-  (.accelerated_since_snapshot) <$> stateOf env "S-V" >>= (=== Some 60.0)
-
--- An acceleration never raises the vested quantity: the TA's 70 stands in either order, and a hold
--- above it is refused. A snapshot counts the accelerations recorded before it, so the next snapshot
--- must include the shares accelerated since the last one, and it clears them.
-test_vesting_acceleration_on_terms_never_double_counts : Script ()
-test_vesting_acceleration_on_terms_never_double_counts = do
-  env <- standardBook
-  _ <- applyRecords env
-    [ termsRecord (termsWith "VT-S" "start" OcfVestingStartTrigger)
-    , OcfRecordDataStockIssuance (stockOnTerms "S-V" "VT-S")
-    , OcfRecordDataStockIssuance (stockOnTerms "S-W" "VT-S")
-    ]
-  _ <- applyOps env
-    [ ApplyVestingSnapshot with security_id = "S-V"; as_of = D.date 2025 D.Mar 1; vested = 40.0
-    , ApplyVestingSnapshot with security_id = "S-W"; as_of = D.date 2025 D.Mar 1; vested = 40.0
-    ]
-  let day = D.date 2025 D.Jun 1
-  _ <- applyOps env
-    [ ApplyVestingSnapshot with security_id = "S-V"; as_of = day; vested = 70.0
-    , ApplyRecord (accelerationRecord ((acceleration "ACC-V" "S-V" 20.0) with date = day))
-    ]
-  _ <- applyOps env
-    [ ApplyRecord (accelerationRecord ((acceleration "ACC-W" "S-W" 20.0) with date = day))
-    , ApplyVestingSnapshot with security_id = "S-W"; as_of = day; vested = 70.0
-    ]
-  v <- stateOf env "S-V"
-  (vestedAt v day, v.accelerated_since_snapshot) === (70.0, Some 20.0)
-  w <- stateOf env "S-W"
-  (vestedAt w day, w.accelerated_since_snapshot) === (70.0, None)
-  let holdDay = D.date 2025 D.Jun 2
-  onDate holdDay
-  lot <- settlementLot env "S-V" 90.0
-  placeHoldsFails env "at most its vested" OcfHoldTypeRegisterSettlement "T-1" holdDay [lot]
-  let july = D.date 2025 D.Jul 1
-  applyOpsFails env "of 75.0 leaves out the 20.0 accelerated since the last snapshot of 70.0"
-    [ApplyVestingSnapshot with security_id = "S-V"; as_of = july; vested = 75.0]
-  _ <- applyOps env [ApplyVestingSnapshot with security_id = "S-V"; as_of = july; vested = 90.0]
-  v' <- stateOf env "S-V"
-  (vestedAt v' july, v'.accelerated_since_snapshot) === (90.0, None)
-  -- S-W's snapshot counted its acceleration, so its next snapshot need only not go backwards.
-  _ <- applyOps env [ApplyVestingSnapshot with security_id = "S-W"; as_of = july; vested = 70.0]
-  (.accelerated_since_snapshot) <$> stateOf env "S-W" >>= (=== None)
-
--- Where a moved vesting record was is checked against the book as loaded, so one restatement may
--- correct a grant's security ID and move its acceleration with it, in either order, or move the
--- acceleration off a grant it deletes.
-test_vesting_acceleration_restate_follows_grant : Script ()
-test_vesting_acceleration_restate_follows_grant = do
+-- An acceleration moves off a grant the same write deletes, onto the one that replaces it.
+test_vesting_acceleration_edit_follows_grant : Script ()
+test_vesting_acceleration_edit_follows_grant = do
   env <- ecBookWith [ecRecord (option "EC-1" "SH-A" 100.0), ecRecord (option "EC-2" "SH-A" 100.0)]
   let a = acceleration "ACC-1" "EC-1" 10.0
-  _ <- applyRecords env [accelerationRecord a]
-  _ <- restateOps env
-    [ RestateEdit (ecRecord ((option "EC-1" "SH-A" 100.0) with security_id = "EC-1B"))
-    , RestateEdit (accelerationRecord (a with security_id = "EC-1B"))
-    ]
-  expectRecord env (accelerationRecord (a with security_id = "EC-1B"))
-  _ <- restateOps env [RestateEdit (accelerationRecord a), RestateEdit (ecRecord (option "EC-1" "SH-A" 100.0))]
-  expectRecord env (accelerationRecord a)
-  _ <- restateOps env [RestateEdit (accelerationRecord (a with security_id = "EC-2")), RestateDelete (ObjectKey OcfObjectTypeTxEquityCompensationIssuance "ECI-EC-1")]
-  expectRecord env (accelerationRecord (a with security_id = "EC-2"))
+      moved = accelerationRecord (a with security_id = "EC-2")
+  _ <- writeRecords env [accelerationRecord a]
+  _ <- updateOps env [UpdateEdit moved, UpdateDelete (ObjectKey OcfObjectTypeTxEquityCompensationIssuance "ECI-EC-1")]
+  expectRecord env moved
   expectNoRecord env "ECI-EC-1"
-
--- A restatement states the shares accelerated since the snapshot, as it states the snapshot, so a
--- deleted or corrected acceleration stops bounding later ones, and a count that does not fit the
--- lot is refused.
-test_vesting_acceleration_restate_states_count : Script ()
-test_vesting_acceleration_restate_states_count = do
-  env <- standardBook
-  _ <- applyRecords env
-    [ termsRecord (termsWith "VT-S" "start" OcfVestingStartTrigger)
-    , OcfRecordDataStockIssuance (stockOnTerms "S-V" "VT-S")
-    ]
-  _ <- applyOps env [ApplyVestingSnapshot with security_id = "S-V"; as_of = D.date 2024 D.Jun 1; vested = 20.0]
-  _ <- applyRecords env [accelerationRecord (acceleration "ACC-1" "S-V" 60.0)]
-  s <- stateOf env "S-V"
-  s.accelerated_since_snapshot === Some 60.0
-  -- The lot is cut to 50 shares and the acceleration goes: 20 vested fits only without the 60.
-  let cut = RestateEdit (OcfRecordDataStockIssuance ((stockOnTerms "S-V" "VT-S") with quantity = 50.0))
-  restateOpsFails env "precondition" [RestateDelete (ObjectKey OcfObjectTypeTxVestingAcceleration "ACC-1"), cut, RestateSetState ((restatementOf s) with quantity = 50.0)]
-  _ <- restateOps env [RestateDelete (ObjectKey OcfObjectTypeTxVestingAcceleration "ACC-1"), cut, RestateSetState ((restatementOf s) with quantity = 50.0; accelerated_since_snapshot = None)]
-  let feb = D.date 2025 D.Feb 1
-      mar = D.date 2025 D.Mar 1
-      acc2 = (acceleration "ACC-2" "S-V" 30.0) with date = feb
-  _ <- applyRecords env [accelerationRecord acc2]
-  -- A corrected acceleration restates the count with it.
-  s <- stateOf env "S-V"
-  _ <- restateOps env
-    [ RestateEdit (accelerationRecord (acc2 with quantity = 25.0))
-    , RestateSetState ((restatementOf s) with accelerated_since_snapshot = Some 25.0)
-    ]
-  -- The unvested 5 bounds what a later acceleration applies.
-  _ <- applyRecords env [accelerationRecord ((acceleration "ACC-3" "S-V" 6.0) with date = mar)]
-  (.accelerated_since_snapshot) <$> stateOf env "S-V" >>= (=== Some 30.0)
-  -- Only a lot on vesting terms counts accelerations.
-  s <- stateOf env "S-V"
-  restateOpsFails env "precondition" [RestateSetState ((restatementOf s) with vesting = StockVestingNone; snapshot = None)]
-  _ <- restateOps env [RestateSetState ((restatementOf s) with vesting = StockVestingNone; snapshot = None; accelerated_since_snapshot = None)]
-  pure ()
-
--- A state restated past a split states its count in the split's units, as an event past the split
--- would have scaled it.
-test_vesting_acceleration_restate_across_split : Script ()
-test_vesting_acceleration_restate_across_split = do
-  env <- standardBook
-  _ <- applyRecords env
-    [ termsRecord (termsWith "VT-S" "start" OcfVestingStartTrigger)
-    , OcfRecordDataStockIssuance (stockOnTerms "S-V" "VT-S")
-    ]
-  _ <- applyRecords env [accelerationRecord (acceleration "ACC-1" "S-V" 90.0)]
-  recordSplit env "SPLIT-1" "CLS-A" 1.0 10.0 (D.date 2025 D.Feb 1)
-  s <- stateOf env "S-V"
-  let later = (restatementOf s) with last_event_date = D.date 2025 D.Mar 1; quantity = 10.0
-  restateOpsFails env "precondition" [RestateSetState later]
-  _ <- restateOps env [RestateSetState (later with accelerated_since_snapshot = Some 9.0)]
-  s <- stateOf env "S-V"
-  (s.split_epoch, s.quantity, s.accelerated_since_snapshot) === (1, 10.0, Some 9.0)
-  let day = D.date 2025 D.Mar 2
-  _ <- applyRecords env [accelerationRecord ((acceleration "ACC-2" "S-V" 2.0) with date = day)]
-  (.accelerated_since_snapshot) <$> stateOf env "S-V" >>= (=== Some 10.0)

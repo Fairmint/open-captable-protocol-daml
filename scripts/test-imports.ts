@@ -10,7 +10,15 @@ const ocpPackage = requirePackageConfig('ocp');
 
 /** Template and interface ID constants on the root entry point (`rootIndex.templateConstants` in daml-js-bundle.json). */
 const ENTRY_POINTS: Record<string, string[]> = {
-  OCP_TEMPLATES: ['ocpFactory', 'issuerAuthorization', 'capTable', 'stockSecurity', 'stockClassEpoch', 'ocfIdShard'],
+  OCP_TEMPLATES: [
+    'ocpFactory',
+    'issuerAuthorization',
+    'capTable',
+    'stockLot',
+    'nonStockSecurity',
+    'stockClassSplits',
+    'ocfIdShard',
+  ],
   OCP_INTERFACES: ['ocfObject', 'registerContract'],
 };
 

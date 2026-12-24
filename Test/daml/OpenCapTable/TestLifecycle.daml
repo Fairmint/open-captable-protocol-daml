@@ -8,15 +8,15 @@ import qualified DA.Map as Map
 import DA.Optional (isNone)
 import Daml.Script
 
-import Fairmint.OpenCapTable.Apply hiding (applyOperation)
+import Fairmint.OpenCapTableApi.RegisterContract (RegisterContract)
 import Fairmint.OpenCapTable.CapTable
 import Fairmint.OpenCapTable.Update (UpdateOperation(..))
 import Fairmint.OpenCapTable.IssuerAuthorization
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.OcpFactory
-import Fairmint.OpenCapTable.Restate (RestateOperation(..))
 import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
 import OpenCapTable.Harness
+import OpenCapTable.StockHelpers (warrantIssuance)
 
 -- | A fresh authorization for the environment's issuer and TA, from its factory.
 authorize : Env -> Script OcpFactory_AuthorizeIssuerResult
@@ -25,8 +25,8 @@ authorize env = do
   submit env.system_operator do
     exerciseCmd factory OcpFactory_AuthorizeIssuer with issuer = env.issuer; transfer_agent = env.transfer_agent
 
-stakeholderOp : Text -> ApplyOperation
-stakeholderOp id = ApplyRecord (OcfRecordDataStakeholder (stakeholderData id))
+stakeholderOp : Text -> UpdateOperation
+stakeholderOp id = write (OcfRecordDataStakeholder (stakeholderData id))
 
 -- =============================================================================
 -- FACTORY AND AUTHORIZATION
@@ -70,7 +70,7 @@ test_lifecycle_authorization_withdraw_and_archive = do
   submit env.system_operator do archiveCmd factory
   query @OcpFactory env.system_operator >>= (=== 0) . length
   -- The books it created are unaffected.
-  r <- applyOps env [stakeholderOp "SH-AFTER-FACTORY"]
+  r <- updateOps env [stakeholderOp "SH-AFTER-FACTORY"]
   Map.size r.records === 1
 
 -- =============================================================================
@@ -94,12 +94,10 @@ test_lifecycle_teardown_authority = do
     [env.issuer, env.transfer_agent, env.outsider]
   mapA_ (\p -> submitMustFail p do exerciseCmd tearing CapTable_Close)
     [env.issuer, env.transfer_agent, env.outsider]
-  -- No hold, settlement, freeze or restatement on a book being torn down.
+  -- No write of any kind on a book being torn down.
   inputs <- allInputs env
   expectSubmitFailure "not CapTableStatusActive" env.transfer_agent
-    (exerciseCmd tearing CapTable_Update with batch_id = None; inputs; operations = [UpdateCorrect (RestateDelete (ObjectKey OcfObjectTypeStakeholder "SH-B"))])
-  expectSubmitFailure "not CapTableStatusActive" env.transfer_agent
-    (exerciseCmd tearing CapTable_Update with batch_id = None; inputs; operations = [UpdateFreezeClass "CLS-A"])
+    (exerciseCmd tearing CapTable_Update with batch_id = None; inputs; operations = [(UpdateDelete (ObjectKey OcfObjectTypeStakeholder "SH-B"))])
   closed <- submit env.system_operator do exerciseCmd tearing CapTable_Close
   Some tomb <- queryContractId env.transfer_agent closed
   tomb.status === CapTableStatusClosed
@@ -110,7 +108,7 @@ test_lifecycle_purge_limits_and_context = do
   env1 <- standardBook
   env2 <- secondCapTable env1
   -- The issuer and 243 stakeholders: with the 256 shards, 500 contracts.
-  _ <- applyRecords env2 (map (\i -> OcfRecordDataStakeholder (stakeholderData ("SH-" <> show i))) [1 .. 243])
+  _ <- writeRecords env2 (map (\i -> OcfRecordDataStakeholder (stakeholderData ("SH-" <> show i))) [1 .. 243])
   tearing <- submit env2.transfer_agent do exerciseCmd env2.cap_table CapTable_BeginTeardown
   expectSubmitFailure "CapTable_Purge needs at least one contract" env2.system_operator
     (exerciseCmd tearing CapTable_Purge with targets = [])
@@ -119,15 +117,15 @@ test_lifecycle_purge_limits_and_context = do
     (exerciseCmd tearing CapTable_Purge with targets = replicate 501 (PurgeShard shard))
   -- Another book's contracts are refused, whatever their kind.
   record1 <- recordCidOf env1 "SH-A"
-  state1 <- stateCidOf env1 "S-A1"
-  (epoch1, _) <- epochOf env1 "CLS-A"
+  lot1 <- lotCidOf env1 "S-A1"
+  (splits1, _) <- splitsOf env1 "CLS-A"
   (shard1, _) <- head <$> shardsOf env1
   expectSubmitFailure "a purged record belongs to another cap table" env2.system_operator
     (exerciseCmd tearing CapTable_Purge with targets = [PurgeRecord record1])
-  expectSubmitFailure "a purged stock state belongs to another cap table" env2.system_operator
-    (exerciseCmd tearing CapTable_Purge with targets = [PurgeState state1])
-  expectSubmitFailure "a purged epoch belongs to another cap table" env2.system_operator
-    (exerciseCmd tearing CapTable_Purge with targets = [PurgeEpoch epoch1])
+  expectSubmitFailure "a purged stock lot belongs to another cap table" env2.system_operator
+    (exerciseCmd tearing CapTable_Purge with targets = [PurgeLot lot1])
+  expectSubmitFailure "a purged stock class's splits belongs to another cap table" env2.system_operator
+    (exerciseCmd tearing CapTable_Purge with targets = [PurgeClassSplits splits1])
   expectSubmitFailure "a purged shard belongs to another cap table" env2.system_operator
     (exerciseCmd tearing CapTable_Purge with targets = [PurgeShard shard1])
   -- Exactly 500 is one purge.
@@ -139,20 +137,22 @@ test_lifecycle_purge_limits_and_context = do
   recordsOf env2 >>= (=== 0) . length
   -- The first book is untouched and still writes.
   length <$> shardsOf env1 >>= (=== 256)
-  _ <- applyRecords env1 [OcfRecordDataStakeholder (stakeholderData "SH-STILL")]
+  _ <- writeRecords env1 [OcfRecordDataStakeholder (stakeholderData "SH-STILL")]
   hasRecord env1 "SH-STILL" >>= (=== True)
 
 -- v34 testArchiveCapTableEmpty archived a fresh cap table, and testArchiveCapTableFailsWithEntities
 -- refused to archive one that still held records. v36's anchor indexes nothing, so CapTable_Close
--- cannot tell whether the purge is complete: the system operator purges first, and contracts left
--- behind stay active under the closed anchor, which refuses every write and every further purge.
+-- cannot tell whether the purge is complete: contracts left behind stay active under the closed
+-- anchor, which refuses every write but lets the system operator purge them.
 test_lifecycle_close_after_partial_purge : Script ()
 test_lifecycle_close_after_partial_purge = do
   env <- standardBook
+  _ <- writeRecords env [OcfRecordDataWarrantIssuance (warrantIssuance "W-1" "SH-A")]
   tearing <- submit env.transfer_agent do exerciseCmd env.cap_table CapTable_BeginTeardown
-  states <- map (PurgeState . fst) <$> statesOf env
-  submit env.system_operator do exerciseCmd tearing CapTable_Purge with targets = states
-  statesOf env >>= (=== 0) . length
+  lots <- map (PurgeLot . fst) <$> lotsOf env
+  submit env.system_operator do exerciseCmd tearing CapTable_Purge with targets = lots
+  lotsOf env >>= (=== 0) . length
+  nonStockOf env >>= (=== 1) . length
   closed <- submit env.system_operator do exerciseCmd tearing CapTable_Close
   -- The old anchors are gone; the tombstone remains.
   queryContractId env.transfer_agent env.cap_table >>= assertMsg "the active anchor is archived" . isNone
@@ -160,12 +160,46 @@ test_lifecycle_close_after_partial_purge = do
   Some tomb <- queryContractId env.transfer_agent closed
   tomb.status === CapTableStatusClosed
   -- What was not purged is still there.
-  recordsOf env >>= (=== 6) . length
+  recordsOf env >>= (=== 7) . length
   length <$> shardsOf env >>= (=== 256)
-  records <- map (PurgeRecord . fst) <$> recordsOf env
-  expectSubmitFailure "not CapTableStatusTearingDown" env.system_operator
-    (exerciseCmd closed CapTable_Purge with targets = records)
   inputs <- allInputs env
   expectSubmitFailure "not CapTableStatusActive" env.transfer_agent
-    (exerciseCmd closed CapTable_Update with batch_id = None; inputs; operations = [UpdateCreate (stakeholderOp "SH-X")])
+    (exerciseCmd closed CapTable_Update with batch_id = None; inputs; operations = [(stakeholderOp "SH-X")])
   expectSubmitFailure "not CapTableStatusTearingDown" env.system_operator (exerciseCmd closed CapTable_Close)
+  -- The system operator alone still archives it, and only this book's contracts.
+  records <- map (PurgeRecord . fst) <$> recordsOf env
+  nonStock <- map (PurgeNonStock . fst) <$> nonStockOf env
+  classSplits <- map (PurgeClassSplits . fst) <$> classSplitsOf env
+  shards <- map (PurgeShard . fst) <$> shardsOf env
+  mapA_ (\p -> submitMustFail p do exerciseCmd closed CapTable_Purge with targets = records)
+    [env.issuer, env.transfer_agent, env.outsider]
+  other <- secondCapTable env
+  (foreign, _) <- head <$> shardsOf other
+  expectSubmitFailure "a purged shard belongs to another cap table" env.system_operator
+    (exerciseCmd closed CapTable_Purge with targets = [PurgeShard foreign])
+  submit env.system_operator do exerciseCmd closed CapTable_Purge with targets = records <> nonStock <> classSplits <> shards
+  recordsOf env >>= (=== 0) . length
+  nonStockOf env >>= (=== 0) . length
+  classSplitsOf env >>= (=== 0) . length
+  shardsOf env >>= (=== 0) . length
+
+-- Only the system operator removes an anchor, and only a closed one. The book then has no contract
+-- left, and nothing can be exercised on it.
+test_lifecycle_remove_closed_anchor : Script ()
+test_lifecycle_remove_closed_anchor = do
+  env <- setupEnv
+  expectSubmitFailure "not CapTableStatusClosed" env.system_operator (exerciseCmd env.cap_table CapTable_Remove)
+  tearing <- submit env.transfer_agent do exerciseCmd env.cap_table CapTable_BeginTeardown
+  expectSubmitFailure "not CapTableStatusClosed" env.system_operator (exerciseCmd tearing CapTable_Remove)
+  records <- map (PurgeRecord . fst) <$> recordsOf env
+  shards <- map (PurgeShard . fst) <$> shardsOf env
+  submit env.system_operator do exerciseCmd tearing CapTable_Purge with targets = records <> shards
+  closed <- submit env.system_operator do exerciseCmd tearing CapTable_Close
+  mapA_ (\p -> submitMustFail p do exerciseCmd closed CapTable_Remove)
+    [env.issuer, env.transfer_agent, env.outsider]
+  submit env.system_operator do exerciseCmd closed CapTable_Remove
+  views <- queryInterface @RegisterContract env.transfer_agent
+  length [() | (_, Some v) <- views, v.cap_table_id == env.ctx.cap_table_id] === 0
+  recordsOf env >>= (=== 0) . length
+  submitMustFail env.transfer_agent do exerciseCmd closed CapTable_BeginTeardown
+  submitMustFail env.system_operator do exerciseCmd closed CapTable_Remove

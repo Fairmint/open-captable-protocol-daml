@@ -3,10 +3,11 @@ module OpenCapTable.TestStockTransfer where
 
 import DA.Assert ((===))
 import qualified DA.Date as D
+import DA.Optional (optionalToList)
 import Daml.Script
 
-import Fairmint.OpenCapTable.Apply hiding (applyOperation)
 import Fairmint.OpenCapTable.OcfRecords
+import Fairmint.OpenCapTable.Update (UpdateOperation(..))
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..), validateStockTransferOcfData)
 import OpenCapTable.Harness
@@ -18,7 +19,7 @@ issued = D.date 2023 D.Jan 1
 transferBook : Text -> Decimal -> Script Env
 transferBook sec q = do
   env <- standardBook
-  _ <- applyRecords env
+  _ <- writeRecords env
     [ OcfRecordDataStakeholder (stakeholderData "SH-C")
     , OcfRecordDataStockIssuance ((issuance sec "SH-A" "CLS-A" q issued) with
         id = "TX_STOCK_ISS_1"; custom_id = "CS-1"; share_price = usd 0.0001; cost_basis = Some (usd 0.0))
@@ -33,8 +34,8 @@ mkTransfer id sec d q resulting balance = StockTransferOcfData with
 to : Text -> Text -> Text -> Date -> Decimal -> StockIssuanceOcfData
 to id sec sh d q = (issuance sec sh "CLS-A" q d) with id
 
-transferOp : StockTransferOcfData -> [StockIssuanceOcfData] -> Optional StockIssuanceOcfData -> ApplyOperation
-transferOp t rs b = ApplyStockTransfer with transfer = t; resulting = rs; balance = b
+transferOp : StockTransferOcfData -> [StockIssuanceOcfData] -> Optional StockIssuanceOcfData -> UpdateOperation
+transferOp t rs b = UpdateCreate with record = OcfRecordDataStockTransfer t; outputs = rs <> optionalToList b
 
 -- Based on production: 400,000 shares transferred in full, split between two recipients.
 test_stock_transfer_split_between_recipients : Script ()
@@ -44,15 +45,15 @@ test_stock_transfer_split_between_recipients = do
       t = mkTransfer "TX_STOCK_TRANSFER_1" "SSEC-ORIGINAL-001" d 400000.0 ["SSEC-NEW-001", "SSEC-NEW-002"] None
       ra = to "TX_STOCK_TRANSFER_1_RESULT_A" "SSEC-NEW-001" "SH-B" d 200000.0
       rb = to "TX_STOCK_TRANSFER_1_RESULT_B" "SSEC-NEW-002" "SH-C" d 200000.0
-  _ <- applyOps env [transferOp t [ra, rb] None]
+  _ <- updateOps env [transferOp t [ra, rb] None]
   expectRecord env (OcfRecordDataStockTransfer t)
   expectRecord env (OcfRecordDataStockIssuance ra)
   expectRecord env (OcfRecordDataStockIssuance rb)
-  hasState env "SSEC-ORIGINAL-001" >>= (=== False)
-  a <- stateOf env "SSEC-NEW-001"
+  isOpen env "SSEC-ORIGINAL-001" >>= (=== False)
+  a <- lotOf env "SSEC-NEW-001"
   a.quantity === 200000.0
   a.stakeholder_id === "SH-B"
-  b <- stateOf env "SSEC-NEW-002"
+  b <- lotOf env "SSEC-NEW-002"
   b.stakeholder_id === "SH-C"
   b.last_event_date === d
 
@@ -66,11 +67,11 @@ test_stock_transfer_founder_transfer_with_consideration = do
         consideration_text = Some "Transfer of 75 shares at $0.0001 per share for aggregate consideration of $0.01."
       r = to "TX_STOCK_TRANSFER_2_RESULT" "SSEC-TRANSFEREE-001" "SH-B" d 75.0
       b = to "TX_STOCK_TRANSFER_2_BALANCE" "SSEC-FOUNDER-REMAIN" "SH-A" d 925.0
-  _ <- applyOps env [transferOp t [r] (Some b)]
+  _ <- updateOps env [transferOp t [r] (Some b)]
   expectRecord env (OcfRecordDataStockTransfer t)
   expectRecord env (OcfRecordDataStockIssuance b)
-  (.quantity) <$> stateOf env "SSEC-TRANSFEREE-001" >>= (=== 75.0)
-  remain <- stateOf env "SSEC-FOUNDER-REMAIN"
+  (.quantity) <$> lotOf env "SSEC-TRANSFEREE-001" >>= (=== 75.0)
+  remain <- lotOf env "SSEC-FOUNDER-REMAIN"
   remain.quantity === 925.0
   remain.stakeholder_id === "SH-A"
 
@@ -81,10 +82,10 @@ test_stock_transfer_whole = do
       t = (mkTransfer "TX_STOCK_TRANSFER_FULL" "SSEC-FULL-001" d 10000.0 ["SSEC-NEWOWNER-001"] None) with
         consideration_text = Some "Secondary sale at $1.50 per share."
       r = to "TX_STOCK_TRANSFER_FULL_RESULT" "SSEC-NEWOWNER-001" "SH-B" d 10000.0
-  _ <- applyOps env [transferOp t [r] None]
+  _ <- updateOps env [transferOp t [r] None]
   expectRecord env (OcfRecordDataStockTransfer t)
-  hasState env "SSEC-FULL-001" >>= (=== False)
-  (.stakeholder_id) <$> stateOf env "SSEC-NEWOWNER-001" >>= (=== "SH-B")
+  isOpen env "SSEC-FULL-001" >>= (=== False)
+  (.stakeholder_id) <$> lotOf env "SSEC-NEWOWNER-001" >>= (=== "SH-B")
 
 -- OCF's schema lets a transfer name its balance among its results too. It is one lot, the balance,
 -- and the other results alone hold the transfer's quantity.
@@ -93,25 +94,25 @@ test_stock_transfer_names_its_balance_as_a_result = do
   env <- transferBook "SSEC-1" 100.0
   let d = D.date 2025 D.Jan 15
       t = mkTransfer "TR-1" "SSEC-1" d 30.0 ["SSEC-R", "SSEC-B"] (Some "SSEC-R")
-      b = to "ISS-B" "SSEC-B" "SH-B" d 30.0
-      r = to "ISS-R" "SSEC-R" "SH-A" d 70.0
-  applyOpsFails env "must hold exactly its quantity 30.0" [transferOp t [b with quantity = 100.0] (Some r)]
-  applyOpsFails env "must hold exactly its quantity 30.0" [transferOp t [r, b] (Some r)]
-  applyOpsFails env "must hold exactly its quantity 30.0" [transferOp (t with resulting_security_ids = ["SSEC-R"]) [] (Some r)]
+      b = to "ISS-SSEC-B" "SSEC-B" "SH-B" d 30.0
+      r = to "ISS-SSEC-R" "SSEC-R" "SH-A" d 70.0
+  updateOpsFails env "must hold exactly its quantity 30.0" [transferOp t [b with quantity = 100.0] (Some r)]
+  updateOpsFails env "already used" [transferOp t [r, b] (Some r)]
+  updateOpsFails env "must hold exactly its quantity 30.0" [transferOp (t with resulting_security_ids = ["SSEC-R"]) [] (Some r)]
   -- A whole transfer writes no balance, so the name is of a lot it must write.
-  applyOpsFails env "must write the issuance of each resulting security; missing SSEC-R"
+  updateOpsFails env "must write the issuance of each resulting security; missing SSEC-R"
     [transferOp (t with quantity = 100.0) [b with quantity = 100.0] None]
-  _ <- applyOps env [transferOp t [b] (Some r)]
+  _ <- updateOps env [transferOp t [b] (Some r)]
   expectRecord env (OcfRecordDataStockTransfer t)
-  mapA (fmap (.quantity) . stateOf env) ["SSEC-B", "SSEC-R"] >>= (=== [30.0, 70.0])
+  mapA (fmap (.quantity) . lotOf env) ["SSEC-B", "SSEC-R"] >>= (=== [30.0, 70.0])
 
 test_stock_transfer_overdraw_refused : Script ()
 test_stock_transfer_overdraw_refused = do
   env <- transferBook "SSEC-TRANSFER-OVERDRAW" 100.0
   let d = D.date 2025 D.Jan 15
-  applyOpsFails env "event quantity 101.0 exceeds the 100.0 of security SSEC-TRANSFER-OVERDRAW"
+  updateOpsFails env "quantity 101.0 exceeds the 100.0 of security SSEC-TRANSFER-OVERDRAW"
     [transferOp (mkTransfer "TX_STOCK_TRANSFER_OVERDRAW" "SSEC-TRANSFER-OVERDRAW" d 101.0 ["SSEC-TRANSFER-RESULT"] None) [to "R-1" "SSEC-TRANSFER-RESULT" "SH-B" d 101.0] None]
-  (.quantity) <$> stateOf env "SSEC-TRANSFER-OVERDRAW" >>= (=== 100.0)
+  (.quantity) <$> lotOf env "SSEC-TRANSFER-OVERDRAW" >>= (=== 100.0)
 
 -- The resulting and balance issuances are written with the transfer and carry their own
 -- references, checked at the end of the batch.
@@ -121,10 +122,10 @@ test_stock_transfer_outputs_references = do
   let d = D.date 2025 D.Jan 15
       t = mkTransfer "TR-REF" "SSEC-REF" d 100.0 ["SSEC-REF-B"] None
       r = to "ISS-REF-B" "SSEC-REF-B" "SH-NEW" d 100.0
-  applyOpsFails env "Stock issuance stakeholder not found: SH-NEW" [transferOp t [r] None]
+  updateOpsFails env "Stock issuance stakeholder not found: SH-NEW" [transferOp t [r] None]
   -- A stakeholder created later in the same batch satisfies it.
-  _ <- applyOps env [transferOp t [r] None, ApplyRecord (OcfRecordDataStakeholder (stakeholderData "SH-NEW"))]
-  (.stakeholder_id) <$> stateOf env "SSEC-REF-B" >>= (=== "SH-NEW")
+  _ <- updateOps env [transferOp t [r] None, write (OcfRecordDataStakeholder (stakeholderData "SH-NEW"))]
+  (.stakeholder_id) <$> lotOf env "SSEC-REF-B" >>= (=== "SH-NEW")
 
 test_stock_transfer_validator : Script ()
 test_stock_transfer_validator = do
@@ -132,12 +133,12 @@ test_stock_transfer_validator = do
   let d = D.date 2025 D.Jan 15
       t = mkTransfer "TR-V" "SSEC-V" d 100.0 ["SSEC-V-B"] None
       r = to "ISS-V-B" "SSEC-V-B" "SH-B" d 100.0
-  applyOpsFails env "precondition" [transferOp (t with resulting_security_ids = [""]) [r with security_id = ""] None]
-  applyOpsFails env "precondition"
+  updateOpsFails env "precondition" [transferOp (t with resulting_security_ids = [""]) [r with security_id = ""] None]
+  updateOpsFails env "precondition"
     [transferOp (t with quantity = 10.0; balance_security_id = Some "") [r with quantity = 10.0] (Some (to "ISS-V-R" "" "SH-A" d 90.0))]
-  applyOpsFails env "an empty ID cannot be claimed" [transferOp (t with id = "") [r] None]
-  applyOpsFails env "must hold exactly its quantity 100.0" [transferOp (t with resulting_security_ids = []) [] None]
-  hasState env "SSEC-V" >>= (=== True)
+  updateOpsFails env "an empty ID cannot be claimed" [transferOp (t with id = "") [r] None]
+  updateOpsFails env "precondition" [transferOp (t with resulting_security_ids = []) [] None]
+  isOpen env "SSEC-V" >>= (=== True)
   let ok = validateStockTransferOcfData
   expectTrue "the fixture" (ok t)
   expectTrue "a balance and consideration" (ok t with balance_security_id = Some "SSEC-V-R"; consideration_text = Some "Gift")

@@ -1,160 +1,100 @@
--- Steps shared by every event on a stock state: bringing the state to the event's date, resolving the IDs the event writes, and creating output issuances with their states.
+-- Steps shared by everything that happens to a stock lot: bringing it to a date, the checks that date must pass, and ending it.
 module Fairmint.OpenCapTable.Events
-  ( beginEvent
-  , beginUndatedEvent
+  ( liftEither
+  , beginEvent
   , beginAcceleration
-  , beginTerminalEvent
-  , endTerminalEvent
+  , requireNoSplitBetween
   , requireNoHolds
   , requireAfterHoldEvents
+  , endLot
   , assertLedgerDate
   , assertNotAfterLedgerDate
-  , notAfterLedgerDate
-  , resolveObjectId
-  , resolveSecurityId
-  , successor
-  , successorAfter
-  , stateForIssuance
-  , vestingOfIssuance
-  , addOutputIssuance
-  , checkRequirements
-  , checkRequirementIn
-  , liftEither
+  , checkRequirement
   ) where
 
 import DA.Action (unless, when)
 import DA.Date (addDays)
 import DA.Foldable (forA_)
-import DA.List (dedup)
+import DA.Optional (isNone)
 import DA.Time (isLedgerTimeGE, isLedgerTimeLT, time)
 import qualified DA.Text as T
 import Fairmint.OpenCapTable.Book
-import Fairmint.OpenCapTable.Ids
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
 import Fairmint.OpenCapTable.References
-import Fairmint.OpenCapTable.Splits (applySplits, splitsDatedIn)
-import Fairmint.OpenCapTable.State
-import Fairmint.OpenCapTable.Types.Core (Context)
+import Fairmint.OpenCapTable.Splits (applySplits)
+import Fairmint.OpenCapTable.StockClassSplits
+import Fairmint.OpenCapTable.StockLot
 import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..))
-import Fairmint.OpenCapTable.VestingState (clampSchedule)
 
 liftEither : Either Text a -> Update a
 liftEither = either abort pure
 
--- | The security's state, and its class's epoch, for an event on it: the epoch must be in the
--- working set and not frozen. An event that carries no quantity (an acceptance, a retraction, a
--- vesting start or a vesting event) needs no more: its date reads no units, so it leaves the state's last event date
--- and split epoch alone. Otherwise a vesting start in the future, say, would date the lot ahead of
--- the ledger, and no hold on it could be placed, cancelled or drawn until that day came. The caller
--- consumes the state through `replaceState` or `endState`.
-beginUndatedEvent : Book -> Text -> Update (StockSecurity, StockClassEpoch)
-beginUndatedEvent b sec = do
-  s <- requireState sec b
-  e <- requireEpoch s.stock_class_id b
-  when e.frozen (abort ("stock class " <> s.stock_class_id <> " is frozen for a split"))
-  pure (s, e)
-
--- | Brings the security's current state to an event dated `d`, which may not predate the state's
--- last event: every split dated after that event and on or before this one is applied.
-beginEvent : Book -> Text -> Date -> Update (StockSecurity, StockClassEpoch)
+-- | Brings a security's open lot to an event dated `d`, which may not predate the lot's last event:
+-- every split dated after that event and on or before this one is applied. The caller writes the
+-- lot's successor.
+beginEvent : Book -> Text -> Date -> Update StockLot
 beginEvent b sec d = do
-  (s, e) <- beginUndatedEvent b sec
+  s <- requireOpenLot sec b
   when (d < s.last_event_date)
     (abort ("event dated " <> show d <> " precedes the last event on security " <> sec
       <> " (" <> show s.last_event_date <> ")"))
+  bringTo b d s
+
+-- | Brings a lot with tranches to an acceleration dated `d`. OCF orders no transactions on a
+-- security, so it may predate the lot's last event, a split the lot has taken included, which then
+-- scales its quantity: accelerating never lowers the vested shares at any date, so open holds stay
+-- covered. The tranches say which date each share vests on, so the lot keeps its own date unless a
+-- split lies between it and a later acceleration, which must be applied first.
+beginAcceleration : Book -> StockLot -> Date -> Update StockLot
+beginAcceleration b s d = do
+  splits <- requireSplits s.stock_class_id b
+  let crossed = splitsDatedIn s.last_event_date d splits
+  bringTo b (if null crossed then s.last_event_date else d) s
+
+bringTo : Book -> Date -> StockLot -> Update StockLot
+bringTo b d s = do
   requireHoldsInReach s d
-  bringTo d (s, e)
+  splits <- requireSplits s.stock_class_id b
+  liftEither (applySplits splits d s)
 
--- | Brings the security's state to a vesting acceleration dated `d`. OCF orders no transactions on a
--- security, so it may predate the state's last event (a snapshot taken before a late acceleration
--- arrived, say), a split the state has taken included, which then scales its quantity (`applyRecord`):
--- accelerating never lowers the vested shares at any date, so open holds stay covered. On tranches, one
--- written after a later-dated acceleration takes that one's shares first, so the lot vests less than
--- in date order, never more; the SDK restates the vesting (`RestateSetState`) in the same write. How
--- far it dates the state depends on what it changes:
---
--- * A fully vested lot: nothing, so its units do not matter and it is an undated event.
--- * Explicit tranches: the schedule says which date each share vests on, so within the split epoch
---   the state keeps its date, and an acceleration in the future leaves its holds in reach. Only a
---   split between the state's date and the acceleration moves it, to apply that split first.
--- * Vesting terms: the shares count toward the TA's next snapshot, which may not be as of a date
---   before them, so the state moves to the acceleration.
-beginAcceleration : Book -> Text -> Date -> Update (StockSecurity, StockClassEpoch)
-beginAcceleration b sec d = do
-  (s, e) <- beginUndatedEvent b sec
-  case s.vesting of
-    StockVestingNone -> pure (s, e)
-    vesting -> do
-      let sameUnits = splitsOnOrBefore e.splits d == splitsOnOrBefore e.splits s.last_event_date
-          to = if sameUnits && not (isOnTerms vesting) then s.last_event_date else max d s.last_event_date
-      requireHoldsInReach s to
-      bringTo to (s, e)
+-- | An event and what it is compared with state their quantities in the units of their own dates, so
+-- no split of the class may lie between the two.
+requireNoSplitBetween : [RecordedSplit] -> Text -> Date -> Text -> Date -> Update ()
+requireNoSplitBetween splits what d other d' =
+  let between = splitsDatedIn (min d d') (max d d') splits
+  in unless (null between)
+    (abort (what <> " is dated " <> show d <> " and " <> other <> " " <> show d' <> ", with a split of the class between them ("
+      <> T.intercalate ", " (map (.split_id) between) <> "), so their quantities are in different units; correct the dates in the source data"))
 
--- | Brings the security's state to a terminal event dated `d` (a transfer, cancellation,
--- repurchase, conversion, reissuance or consolidation). OCF orders no transactions on a
--- security, so a terminal event may be dated before the state's last event (a cancellation entered
--- after a later acceleration, say) or even before the security's issuance: it ends the state, so no
--- later event reads the state at its date. Its quantity is in the units of its date's split epoch,
--- though, so no split of the class may fall between the event and the state's last event; and it
--- may not predate a hold event on the security (`requireAfterHoldEvents`).
-beginTerminalEvent : Book -> Text -> Date -> Update (StockSecurity, StockClassEpoch)
-beginTerminalEvent b sec d = do
-  (s, e) <- beginUndatedEvent b sec
-  requireSplitEpochOf s e d
-  requireAfterHoldEvents s d
-  bringTo (max d s.last_event_date) (s, e)
-
-bringTo : Date -> (StockSecurity, StockClassEpoch) -> Update (StockSecurity, StockClassEpoch)
-bringTo d (s, e) = do
-  s' <- liftEither (applySplits e.splits d s)
-  pure (s', e)
-
--- An event that carries a quantity and predates the state's last event is in the state's units only
--- if no split of the class lies between them.
-requireSplitEpochOf : StockSecurity -> StockClassEpoch -> Date -> Update ()
-requireSplitEpochOf s e d =
-  when (d < s.last_event_date && splitsOnOrBefore e.splits d /= splitsOnOrBefore e.splits s.last_event_date)
-    (abort ("event dated " <> show d <> " precedes a split of stock class " <> s.stock_class_id
-      <> " that security " <> s.security_id <> " has taken (its last event is " <> show s.last_event_date <> ")"))
-
--- Hold events are dated on the ledger date or before it, and never before the state's last event, so
--- a state dated ahead of the ledger could have its open holds neither drawn nor cancelled. An event
+-- Hold events are dated on the ledger date or before it, and never before the lot's last event, so
+-- a lot dated ahead of the ledger could have its open holds neither drawn nor canceled. An event
 -- that would date it so waits for its date, or for the holds to end.
-requireHoldsInReach : StockSecurity -> Date -> Update ()
+requireHoldsInReach : StockLot -> Date -> Update ()
 requireHoldsInReach s d = when (d > s.last_event_date && not (null s.holds)) do
   reached <- notAfterLedgerDate d
   unless reached
     (abort ("event dated " <> show d <> " is after the ledger date and security " <> s.security_id
-      <> " carries an open hold, which could not be drawn or cancelled before then"))
-
--- | Ends the state a terminal event written through `CapTable_Update` as record `id` consumed. A
--- record with a writer-chosen ID may be deleted later and the state recreated, with the ended state
--- archived where no write can read it, so a state with hold history leaves an end mark
--- (`markHoldHistoryEnd`) of the seq and hold event date the recreated state must take. A derived
--- ID is never restated, so it leaves none.
-endTerminalEvent : Text -> StockSecurity -> Book -> Update Book
-endTerminalEvent id s b = do
-  b' <- case s.hold_events_through of
-    Some d | not (isDerivedForm b.context id) -> markHoldHistoryEnd s.security_id (s.seq + 1) d b
-    _ -> pure b
-  endState s.security_id b'
+      <> " carries an open hold, which could not be drawn or canceled before then"))
 
 -- | A hold is placed only on a security outstanding on its date, and a terminal event closes only
 -- holds dated on or before it, so neither a terminal event nor another hold event predates a hold
 -- placement or cancellation on the security. It may share that date: holds and their cancellations
 -- come first within a day.
-requireAfterHoldEvents : StockSecurity -> Date -> Update ()
+requireAfterHoldEvents : StockLot -> Date -> Update ()
 requireAfterHoldEvents s d =
   forA_ s.hold_events_through \h -> when (d < h)
     (abort ("event dated " <> show d <> " precedes a hold event on security " <> s.security_id
       <> " (dated " <> show h <> ")"))
 
 -- | Terminal events other than a settlement hold's own draw are refused while any hold is open.
-requireNoHolds : StockSecurity -> Update ()
+requireNoHolds : StockLot -> Update ()
 requireNoHolds s =
   unless (null s.holds)
     (abort ("security " <> s.security_id <> " carries an open hold; the TA must cancel or lift it first"))
+
+-- | Ends a lot, which keeps its contract as it was before the event.
+endLot : ObjectKey -> [Text] -> StockLot -> Book -> Update Book
+endLot ended_by wrote s = replaceLot ((successor s) with holds = []; ended = Some LotEnd with ended_by; wrote; accelerated_since = False)
 
 -- | Placements and draws are dated on the ledger date, so no trade is backdated past a split. A
 -- submission that crosses midnight fails and is retried with the new date.
@@ -164,121 +104,24 @@ assertLedgerDate d = do
   lt <- isLedgerTimeLT (time (addDays d 1) 0 0 0)
   unless (ge && lt) (abort (show d <> " is not the ledger date"))
 
--- | Hold cancellations and recreated hold event dates may lie in the past but never after the
--- ledger date: a later date would refuse every terminal and hold event before it, and nothing that
--- carries it can move it back.
+-- | Hold cancellations may lie in the past but never after the ledger date: a later date would refuse
+-- every terminal and hold event before it, and nothing moves it back.
 assertNotAfterLedgerDate : Date -> Update ()
 assertNotAfterLedgerDate d = do
   ge <- notAfterLedgerDate d
   unless ge (abort (show d <> " is after the ledger date"))
 
--- | Whether a date is on or before the ledger date.
 notAfterLedgerDate : Date -> Update Bool
 notAfterLedgerDate d = isLedgerTimeGE (time d 0 0 0)
 
--- | An ID an event on state `s` writes for `role` and `index`: the derived ID needs no claim; any
--- other ID the writer names is claimed (and so may not have the derived form).
-resolveObjectId : StockSecurity -> DerivedRole -> Int -> ObjectKey -> Book -> Update Book
-resolveObjectId s role index given b =
-  if given.object_id == deriveId b.context s.security_id s.seq role index
-    then pure b
-    else claimObjectId given b
-
--- | `resolveObjectId` for the ID of a security the event writes.
-resolveSecurityId : StockSecurity -> DerivedRole -> Int -> Text -> Book -> Update Book
-resolveSecurityId s role index given b =
-  if given == deriveId b.context s.security_id s.seq role index
-    then pure b
-    else claimSecurityId given b
-
--- | The state after a non-terminal event: one more event, the same holds under the same hold IDs,
--- and no delivery record.
-successor : StockSecurity -> StockSecurity
-successor s = s with seq = s.seq + 1; delivery = None
-
--- | The successor after a non-terminal event whose record took the ID `id`, remembering whether
--- that ID was derived from the security.
-successorAfter : Context -> StockSecurity -> Text -> StockSecurity
-successorAfter ctx s id = (successor s) with
-  derived_ids = s.derived_ids || id == deriveId ctx s.security_id s.seq DerivedRoleEvent 0
-
--- | How an issuance's security vests: explicit tranches first (OCF reads `vestings` ahead of
--- `vesting_terms_id`), else its vesting terms, else fully vested. Whenever `vestings` is present it
--- governs, even if every tranche is zero: such a schedule vests nothing on its dates, so the lot
--- stays unvested (tranches covering none of its quantity), never fully vested and never on its
--- terms. OCF allows tranches that the state cannot take: zero or negative ones, or a total that
--- rounding (100 shares over 48 months) or an error puts above the quantity. Draws, holds and
--- accelerations need tranches that never unvest and never exceed the lot, so the state's are derived
--- (`clampSchedule`) and may vest less than the record says, never more than the lot; the record
--- stays as written, and the SDK reports the difference.
-vestingOfIssuance : StockIssuanceOcfData -> StockVesting
-vestingOfIssuance iss
-  | null iss.vestings = optional StockVestingNone StockVestingOnTerms iss.vesting_terms_id
-  | otherwise = StockVestingTranches (clampSchedule iss.quantity iss.vestings)
-
--- | The new state of a security an issuance creates. Its quantity is in the units of the event
--- date `eventDate` (a primary issuance's own date), so it starts at that date's split epoch.
-stateForIssuance : Book -> StockClassEpoch -> Date -> StockIssuanceOcfData -> StockSecurity
-stateForIssuance b e eventDate iss = StockSecurity with
-  context = b.context
-  security_id = iss.security_id
-  issue_date = iss.date
-  last_event_date = eventDate
-  origin_transaction_id = iss.id
-  quantity = iss.quantity
-  seq = 0
-  split_epoch = splitsOnOrBefore e.splits eventDate
-  stakeholder_id = iss.stakeholder_id
-  stock_class_id = iss.stock_class_id
-  vesting = vestingOfIssuance iss
-  holds = []
-  delivery = None
-  snapshot = None
-  accelerated_since_snapshot = None
-  derived_ids = False
-  hold_events_through = None
-  settlement_history = False
-
--- | Writes an output issuance of an event on source state `src` dated `d`: resolves its object and
--- security IDs against the derived ones for the roles, creates the record and the new security's
--- state (its class's epoch must be in the working set and not frozen), and queues the issuance's
--- own references. OCF does not tie the issuance's date to the event's, but no split of its class may
--- fall between the two: its quantity is in the units of its event, which took them from the source,
--- while OCF reads an issuance's quantity in the units of the issuance's own date, so a reader would
--- apply that split to the shares again, or never. Scaling the figure or moving the date here would
--- write what the source data does not say, so the writer corrects the dates. The state's last event
--- is the later of them.
--- Deliberately left to the writer (owner decision): an output issuance may be dated before its
--- event (only a split between the two dates is refused), and later terminal events on it may then
--- be dated from its own date. The register checks only the split epoch, which keeps quantities in
--- the right units; the date itself is the writer's.
-addOutputIssuance : StockSecurity -> Date -> (DerivedRole, DerivedRole, Int) -> StockIssuanceOcfData -> Book -> Update Book
-addOutputIssuance src d (issuanceRole, securityRole, index) iss b0 = do
-  b1 <- resolveObjectId src issuanceRole index (recordKey (OcfRecordDataStockIssuance iss)) b0
-  b2 <- resolveSecurityId src securityRole index iss.security_id b1
-  e <- requireEpoch iss.stock_class_id b2
-  when e.frozen (abort ("stock class " <> iss.stock_class_id <> " is frozen for a split"))
-  unless (splitsOnOrBefore e.splits iss.date == splitsOnOrBefore e.splits d) do
-    let between = map (.split_id) (splitsDatedIn (min d iss.date) (max d iss.date) e.splits)
-    abort ("output issuance " <> iss.id <> " is dated " <> show iss.date <> " and its event " <> show d
-      <> ", with a split of stock class " <> iss.stock_class_id <> " between them (" <> T.intercalate ", " between
-      <> "): OCF reads the issuance's quantity in the units of its own date and the event writes it in the units of the"
-      <> " event's; correct the two dates in the source data so that no split lies between them")
-  (b3, _) <- addRecord (OcfRecordDataStockIssuance iss) b2
-  b4 <- addState (stateForIssuance b3 e (max d iss.date) iss) b3
-  -- A restatement may delete an output issuance under a writer-chosen ID, which the event's split
-  -- unit settlement reads, so the delete must find the event (`markWrittenOutput`).
-  b5 <- if isDerivedForm b4.context iss.id then pure b4 else markWrittenOutput iss.security_id b4
-  pure (addRequirements (requirementsOf (OcfRecordDataStockIssuance iss)) b5)
-
--- | Evaluates every deferred requirement against the final working set.
-checkRequirements : Book -> Update ()
-checkRequirements b = forA_ (dedup (reverse b.requirements)) (checkRequirementIn b)
-
--- | Evaluates one requirement against a working set now.
-checkRequirementIn : Book -> Requirement -> Update ()
-checkRequirementIn b = liftEither . checkRequirement Lookups with
-  record = (`lookupRecordData` b)
-  security = (`lookupSecurity` b)
-  consumed = \sec -> not (null (consumersOf sec b))
-  split_window = \cls -> (.split_window) <$> lookupEpoch cls b
+-- | Checks one reference against the working set.
+checkRequirement : Book -> Requirement -> Update ()
+checkRequirement b r = case r of
+  RequireObject with label; object ->
+    when (isNone (lookupRecordData object b)) (abort (label <> " not found: " <> object.object_id))
+  RequireTrigger with label; security_id; trigger_id -> do
+    let has triggers = unless (trigger_id `elem` triggers) (abort (label <> " trigger not found: " <> trigger_id))
+    case lookupSecurity security_id b of
+      Some (OcfRecordDataWarrantIssuance w) -> has (map (.trigger_id) w.exercise_triggers)
+      Some (OcfRecordDataConvertibleIssuance c) -> has (map (.trigger_id) c.conversion_triggers)
+      _ -> abort (label <> " needs the issuance of security " <> security_id <> " in this write")

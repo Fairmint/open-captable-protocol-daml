@@ -1,0 +1,744 @@
+-- Corrections through CapTable_Update: edits and deletes of records, and the stock lots they reopen, change or remove.
+module OpenCapTable.TestCorrections where
+
+import DA.Assert ((===))
+import DA.Action ((>=>))
+import DA.Foldable (forA_)
+import qualified DA.Date as D
+import DA.Optional (isNone, optionalToList)
+import Daml.Script
+
+import Fairmint.OpenCapTable.Book (BookInputs(..))
+import Fairmint.OpenCapTable.Holds hiding (placeHolds, cancelHolds, settle)
+import Fairmint.OpenCapTable.Ids (DerivedRole(..))
+import Fairmint.OpenCapTable.OcfRecords
+import Fairmint.OpenCapTable.StockLot
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
+import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
+import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
+import Fairmint.OpenCapTable.Update (UpdateOperation(..))
+import Fairmint.OpenCapTable.OCF.Stakeholder (OcfName(..))
+import Fairmint.OpenCapTable.OCF.StockAcceptance (StockAcceptanceOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockCancellation (StockCancellationOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockConsolidation (StockConsolidationOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockConversion (StockConversionOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockReissuance (StockReissuanceOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockRetraction (StockRetractionOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..))
+import Fairmint.OpenCapTable.References (stockIssuanceKey)
+import OpenCapTable.EquityFixtures (acceleration, accelerationRecord)
+import OpenCapTable.Harness
+import OpenCapTable.StockHelpers (eventDate, recordSplit, warrantIssuance)
+
+-- =============================================================================
+-- HELPERS
+-- =============================================================================
+
+-- A transfer of `q` shares to SH-B, with the balance kept by SH-A for a partial one.
+moved : Text -> Text -> Decimal -> Text -> Optional (Text, Decimal) -> Date -> UpdateOperation
+moved id source q to rest date = UpdateCreate with
+  record = OcfRecordDataStockTransfer StockTransferOcfData with
+    id; date; security_id = source; quantity = q; resulting_security_ids = [to]
+    balance_security_id = fst <$> rest; comments = []; consideration_text = None
+  outputs = [issuance to "SH-B" "CLS-A" q date]
+    <> optionalToList (fmap (\(sec, left) -> issuance sec "SH-A" "CLS-A" left date) rest)
+
+cancellationOf : Text -> Text -> Decimal -> StockCancellationOcfData
+cancellationOf id sec quantity = StockCancellationOcfData with
+  id; date = eventDate; quantity; reason_text = "x"; security_id = sec; balance_security_id = None; comments = []
+
+cancelled : Text -> Text -> Decimal -> UpdateOperation
+cancelled id sec quantity = write (OcfRecordDataStockCancellation (cancellationOf id sec quantity))
+
+retractionOf : Text -> Text -> StockRetractionOcfData
+retractionOf id sec = StockRetractionOcfData with id; date = eventDate; reason_text = "x"; security_id = sec; comments = []
+
+conversionInto : Text -> Text -> Decimal -> [Text] -> [StockIssuanceOcfData] -> UpdateOperation
+conversionInto id sec quantity_converted names outputs = UpdateCreate with
+  record = OcfRecordDataStockConversion StockConversionOcfData with
+    id; date = eventDate; quantity_converted; security_id = sec; comments = []
+    resulting_security_ids = names; balance_security_id = None
+  outputs
+
+-- Deletes a stock issuance and so its lot.
+gone : Text -> UpdateOperation
+gone sec = UpdateDelete (stockIssuanceKey ("ISS-" <> sec))
+
+undoTransfer : Text -> UpdateOperation
+undoTransfer = UpdateDelete . ObjectKey OcfObjectTypeTxStockTransfer
+
+editLot : StockIssuanceOcfData -> UpdateOperation
+editLot = UpdateEdit . OcfRecordDataStockIssuance
+
+-- The outstanding shares.
+total : Env -> Script Decimal
+total env = sum . map (\(_, s) -> s.quantity) . filter (\(_, s) -> isNone s.ended) <$> lotsOf env
+
+withoutRecord : OcfRecordCid -> BookInputs -> BookInputs
+withoutRecord cid inputs = inputs with records = filter (/= cid) inputs.records
+
+withoutLot : ContractId StockLot -> BookInputs -> BookInputs
+withoutLot cid inputs = inputs with lots = filter (/= cid) inputs.lots
+
+-- =============================================================================
+-- RECORDS
+-- =============================================================================
+
+test_corrections_edit_record : Script ()
+test_corrections_edit_record = do
+  env <- standardBook
+  let edited = (stakeholderData "SH-B") with name = OcfName with legal_name = "Renamed"; first_name = None; last_name = None
+  _ <- updateOps env [UpdateEdit (OcfRecordDataStakeholder edited)]
+  cid <- stakeholderCidOf env "SH-B"
+  Some sh <- queryContractId env.transfer_agent cid
+  sh.ocf_data === edited
+
+test_corrections_edit_rules : Script ()
+test_corrections_edit_rules = do
+  env <- standardBook
+  updateOpsFails env "at least one operation" []
+  updateOpsFails env "changes nothing" [UpdateEdit (OcfRecordDataStakeholder (stakeholderData "SH-B"))]
+  updateOpsFails env "STAKEHOLDER record SH-NONE is not in this write" [UpdateEdit (OcfRecordDataStakeholder (stakeholderData "SH-NONE"))]
+  -- An ID names a record within its type, so another type's edit finds none.
+  updateOpsFails env "STOCK_CLASS record SH-B is not in this write" [UpdateEdit (OcfRecordDataStockClass (stockClass "SH-B"))]
+  let e1 = (stakeholderData "SH-B") with issuer_assigned_id = Some "1"
+      e2 = (stakeholderData "SH-B") with issuer_assigned_id = Some "2"
+  updateOpsFails env "corrected twice in this write" [UpdateEdit (OcfRecordDataStakeholder e1), UpdateEdit (OcfRecordDataStakeholder e2)]
+  -- A record written in a write already carries its final data.
+  updateOpsFails env "is written in this write"
+    [write (OcfRecordDataStakeholder (stakeholderData "SH-C")), UpdateDelete (ObjectKey OcfObjectTypeStakeholder "SH-C")]
+  -- A stock issuance keeps its security ID.
+  updateOpsFails env "an edit cannot change the security ID"
+    [editLot ((issuance "S-A1" "SH-A" "CLS-A" 600.0 d2024) with security_id = "S-OTHER")]
+
+-- The IDs of a deleted record can be written again in the same write, so any field can be corrected.
+test_corrections_record_replaced_in_one_write : Script ()
+test_corrections_record_replaced_in_one_write = do
+  env <- standardBook
+  _ <- updateOps env
+    [gone "S-A1", write (OcfRecordDataStockIssuance ((issuance "S-OTHER" "SH-B" "CLS-A" 5.0 d2024) with id = "ISS-S-A1"))]
+  hasLot env "S-A1" >>= (=== False)
+  total env >>= (=== 405.0)
+
+test_corrections_issuer_edited_never_deleted : Script ()
+test_corrections_issuer_edited_never_deleted = do
+  env <- standardBook
+  _ <- updateOps env [UpdateEdit (OcfRecordDataIssuer issuerData with dba = Some "Trade name")]
+  updateOpsFails env "never deleted" [UpdateDelete (ObjectKey OcfObjectTypeIssuer issuerId)]
+
+-- One update deletes as many records as it names, rewriting every shard the releases touch.
+test_corrections_deletes_not_capped_per_update : Script ()
+test_corrections_deletes_not_capped_per_update = do
+  env <- setupEnv
+  let ids = map (\i -> "SH-" <> show i) [1 .. 300]
+  _ <- writeRecords env (map (OcfRecordDataStakeholder . stakeholderData) ids)
+  _ <- updateOps env (map (UpdateDelete . ObjectKey OcfObjectTypeStakeholder) (take 250 ids))
+  hasRecord env "SH-250" >>= (=== False)
+  hasRecord env "SH-251" >>= (=== True)
+
+test_corrections_class_deleted_with_its_splits_contract : Script ()
+test_corrections_class_deleted_with_its_splits_contract = do
+  env <- setupEnv
+  _ <- writeRecords env [OcfRecordDataStockClass (stockClass "CLS-X")]
+  _ <- updateOps env [UpdateDelete (ObjectKey OcfObjectTypeStockClass "CLS-X")]
+  length <$> classSplitsOf env >>= (=== 0)
+  _ <- writeRecords env [OcfRecordDataStockClass (stockClass "CLS-X")]
+  length <$> classSplitsOf env >>= (=== 1)
+
+-- A class is deleted with the lots of it, before them or after, open or ended.
+test_corrections_class_deleted_with_its_lots : Script ()
+test_corrections_class_deleted_with_its_lots = forA_ [True, False] \classFirst -> do
+  env <- standardBook
+  _ <- writeRecords env
+    [ OcfRecordDataStockClass (stockClass "CLS-X")
+    , OcfRecordDataStockIssuance (issuance "S-X1" "SH-A" "CLS-X" 100.0 d2024)
+    , OcfRecordDataStockIssuance (issuance "S-X2" "SH-A" "CLS-X" 100.0 d2024)
+    , OcfRecordDataStockRetraction (retractionOf "RET-1" "S-X2") ]
+  let class_ = UpdateDelete (ObjectKey OcfObjectTypeStockClass "CLS-X")
+      lots = [gone "S-X1", UpdateDelete (ObjectKey OcfObjectTypeTxStockRetraction "RET-1"), gone "S-X2"]
+  _ <- updateOps env (if classFirst then class_ :: lots else lots <> [class_])
+  forA_ ["S-X1", "S-X2"] (hasLot env >=> (=== False))
+  hasRecord env "CLS-X" >>= (=== False)
+
+-- =============================================================================
+-- RECORDS THE REGISTER CHOSE THE IDS OF
+-- =============================================================================
+
+-- A record under a derived ID, of any type, is only ever written by the holds and settlement choices,
+-- and nothing deletes it. So no write can use such an ID first, or free one for a second use: one ID
+-- never names two records.
+test_corrections_derived_ids_are_never_claimed_or_freed : Script ()
+test_corrections_derived_ids_are_never_claimed_or_freed = do
+  env <- standardBook
+  let day = D.date 2025 D.Jun 2
+      next = derived env "S-A1" 0
+      refused = "has this cap table's derived form and cannot be claimed"
+  forA_ [DerivedRoleTransfer, DerivedRoleHold, DerivedRoleResultingIssuance] \role ->
+    writeRecordsFails env refused
+      [OcfRecordDataStockAcceptance StockAcceptanceOcfData with id = next role; date = eventDate; security_id = "S-A1"; comments = []]
+  updateOpsFails env refused [write (OcfRecordDataStockRetraction (retractionOf (next DerivedRoleTransfer) "S-A1"))]
+  updateOpsFails env refused
+    [moved "TR-1" "S-A1" 600.0 (next DerivedRoleResultingSecurity) None eventDate]
+  writeRecordsFails env refused [OcfRecordDataWarrantIssuance (warrantIssuance (next DerivedRoleBalanceSecurity) "SH-A")]
+  onDate day
+  lot <- settlementLot env "S-A1" 100.0
+  [h] <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" day [lot]
+  draw <- drawLot env "S-A1" 40.0 2.0 []
+  buyer <- stakeholderCidOf env "SH-B"
+  settled <- settle env "T-1" day (SettleBuyerExisting buyer) [SettleDraw draw]
+  let [SettleDrawResult with transfer_id; buyer_issuance_id; buyer_security_id; balance_issuance_id = Some balanceIssuance] = settled.lots
+  updateOpsFails env "hold records are never corrected" [UpdateDelete (ObjectKey OcfObjectTypeTxStockHold h.hold_id)]
+  updateOpsFails env "was written by a settlement and is never corrected" [undoTransfer transfer_id]
+  forA_ [buyer_issuance_id, balanceIssuance] \iss ->
+    updateOpsFails env "was written by a settlement and is never corrected" [UpdateDelete (stockIssuanceKey iss)]
+  -- Nor does the lot they came from go, and its `seq` never starts again.
+  updateOpsFails env "security S-A1 was ended by TX_STOCK_TRANSFER" [gone "S-A1"]
+  -- What follows on the buyer's lot is corrected as on any other.
+  let later = OcfRecordDataStockRetraction ((retractionOf "RET-1" buyer_security_id) with date = day)
+  _ <- writeRecords env [later]
+  _ <- updateOps env [UpdateDelete (ObjectKey OcfObjectTypeTxStockRetraction "RET-1")]
+  isOpen env buyer_security_id >>= (=== True)
+
+-- =============================================================================
+-- A LOT FOLLOWS ITS ISSUANCE
+-- =============================================================================
+
+-- An edit of a stock issuance brings its lot along, so the two never disagree. It needs the lot.
+test_corrections_lot_follows_its_issuance : Script ()
+test_corrections_lot_follows_its_issuance = do
+  env <- standardBook
+  _ <- writeRecords env [OcfRecordDataStockClass (stockClass "CLS-B")]
+  before <- lotOf env "S-A1"
+  lotCid <- lotCidOf env "S-A1"
+  inputs <- allInputs env
+  let tranches = [(OcfVesting with amount = 350.0; date = d2024), (OcfVesting with amount = 350.0; date = D.date 2030 D.Jan 1)]
+      edited = (issuance "S-A1" "SH-B" "CLS-B" 700.0 (D.date 2024 D.Feb 1)) with vestings = tranches
+  updateWithFails env (withoutLot lotCid inputs) "no lot of security S-A1 in this write" [editLot edited]
+  _ <- updateOps env [editLot edited]
+  s <- lotOf env "S-A1"
+  s === before with
+    stakeholder_id = "SH-B"
+    stock_class_id = "CLS-B"
+    quantity = 700.0
+    vesting = LotVestingTranches tranches
+    last_event_date = D.date 2024 D.Feb 1
+    seq = before.seq + 1
+  -- What the lot does not hold is edited without it.
+  lotCid2 <- lotCidOf env "S-A1"
+  inputs2 <- allInputs env
+  _ <- updateWith env (withoutLot lotCid2 inputs2) [editLot (edited with comments = ["note"])]
+  pure ()
+
+-- The register can never hold a lot dated before its issuance, whichever of the two a correction
+-- names: a split recorded between the two dates would scale shares the issuance already states in new
+-- units.
+test_corrections_lot_never_dated_before_its_issuance : Script ()
+test_corrections_lot_never_dated_before_its_issuance = do
+  env <- standardBook
+  let march = D.date 2024 D.Mar 1
+      edit d = editLot (issuance "S-A1" "SH-A" "CLS-A" 600.0 d)
+  _ <- updateOps env [edit march]
+  s <- lotOf env "S-A1"
+  s.last_event_date === march
+  updateOpsFails env "last event date is before its issuance's, 2024-03-01"
+    [UpdateCorrectLot (correctionOf s) with last_event_date = D.addDays march (-1)]
+  -- With both in one write, the lot is checked against the issuance as the write leaves it so far.
+  updateOpsFails env "last event date is before its issuance's, 2024-04-01"
+    [edit (D.date 2024 D.Apr 1), UpdateCorrectLot (correctionOf s)]
+  _ <- updateOps env [(UpdateCorrectLot (correctionOf s) with last_event_date = D.date 2024 D.May 1), edit (D.date 2024 D.Apr 1)]
+  (.last_event_date) <$> lotOf env "S-A1" >>= (=== D.date 2024 D.May 1)
+  -- An issuance moved past its lot's last event takes the lot along.
+  _ <- updateOps env [edit (D.date 2024 D.Jul 1)]
+  (.last_event_date) <$> lotOf env "S-A1" >>= (=== D.date 2024 D.Jul 1)
+
+-- An issuance's quantity is in the units of its date, so moving it across a split restates its lot.
+test_corrections_issuance_moved_across_a_split : Script ()
+test_corrections_issuance_moved_across_a_split = do
+  env <- standardBook
+  let edit d = editLot (issuance "S-A1" "SH-A" "CLS-A" 600.0 d)
+      splitDay = D.date 2024 D.Feb 10
+  recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 splitDay
+  moveLot env "S-A2" (D.date 2024 D.Mar 1)
+  dateLot env "S-A1" (D.date 2024 D.Mar 1)
+  (.quantity) <$> lotOf env "S-A1" >>= (=== 1200.0)
+  _ <- updateOps env [edit (D.date 2024 D.Feb 20)]
+  s <- lotOf env "S-A1"
+  (s.quantity, map (.split_id) s.splits_applied) === (600.0, ["SPLIT-1"])
+  _ <- updateOps env [edit d2024]
+  (.quantity) <$> lotOf env "S-A1" >>= (=== 1200.0)
+
+-- An ended lot's issuance is corrected like any other, as far as the event that ended it still holds.
+test_corrections_issuance_of_an_ended_lot : Script ()
+test_corrections_issuance_of_an_ended_lot = do
+  env <- standardBook
+  let edited = issuance "S-A2" "SH-B" "CLS-A" 300.0 d2024
+  _ <- writeRecords env [OcfRecordDataStockRetraction (retractionOf "RET-1" "S-A2")]
+  _ <- updateOps env [editLot edited]
+  s <- lotOf env "S-A2"
+  (s.quantity, s.stakeholder_id, isNone s.ended) === (300.0, "SH-B", False)
+  -- The event states 600 of S-A1's shares.
+  _ <- updateOps env [cancelled "CX-1" "S-A1" 600.0]
+  let halved = editLot (issuance "S-A1" "SH-A" "CLS-A" 500.0 d2024)
+  updateOpsFails env "exceeds the 500.0 of security S-A1" [halved]
+  updateOpsFails env "leaves 100.0 of security S-A1 and needs a balance issuance"
+    [editLot (issuance "S-A1" "SH-A" "CLS-A" 700.0 d2024)]
+  consumer <- recordCidOf env "CX-1"
+  inputs <- allInputs env
+  updateWithFails env (withoutRecord consumer inputs) "TX_STOCK_CANCELLATION record CX-1 is not in this write" [halved]
+  _ <- updateOps env [halved, UpdateEdit (OcfRecordDataStockCancellation ((cancellationOf "CX-1" "S-A1" 500.0) with comments = ["fixed"]))]
+  pure ()
+
+test_corrections_lot_on_hold_keeps_its_key_fields : Script ()
+test_corrections_lot_on_hold_keeps_its_key_fields = do
+  env <- standardBook
+  let day = D.date 2025 D.Jun 2
+      edit iss = editLot iss
+      base = issuance "S-A1" "SH-A" "CLS-A" 600.0 d2024
+  onDate day
+  lot <- settlementLot env "S-A1" 100.0
+  _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" day [lot]
+  s <- lotOf env "S-A1"
+  updateOpsFails env "carries an open hold, so its issuance keeps its stakeholder and class" [edit (base with stakeholder_id = "SH-B")]
+  updateOpsFails env "'s quantity may not decrease" [edit (base with quantity = 500.0)]
+  updateOpsFails env "'s date may not move later" [edit (base with date = D.addDays d2024 1)]
+  updateOpsFails env "so its last event stays on 2025-06-02" [UpdateCorrectLot (correctionOf s) with last_event_date = D.addDays day (-1)]
+  updateOpsFails env "has hold history, so its stock issuance ISS-S-A1 is never deleted" [gone "S-A1"]
+  _ <- updateOps env [edit (base with quantity = 700.0)]
+  s1 <- lotOf env "S-A1"
+  (s1.quantity, s1.holds) === (700.0, s.holds)
+  -- A correction that leaves the hold above the vested shares voids it.
+  let vestingLater = [(OcfVesting with amount = 50.0; date = d2024), (OcfVesting with amount = 650.0; date = D.date 2030 D.Jan 1)]
+  _ <- updateOps env [edit (base with quantity = 700.0; vestings = vestingLater)]
+  s2 <- lotOf env "S-A1"
+  map (.void) s2.holds === [True]
+  draw <- drawLot env "S-A1" 10.0 2.0 []
+  buyer <- stakeholderCidOf env "SH-B"
+  settleFails env "is void" "T-1" day (SettleBuyerExisting buyer) [SettleDraw draw]
+
+-- =============================================================================
+-- SPLITS
+-- =============================================================================
+
+-- A split is corrected and deleted like any record. A lot dated on or after it is stale until the TA
+-- corrects it; one dated before it never took it.
+test_corrections_split_edited_and_deleted : Script ()
+test_corrections_split_edited_and_deleted = do
+  env <- standardBook
+  let day = D.date 2025 D.Jan 10
+      wrong = split "SPLIT-1" "CLS-A" 3.0 1.0 day
+      right = split "SPLIT-1" "CLS-A" 2.0 1.0 day
+      cancelAt q = UpdateCreate with
+        record = OcfRecordDataStockCancellation ((cancellationOf "CX-1" "S-A1" q) with date = D.date 2025 D.Mar 1)
+        outputs = []
+  _ <- writeRecords env [OcfRecordDataStockClassSplit wrong]
+  dateLot env "S-A1" (D.date 2025 D.Feb 1)
+  (.quantity) <$> lotOf env "S-A1" >>= (=== 1800.0)
+  _ <- updateOps env [UpdateEdit (OcfRecordDataStockClassSplit right)]
+  (_, c) <- splitsOf env "CLS-A"
+  map (.ratio) c.splits === [right.split_ratio]
+  updateOpsFails env "security S-A1 is stale" [cancelAt 1800.0]
+  stale <- lotOf env "S-A1"
+  _ <- updateOps env [UpdateCorrectLot (correctionOf stale)]
+  (.quantity) <$> lotOf env "S-A1" >>= (=== 1200.0)
+  _ <- updateOps env [cancelAt 1200.0]
+  -- An event that read the lot's quantity under the split keeps checking it.
+  _ <- updateOps env [UpdateDelete (ObjectKey OcfObjectTypeTxStockCancellation "CX-1")]
+  _ <- updateOps env [UpdateDelete (ObjectKey OcfObjectTypeTxStockClassSplit "SPLIT-1"), UpdateCorrectLot (correctionOf stale)]
+  (.quantity) <$> lotOf env "S-A1" >>= (=== 600.0)
+  (_, none) <- splitsOf env "CLS-A"
+  none.splits === []
+  _ <- updateOps env [cancelAt 600.0]
+  -- A lot the split never reached needs no correction.
+  _ <- updateOps env [cancelled "CX-2" "S-A2" 400.0]
+  total env >>= (=== 0.0)
+
+test_corrections_split_rules : Script ()
+test_corrections_split_rules = do
+  env <- standardBook
+  _ <- writeRecords env [OcfRecordDataStockClass (stockClass "CLS-B")]
+  let sp = split "SPLIT-1" "CLS-A" 2.0 1.0 (D.date 2025 D.Jan 10)
+  _ <- writeRecords env [OcfRecordDataStockClassSplit sp]
+  updateOpsFails env "an edit cannot change the class" [UpdateEdit (OcfRecordDataStockClassSplit sp with stock_class_id = "CLS-B")]
+  updateOpsFails env "has recorded splits; delete them first" [UpdateDelete (ObjectKey OcfObjectTypeStockClass "CLS-A")]
+  -- An edit that changes no number leaves the class's splits contract alone.
+  before <- fst <$> splitsOf env "CLS-A"
+  _ <- updateOps env [UpdateEdit (OcfRecordDataStockClassSplit sp with comments = ["note"])]
+  fst <$> splitsOf env "CLS-A" >>= (=== before)
+
+-- A correction restates a lot on any date from its issuance on, in that date's units: a cancellation
+-- that arrives late, dated before a split its lot has taken, is written after the lot is dated back.
+test_corrections_late_cancellation_dated_before_a_split : Script ()
+test_corrections_late_cancellation_dated_before_a_split = do
+  env <- standardBook
+  let june = D.date 2025 D.Jun 10
+      april = D.date 2025 D.Apr 20
+  recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 (D.date 2025 D.May 1)
+  dateLot env "S-A2" june
+  s <- lotOf env "S-A2"
+  s.quantity === 800.0
+  let late = UpdateCreate with
+        record = OcfRecordDataStockCancellation ((cancellationOf "CX-1" "S-A2" 40.0) with date = april; balance_security_id = Some "S-B")
+        outputs = [issuance "S-B" "SH-A" "CLS-A" 360.0 april]
+  updateOpsFails env "with a split of the class between them (SPLIT-1)" [late]
+  _ <- updateOps env [(UpdateCorrectLot (correctionOf s) with last_event_date = april), late]
+  dateLot env "S-B" june
+  (.quantity) <$> lotOf env "S-B" >>= (=== 720.0)
+
+-- A lot's quantity, holder and class are always its issuance's, so a correction states neither, and
+-- its vesting only of the kind the issuance gives.
+test_corrections_lot_vesting_keeps_its_kind : Script ()
+test_corrections_lot_vesting_keeps_its_kind = do
+  env <- standardBook
+  let tranche amount = OcfVesting with amount; date = d2024
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((issuance "S-T" "SH-A" "CLS-A" 100.0 d2024) with vestings = [tranche 40.0])]
+  full <- lotOf env "S-A1"
+  tranched <- lotOf env "S-T"
+  let kind = "vesting must be of the kind its issuance gives it"
+  updateOpsFails env kind [UpdateCorrectLot (correctionOf full) with vesting = Some (LotVestingTranches [])]
+  updateOpsFails env kind [UpdateCorrectLot (correctionOf tranched) with vesting = Some LotVestingNone]
+  updateOpsFails env kind [UpdateCorrectLot (correctionOf tranched) with vesting = Some (LotVestingOnTerms "VT-1")]
+  -- Never more than the lot (the lot's ensure).
+  updateOpsFails env "precondition" [UpdateCorrectLot (correctionOf tranched) with vesting = Some (LotVestingTranches [tranche 101.0])]
+  _ <- updateOps env [UpdateCorrectLot (correctionOf tranched) with vesting = Some (LotVestingTranches [tranche 60.0])]
+  _ <- updateOps env [UpdateCorrectLot (correctionOf tranched) with vesting = None]
+  (.vesting) <$> lotOf env "S-T" >>= (=== tranched.vesting)
+
+-- =============================================================================
+-- STOCK EVENTS
+-- =============================================================================
+
+-- Deleting an event reopens the lot it ended, as it was.
+test_corrections_event_deleted_reopens_its_lot : Script ()
+test_corrections_event_deleted_reopens_its_lot = do
+  env <- standardBook
+  before <- lotOf env "S-A2"
+  _ <- updateOps env [cancelled "CX-1" "S-A2" 400.0]
+  ended <- lotOf env "S-A2"
+  ended.ended === Some LotEnd with ended_by = ObjectKey OcfObjectTypeTxStockCancellation "CX-1"; wrote = []; accelerated_since = False
+  total env >>= (=== 600.0)
+  updateOpsFails env "security S-A2 was ended by TX_STOCK_CANCELLATION CX-1" [cancelled "CX-2" "S-A2" 400.0]
+  updateOpsFails env "security S-A2 was ended by TX_STOCK_CANCELLATION CX-1" [gone "S-A2"]
+  let undo = UpdateDelete (ObjectKey OcfObjectTypeTxStockCancellation "CX-1")
+  lotCid <- lotCidOf env "S-A2"
+  inputs <- allInputs env
+  updateWithFails env (withoutLot lotCid inputs) "no lot of security S-A2 in this write" [undo]
+  _ <- updateOps env [undo]
+  after <- lotOf env "S-A2"
+  after === before with seq = after.seq
+  total env >>= (=== 1000.0)
+  -- With its issuance too, in one write, and then the security ID is free.
+  _ <- updateOps env [cancelled "CX-1" "S-A2" 400.0]
+  _ <- updateOps env [undo, gone "S-A2"]
+  hasLot env "S-A2" >>= (=== False)
+  _ <- writeRecords env [OcfRecordDataStockIssuance (issuance "S-A2" "SH-A" "CLS-A" 1.0 d2024)]
+  total env >>= (=== 601.0)
+
+-- An event is deleted with the lots it wrote, after it, so its shares never count twice.
+test_corrections_event_deleted_with_its_outputs : Script ()
+test_corrections_event_deleted_with_its_outputs = do
+  env <- standardBook
+  _ <- updateOps env [moved "TR-1" "S-A2" 300.0 "S-B" (Some ("S-R", 100.0)) eventDate]
+  updateOpsFails env "was written by TX_STOCK_TRANSFER TR-1; delete that event first" [gone "S-B"]
+  updateOpsFails env "was written by TX_STOCK_TRANSFER TR-1; delete that event first" [gone "S-B", undoTransfer "TR-1"]
+  updateOpsFails env "which wrote security S-B, deletes the security's stock issuance in the same write" [undoTransfer "TR-1"]
+  updateOpsFails env "which wrote security S-R, deletes the security's stock issuance in the same write" [undoTransfer "TR-1", gone "S-B"]
+  output <- lotCidOf env "S-B"
+  inputs <- allInputs env
+  updateWithFails env (withoutLot output inputs) "no lot of security S-B in this write" [undoTransfer "TR-1", gone "S-R"]
+  _ <- updateOps env [undoTransfer "TR-1", gone "S-B", gone "S-R"]
+  total env >>= (=== 1000.0)
+
+-- A chain is deleted newest first, in one write or one event a write, and written again under its IDs.
+test_corrections_chain_deleted_newest_first : Script ()
+test_corrections_chain_deleted_newest_first = do
+  env <- standardBook
+  let first d = moved "TR-1" "S-A2" 400.0 "S-B" None d
+      second = moved "TR-2" "S-B" 400.0 "S-C" None eventDate
+      undoSecond = [undoTransfer "TR-2", gone "S-C"]
+      undoFirst = [undoTransfer "TR-1", gone "S-B"]
+  _ <- updateOps env [first eventDate, second]
+  updateOpsFails env "security S-B was ended by TX_STOCK_TRANSFER TR-2" undoFirst
+  updateOpsFails env "security S-B was ended by TX_STOCK_TRANSFER TR-2" (undoFirst <> undoSecond)
+  _ <- updateOps env (undoSecond <> undoFirst <> [first (D.addDays eventDate (-3)), second])
+  total env >>= (=== 1000.0)
+  _ <- updateOps env undoSecond
+  _ <- updateOps env undoFirst
+  _ <- updateOps env [first (D.addDays eventDate (-5))]
+  _ <- updateOps env [second]
+  total env >>= (=== 1000.0)
+
+-- Every source of a deleted consolidation reopens.
+test_corrections_consolidation_deleted : Script ()
+test_corrections_consolidation_deleted = do
+  env <- standardBook
+  _ <- updateOps env [UpdateCreate with
+    record = OcfRecordDataStockConsolidation StockConsolidationOcfData with
+      id = "CONS-1"; date = eventDate; resulting_security_id = "S-R"; security_ids = ["S-A1", "S-A2"]; comments = []; reason_text = None
+    outputs = [issuance "S-R" "SH-A" "CLS-A" 1000.0 eventDate]]
+  let undo = [UpdateDelete (ObjectKey OcfObjectTypeTxStockConsolidation "CONS-1"), gone "S-R"]
+  one <- lotCidOf env "S-A2"
+  inputs <- allInputs env
+  updateWithFails env (withoutLot one inputs) "no lot of security S-A2 in this write" undo
+  _ <- updateOps env undo
+  forA_ ["S-A1", "S-A2"] (isOpen env >=> (=== True))
+  total env >>= (=== 1000.0)
+
+-- The totals an event states are checked again when a correction changes a figure on either side, so
+-- no edit moves shares in or out of the book.
+test_corrections_totals_checked_again : Script ()
+test_corrections_totals_checked_again = do
+  env <- standardBook
+  let transfer = moved "TR-1" "S-A2" 300.0 "S-B" (Some ("S-R", 100.0)) eventDate
+      UpdateCreate with record = OcfRecordDataStockTransfer t; outputs = [toB, rest] = transfer
+      editTransfer q = UpdateEdit (OcfRecordDataStockTransfer t with quantity = q)
+  _ <- updateOps env [transfer]
+  updateOpsFails env "must hold exactly its quantity 300.0" [editLot (toB with quantity = 250.0)]
+  updateOpsFails env "balance S-R must hold the remaining 100.0" [editLot (rest with quantity = 1000000.0)]
+  updateOpsFails env "balance S-R must stay with the source's holder" [editLot (rest with stakeholder_id = "SH-B")]
+  updateOpsFails env "balance S-R must hold the remaining 200.0" [editLot (issuance "S-A2" "SH-A" "CLS-A" 500.0 d2024)]
+  updateOpsFails env "must hold the remaining" [editTransfer 250.0]
+  _ <- updateOps env [editTransfer 250.0, editLot (rest with quantity = 150.0), editLot (toB with quantity = 250.0)]
+  total env >>= (=== 1000.0)
+  -- The write that changes a figure needs what the event is checked against.
+  source <- lotCidOf env "S-A2"
+  inputs <- allInputs env
+  updateWithFails env (withoutLot source inputs) "no lot of security S-A2 in this write" [editLot (rest with quantity = 10.0)]
+  -- A field that is no figure needs nothing else.
+  _ <- updateWith env (withoutLot source inputs) [editLot (rest with quantity = 150.0; custom_id = "NEW")]
+  pure ()
+
+-- What an event ended, wrote and was dated stays under an edit; a new record says otherwise.
+test_corrections_event_edit_rules : Script ()
+test_corrections_event_edit_rules = do
+  env <- standardBook
+  let ret = retractionOf "RET-1" "S-A2"
+      UpdateCreate with record = OcfRecordDataStockTransfer t; outputs = _ = moved "TR-1" "S-A1" 600.0 "S-B" None eventDate
+      later = OcfRecordDataStockRetraction ret with date = D.addDays eventDate 1
+  _ <- updateOps env [write (OcfRecordDataStockRetraction ret), moved "TR-1" "S-A1" 600.0 "S-B" None eventDate]
+  updateOpsFails env "an edit cannot change the securities ended by" [UpdateEdit (OcfRecordDataStockRetraction ret with security_id = "S-A1")]
+  updateOpsFails env "an edit cannot change the date" [UpdateEdit later]
+  updateOpsFails env "an edit cannot change the outputs" [UpdateEdit (OcfRecordDataStockTransfer t with resulting_security_ids = ["S-B", "S-C"])]
+  _ <- updateOps env [UpdateEdit (OcfRecordDataStockRetraction ret with reason_text = "corrected")]
+  _ <- updateOps env [UpdateDelete (ObjectKey OcfObjectTypeTxStockRetraction "RET-1"), write later]
+  isOpen env "S-A2" >>= (=== False)
+
+-- =============================================================================
+-- OUTPUTS THAT OUTLIVE THEIR EVENT
+-- =============================================================================
+
+-- An event and its source may go while the lot it wrote stays, as a primary issuance.
+test_corrections_output_kept_without_its_source : Script ()
+test_corrections_output_kept_without_its_source = do
+  env <- standardBook
+  _ <- updateOps env [moved "TR-1" "S-A2" 400.0 "S-B" None eventDate]
+  _ <- updateOps env [undoTransfer "TR-1", gone "S-A2"]
+  total env >>= (=== 1000.0)
+  (.written_by) <$> lotOf env "S-B" >>= (=== None)
+  _ <- updateOps env [gone "S-B"]
+  total env >>= (=== 600.0)
+
+-- A chain collapses onto its last lot in one write or in several, from its start or its end.
+test_corrections_chain_collapsed_onto_its_last_lot : Script ()
+test_corrections_chain_collapsed_onto_its_last_lot = do
+  let first = [undoTransfer "TR-1", gone "S-A2"]
+      second = [undoTransfer "TR-2", gone "S-B"]
+      written env = updateOps env [moved "TR-1" "S-A2" 400.0 "S-B" None eventDate, moved "TR-2" "S-B" 400.0 "S-C" None eventDate]
+  env <- standardBook
+  _ <- written env
+  _ <- updateOps env first
+  _ <- updateOps env second
+  total env >>= (=== 1000.0)
+  env2 <- standardBook
+  _ <- written env2
+  -- Shares kept two events down count twice when the source stays.
+  updateOpsFails env2 "which wrote security S-C, deletes the security's stock issuance"
+    [undoTransfer "TR-2", undoTransfer "TR-1", gone "S-B"]
+  _ <- updateOps env2 [undoTransfer "TR-2", undoTransfer "TR-1", gone "S-B", gone "S-A2"]
+  total env2 >>= (=== 1000.0)
+
+-- A kept output that the same write cancels would still be back twice.
+test_corrections_kept_output_cancelled_in_the_same_write : Script ()
+test_corrections_kept_output_cancelled_in_the_same_write = do
+  env <- standardBook
+  _ <- updateOps env [moved "TR-1" "S-A2" 400.0 "S-B" None eventDate]
+  let cancel = cancelled "CX-1" "S-B" 400.0
+  updateOpsFails env "which wrote security S-B" [undoTransfer "TR-1", cancel]
+  _ <- updateOps env [undoTransfer "TR-1", gone "S-B", write (OcfRecordDataStockIssuance (issuance "S-B" "SH-B" "CLS-A" 400.0 eventDate)), cancel]
+  total env >>= (=== 1000.0)
+
+-- Two certificates converted, or reissued, into one: one event writes the lot and the other names it.
+-- Which wrote it is only their order, so either goes and the lot stays for the other, and goes with
+-- the last.
+test_corrections_two_events_into_one_lot : Script ()
+test_corrections_two_events_into_one_lot = do
+  let lot = issuance "S-N" "SH-A" "CLS-A" 1000.0 eventDate
+      reissuance id sec _ _ outputs = UpdateCreate with
+        record = OcfRecordDataStockReissuance StockReissuanceOcfData with
+          id; date = eventDate; security_id = sec; resulting_security_ids = ["S-N"]; comments = []
+          reason_text = None; split_transaction_id = None
+        outputs
+  forA_ [(OcfObjectTypeTxStockConversion, conversionInto), (OcfObjectTypeTxStockReissuance, reissuance)] \(kind, event) ->
+    forA_ [True, False] \wrongWrote -> do
+      env <- standardBook
+      let wrong = event "E-1" "S-A1" 600.0 ["S-N"] (if wrongWrote then [lot] else [])
+          right = event "E-2" "S-A2" 400.0 ["S-N"] (if wrongWrote then [] else [lot])
+      _ <- updateOps env [wrong, right]
+      total env >>= (=== 1000.0)
+      _ <- updateOps env [UpdateDelete (ObjectKey kind "E-1"), editLot (lot with quantity = 400.0)]
+      total env >>= (=== 1000.0)
+      s <- lotOf env "S-N"
+      s.written_by === Some (ObjectKey kind "E-2")
+      source <- lotOf env "S-A2"
+      fmap (.wrote) source.ended === Some ["S-N"]
+      updateOpsFails env "which wrote security S-N" [UpdateDelete (ObjectKey kind "E-2")]
+      _ <- updateOps env [UpdateDelete (ObjectKey kind "E-2"), gone "S-N"]
+      total env >>= (=== 1000.0)
+
+-- A conversion may name a warrant. While it does, the warrant's issuance stays, and its security ID
+-- goes to no other instrument.
+test_corrections_event_that_only_named_a_security : Script ()
+test_corrections_event_that_only_named_a_security = do
+  env <- standardBook
+  _ <- updateOps env
+    [ write (OcfRecordDataWarrantIssuance (warrantIssuance "W-1" "SH-A"))
+    , conversionInto "CONV-1" "S-A1" 600.0 ["W-1", "S-N", "W-1"] [issuance "S-N" "SH-A" "CLS-A" 600.0 eventDate] ]
+  let warrantGone = UpdateDelete (ObjectKey OcfObjectTypeTxWarrantIssuance "ISS-W-1")
+      named = "security W-1 is named by other records (1); delete or correct them first"
+  updateOpsFails env named [warrantGone]
+  updateOpsFails env named [warrantGone, moved "TR-2" "S-A2" 400.0 "W-1" None eventDate]
+  _ <- updateOps env [warrantGone, UpdateDelete (ObjectKey OcfObjectTypeTxStockConversion "CONV-1"), gone "S-N"]
+  _ <- updateOps env [moved "TR-2" "S-A2" 400.0 "W-1" None eventDate]
+  total env >>= (=== 1000.0)
+
+-- =============================================================================
+-- ACCELERATIONS
+-- =============================================================================
+
+-- The ledger cannot tell what a schedule was before an acceleration, so a write that corrects or
+-- deletes one states the lot's tranches. The lot goes only with it.
+test_corrections_acceleration_needs_its_lots_tranches : Script ()
+test_corrections_acceleration_needs_its_lots_tranches = do
+  env <- standardBook
+  let far = D.date 2030 D.Jan 1
+      tranches = [(OcfVesting with amount = 100.0; date = far)]
+      va = acceleration "VA-1" "S-T" 30.0
+      delete = UpdateDelete (ObjectKey OcfObjectTypeTxVestingAcceleration "VA-1")
+      stated amount = LotVestingTranches [(OcfVesting with amount; date = va.date), (OcfVesting with amount = 100.0 - amount; date = far)]
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((issuance "S-T" "SH-A" "CLS-A" 100.0 d2024) with vestings = tranches)]
+  _ <- writeRecords env [accelerationRecord va]
+  s <- lotOf env "S-T"
+  s.vesting === stated 30.0
+  let needs = "changes what vests on S-T; state it with UpdateCorrectLot"
+      correct v = UpdateCorrectLot (correctionOf s) with vesting = v
+  updateOpsFails env needs [delete]
+  updateOpsFails env needs [UpdateEdit (accelerationRecord (va with quantity = 40.0))]
+  -- Stated before the correction, it says nothing of it.
+  updateOpsFails env needs [correct None, delete]
+  _ <- updateOps env [UpdateEdit (accelerationRecord (va with quantity = 40.0)), correct (Some (stated 40.0))]
+  _ <- updateOps env [UpdateEdit (accelerationRecord (va with quantity = 40.0; reason_text = "Board"))]
+  -- An issuance edit resets the schedule too, so it needs the accelerations stated again.
+  updateOpsFails env needs [editLot ((issuance "S-T" "SH-A" "CLS-A" 100.0 (D.date 2024 D.Jan 2)) with vestings = tranches)]
+  _ <- updateOps env [delete, correct None]
+  (.vesting) <$> lotOf env "S-T" >>= (=== LotVestingTranches tranches)
+  _ <- writeRecords env [accelerationRecord va]
+  updateOpsFails env "security S-T is named by other records (1); delete or correct them first" [gone "S-T"]
+  _ <- updateOps env [gone "S-T", delete]
+  hasRecord env "VA-1" >>= (=== False)
+
+-- An acceleration recorded on an ended lot changes nothing on it, so the write that deletes the event
+-- and reopens the lot states what vests.
+test_corrections_acceleration_of_an_ended_lot : Script ()
+test_corrections_acceleration_of_an_ended_lot = do
+  env <- standardBook
+  let far = [OcfVesting with amount = 600.0; date = D.date 2030 D.Jan 1]
+      va = acceleration "VA-1" "S-V" 100.0
+      stated = [(OcfVesting with amount = 100.0; date = va.date), (OcfVesting with amount = 500.0; date = D.date 2030 D.Jan 1)]
+      reopen = [undoTransfer "TX-1", gone "S-W"]
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((issuance "S-V" "SH-A" "CLS-A" 600.0 d2024) with vestings = far)]
+  _ <- updateOps env [moved "TX-1" "S-V" 600.0 "S-W" None eventDate]
+  _ <- writeRecords env [accelerationRecord va]
+  s <- lotOf env "S-V"
+  (fmap (.accelerated_since) s.ended, s.vesting) === (Some True, LotVestingTranches far)
+  updateOpsFails env "changes what vests on S-V; state it with UpdateCorrectLot" reopen
+  _ <- updateOps env (reopen <> [UpdateCorrectLot (correctionOf s) with vesting = Some (LotVestingTranches stated)])
+  s <- lotOf env "S-V"
+  (isNone s.ended, s.vesting) === (True, LotVestingTranches stated)
+
+-- A lot written again under its security ID keeps the records on it, and one of them may be an
+-- acceleration that its new tranches do not show.
+test_corrections_acceleration_of_a_lot_written_again : Script ()
+test_corrections_acceleration_of_a_lot_written_again = do
+  env <- standardBook
+  let lot = OcfRecordDataStockIssuance ((issuance "S-V" "SH-A" "CLS-A" 600.0 d2024) with vestings = [OcfVesting with amount = 600.0; date = D.date 2030 D.Jan 1])
+  _ <- writeRecords env [lot]
+  -- in the same write, too
+  updateOpsFails env "changes what vests on S-V; state it with UpdateCorrectLot"
+    [write (accelerationRecord (acceleration "VA-1" "S-V" 100.0)), gone "S-V", write lot]
+  _ <- writeRecords env [accelerationRecord (acceleration "VA-1" "S-V" 100.0)]
+  s <- lotOf env "S-V"
+  updateOpsFails env "changes what vests on S-V; state it with UpdateCorrectLot" [gone "S-V", write lot]
+  _ <- updateOps env [gone "S-V", write lot, UpdateCorrectLot (correctionOf s)]
+  (.vesting) <$> lotOf env "S-V" >>= (=== s.vesting)
+
+-- =============================================================================
+-- SPLITS RECORDED LATE
+-- =============================================================================
+
+-- A hold's number is in the units its lot had when it was placed. A split that a correction brings
+-- into the lot later voids it, whether dated after the hold, on its day or before it.
+test_corrections_late_split_voids_a_hold : Script ()
+test_corrections_late_split_voids_a_hold = do
+  let day = D.date 2025 D.Jun 2
+  forA_ [(50.0, 1.0, 10.0, day, 60.0), (100.0, 2.0, 1.0, D.addDays day (-3), 1200.0)] \(held, n, d, splitDate, quantity) -> do
+    env <- standardBook
+    onDate day
+    lot <- settlementLot env "S-A1" held
+    _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" day [lot]
+    recordSplit env "SPLIT-1" "CLS-A" n d splitDate
+    s <- lotOf env "S-A1"
+    _ <- updateOps env [UpdateCorrectLot (correctionOf s) with vesting = None]
+    s <- lotOf env "S-A1"
+    (s.quantity, map (.void) s.holds) === (quantity, [True])
+
+-- A split that reaches an ended lot changes what the event that ended it took, so the write corrects
+-- that event too.
+test_corrections_late_split_of_an_ended_lot : Script ()
+test_corrections_late_split_of_an_ended_lot = do
+  env <- standardBook
+  let day = D.date 2025 D.Mar 1
+      transfer q = case moved "TX-1" "S-A1" q "S-B1" None day of
+        UpdateCreate with record -> UpdateEdit record
+        op -> op
+  _ <- updateOps env [moved "TX-1" "S-A1" 600.0 "S-B1" None day]
+  recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 (D.date 2025 D.Jan 10)
+  s <- lotOf env "S-A1"
+  let correct = UpdateCorrectLot (correctionOf s) with last_event_date = day; vesting = None
+  updateOpsFails env "leaves 600.0 of security S-A1 and needs a balance issuance" [correct]
+  _ <- updateOps env [correct, transfer 1200.0, editLot (issuance "S-B1" "SH-B" "CLS-A" 1200.0 day)]
+  s <- lotOf env "S-A1"
+  (s.quantity, isNone s.ended) === (1200.0, False)
+
+-- =============================================================================
+-- OUTPUTS THAT CHANGE HANDS
+-- =============================================================================
+
+-- A lot passes only while open: an event further down its own chain may name it too, and would make
+-- its shares their own source.
+test_corrections_output_never_its_own_source : Script ()
+test_corrections_output_never_its_own_source = do
+  env <- standardBook
+  _ <- updateOps env [moved "TX-1" "S-A1" 600.0 "S-X" None eventDate]
+  _ <- updateOps env [moved "TX-2" "S-X" 600.0 "S-Y" None eventDate]
+  _ <- updateOps env [conversionInto "CV" "S-Y" 600.0 ["S-Z", "S-X"] [issuance "S-Z" "SH-A" "CLS-A" 600.0 eventDate]]
+  updateOpsFails env "which wrote security S-X" [undoTransfer "TX-1"]
+  total env >>= (=== 1000.0)
+
+-- The event that takes the lot over is checked with it, as if it had written it.
+test_corrections_output_checked_against_its_new_event : Script ()
+test_corrections_output_checked_against_its_new_event = do
+  env <- standardBook
+  recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 (D.addDays eventDate (-1))
+  _ <- updateOps env [moved "TX-1" "S-A1" 600.0 "S-X" None (D.addDays eventDate (-2))]
+  _ <- updateOps env [conversionInto "CV" "S-A2" 800.0 ["S-X"] []]
+  updateOpsFails env "with a split of the class between them" [undoTransfer "TX-1"]

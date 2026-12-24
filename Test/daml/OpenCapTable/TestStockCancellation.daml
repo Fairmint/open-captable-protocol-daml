@@ -1,15 +1,15 @@
--- Stock cancellations through ApplyStockCancellation: a terminal event with an optional balance issuance, its balance rules, one event per state per batch, date order, the units rule for splits on and around the event's date, and the cancellation validator.
+-- Stock cancellations through CapTable_Update: a terminal event with an optional balance issuance, its balance rules, one ending event per lot, date order, the units rule for splits on and around the event's date, and the cancellation validator.
 module OpenCapTable.TestStockCancellation where
 
 import DA.Assert ((===))
 import qualified DA.Date as D
+import DA.Optional (optionalToList)
 import Daml.Script
 
-import Fairmint.OpenCapTable.Apply hiding (applyOperation)
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.Restate (RestateOperation(..))
+import Fairmint.OpenCapTable.Update (UpdateOperation(..))
 import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
-import Fairmint.OpenCapTable.State (StockVesting(..))
+import Fairmint.OpenCapTable.StockLot
 import Fairmint.OpenCapTable.OCF.StockCancellation (StockCancellationOcfData(..), validateStockCancellationOcfData)
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
 import OpenCapTable.Harness
@@ -25,7 +25,7 @@ sec1 = issuance "SEC-1" "SH-A" "CLS-A" 100.0 (jan 1)
 cancellationBook : Script Env
 cancellationBook = do
   env <- standardBook
-  _ <- applyRecords env [OcfRecordDataStockIssuance sec1]
+  _ <- writeRecords env [OcfRecordDataStockIssuance sec1]
   pure env
 
 mkCancellation : Text -> Date -> Decimal -> Optional Text -> StockCancellationOcfData
@@ -37,8 +37,8 @@ mkCancellation id d q balance = StockCancellationOcfData with
 balanceOf : Text -> Date -> Decimal -> StockIssuanceOcfData
 balanceOf sec d q = issuance sec "SH-A" "CLS-A" q d
 
-cancel : StockCancellationOcfData -> Optional StockIssuanceOcfData -> ApplyOperation
-cancel c balance = ApplyStockCancellation with cancellation = c; balance
+cancel : StockCancellationOcfData -> Optional StockIssuanceOcfData -> UpdateOperation
+cancel c balance = UpdateCreate with record = OcfRecordDataStockCancellation c; outputs = optionalToList balance
 
 -- =============================================================================
 -- WHOLE AND PARTIAL
@@ -48,9 +48,9 @@ test_stock_cancellation_whole : Script ()
 test_stock_cancellation_whole = do
   env <- cancellationBook
   let c = mkCancellation "TX_STOCK_CANCEL_1" (jan 2) 100.0 None
-  _ <- applyOps env [cancel c None]
+  _ <- updateOps env [cancel c None]
   expectRecord env (OcfRecordDataStockCancellation c)
-  hasState env "SEC-1" >>= (=== False)
+  isOpen env "SEC-1" >>= (=== False)
   -- The source issuance stays; only its state ends.
   expectRecord env (OcfRecordDataStockIssuance sec1)
 
@@ -62,14 +62,14 @@ test_stock_cancellation_partial_with_balance = do
         reason_text = "Return to pool"
         comments = ["Admin correction"]
       bal = (balanceOf "SEC-1-BAL2" (jan 3) 75.0) with id = "TX_STOCK_ISS_1_BALANCE"
-  _ <- applyOps env [cancel c (Some bal)]
+  _ <- updateOps env [cancel c (Some bal)]
   expectRecord env (OcfRecordDataStockCancellation c)
   expectRecord env (OcfRecordDataStockIssuance bal)
-  hasState env "SEC-1" >>= (=== False)
-  b <- stateOf env "SEC-1-BAL2"
+  isOpen env "SEC-1" >>= (=== False)
+  b <- lotOf env "SEC-1-BAL2"
   b.quantity === 75.0
   b.stakeholder_id === "SH-A"
-  b.origin_transaction_id === "TX_STOCK_ISS_1_BALANCE"
+  b.issuance_id === "TX_STOCK_ISS_1_BALANCE"
   b.last_event_date === jan 3
   b.seq === 0
 
@@ -77,54 +77,56 @@ test_stock_cancellation_balance_rules : Script ()
 test_stock_cancellation_balance_rules = do
   env <- cancellationBook
   let partial = mkCancellation "CXL-1" (jan 2) 40.0 (Some "SEC-1-R")
-  applyOpsFails env "event quantity 101.0 exceeds the 100.0 of security SEC-1" [cancel (mkCancellation "CXL-1" (jan 2) 101.0 None) None]
-  applyOpsFails env "needs a balance issuance" [cancel partial None]
-  applyOpsFails env "an event on the whole of security SEC-1 has no balance"
+  updateOpsFails env "quantity 101.0 exceeds the 100.0 of security SEC-1" [cancel (mkCancellation "CXL-1" (jan 2) 101.0 None) None]
+  updateOpsFails env "needs a balance issuance" [cancel partial None]
+  updateOpsFails env "takes the whole of security SEC-1 and has no balance"
     [cancel (mkCancellation "CXL-1" (jan 2) 100.0 (Some "SEC-1-R")) (Some (balanceOf "SEC-1-R" (jan 2) 0.0))]
-  applyOpsFails env "the event must name its balance security SEC-1-R"
+  updateOpsFails env "does not name security SEC-1-R"
     [cancel (partial with balance_security_id = Some "SEC-1-OTHER") (Some (balanceOf "SEC-1-R" (jan 2) 60.0))]
-  applyOpsFails env "the event must name its balance security SEC-1-R"
+  updateOpsFails env "does not name security SEC-1-R"
     [cancel (partial with balance_security_id = None) (Some (balanceOf "SEC-1-R" (jan 2) 60.0))]
-  applyOpsFails env "balance SEC-1-R must hold the remaining 60.0"
+  updateOpsFails env "balance SEC-1-R must hold the remaining 60.0"
     [cancel partial (Some (balanceOf "SEC-1-R" (jan 2) 59.0))]
-  applyOpsFails env "must stay in the source's class"
-    [cancel partial (Some ((balanceOf "SEC-1-R" (jan 2) 60.0) with stock_class_id = "CLS-OTHER"))]
-  hasState env "SEC-1" >>= (=== True)
-  -- OCF ties a balance to its source only by holding the remainder: its holder (a successor entity,
-  -- a corrected holder) and its vesting are its own record's.
-  _ <- applyOps env [cancel partial (Some ((balanceOf "SEC-1-R" (jan 2) 60.0) with
-        stakeholder_id = "SH-B"; vestings = [OcfVesting with date = jan 2; amount = 60.0]))]
-  b <- stateOf env "SEC-1-R"
-  b.stakeholder_id === "SH-B"
-  b.vesting === StockVestingTranches [OcfVesting with date = jan 2; amount = 60.0]
+  updateOpsFails env "must stay in the source's class"
+    [write (OcfRecordDataStockClass (stockClass "CLS-OTHER")), cancel partial (Some ((balanceOf "SEC-1-R" (jan 2) 60.0) with stock_class_id = "CLS-OTHER"))]
+  isOpen env "SEC-1" >>= (=== True)
+  -- OCF: the rest "will remain outstanding to the same holder". Its vesting is its own record's.
+  updateOpsFails env "must stay with the source's holder"
+    [cancel partial (Some ((balanceOf "SEC-1-R" (jan 2) 60.0) with stakeholder_id = "SH-B"))]
+  _ <- updateOps env [cancel partial (Some ((balanceOf "SEC-1-R" (jan 2) 60.0) with
+        vestings = [OcfVesting with date = jan 2; amount = 60.0]))]
+  b <- lotOf env "SEC-1-R"
+  b.vesting === LotVestingTranches [OcfVesting with date = jan 2; amount = 60.0]
 
--- A whole cancellation may name a balance security it does not write: OCF does not resolve it.
-test_stock_cancellation_whole_names_unwritten_balance : Script ()
-test_stock_cancellation_whole_names_unwritten_balance = do
+-- A whole cancellation leaves nothing for a balance. One it names all the same is a stock security of the
+-- book, and not the source: a reference to nothing is refused.
+test_stock_cancellation_whole_names_a_balance : Script ()
+test_stock_cancellation_whole_names_a_balance = do
   env <- cancellationBook
-  _ <- applyOps env [cancel (mkCancellation "CXL-1" (jan 2) 100.0 (Some "SEC-1-R")) None]
-  hasState env "SEC-1" >>= (=== False)
-  hasState env "SEC-1-R" >>= (=== False)
+  let whole sec = cancel (mkCancellation "CXL-1" (jan 2) 100.0 (Some sec)) None
+  updateOpsFails env "Stock event balance security not found: SEC-1-R" [whole "SEC-1-R"]
+  updateOpsFails env "ends security SEC-1, so it cannot result in it" [whole "SEC-1"]
+  _ <- updateOps env [whole "SEC-1-R", write (OcfRecordDataStockIssuance (balanceOf "SEC-1-R" (jan 2) 0.0))]
+  isOpen env "SEC-1" >>= (=== False)
 
--- v34 summed the batch's reductions of one source. In v36 the first event consumes the state, so a
--- second event on the same security in the batch finds no state.
+-- The first event ends the lot, so a second on the same security is refused.
 test_stock_cancellation_second_event_in_batch_refused : Script ()
 test_stock_cancellation_second_event_in_batch_refused = do
   env <- cancellationBook
-  applyOpsFails env "no active state for security SEC-1 in this write"
+  updateOpsFails env "was ended by TX_STOCK_CANCELLATION TX_STOCK_CANCEL_OVERDRAW_1"
     [ cancel (mkCancellation "TX_STOCK_CANCEL_OVERDRAW_1" (jan 2) 60.0 (Some "SEC-1-R")) (Some (balanceOf "SEC-1-R" (jan 2) 40.0))
     , cancel (mkCancellation "TX_STOCK_CANCEL_OVERDRAW_2" (jan 2) 50.0 None) None
     ]
-  (.quantity) <$> stateOf env "SEC-1" >>= (=== 100.0)
+  (.quantity) <$> lotOf env "SEC-1" >>= (=== 100.0)
 
 -- OCF ties an event's date to no other, so one dated before the security's issuance is recorded.
 test_stock_cancellation_before_issuance : Script ()
 test_stock_cancellation_before_issuance = do
   env <- cancellationBook
-  _ <- applyOps env
+  _ <- updateOps env
     [cancel (mkCancellation "TX_STOCK_CANCEL_BEFORE_ISSUANCE" (D.date 2023 D.Dec 31) 10.0 (Some "SEC-1-R")) (Some (balanceOf "SEC-1-R" (D.date 2023 D.Dec 31) 90.0))]
-  hasState env "SEC-1" >>= (=== False)
-  (.quantity) <$> stateOf env "SEC-1-R" >>= (=== 90.0)
+  isOpen env "SEC-1" >>= (=== False)
+  (.quantity) <$> lotOf env "SEC-1-R" >>= (=== 90.0)
 
 test_stock_cancellation_refused_while_on_hold : Script ()
 test_stock_cancellation_refused_while_on_hold = do
@@ -132,16 +134,16 @@ test_stock_cancellation_refused_while_on_hold = do
   let d = D.date 2025 D.Jun 2
   onDate d
   _ <- placeStops env "CASE-1" d ["SEC-1"]
-  applyOpsFails env "security SEC-1 carries an open hold" [cancel (mkCancellation "CXL-1" d 100.0 None) None]
+  updateOpsFails env "security SEC-1 carries an open hold" [cancel (mkCancellation "CXL-1" d 100.0 None) None]
 
 -- v34 refused an issuance edit that renamed the security and orphaned its cancellation; v36 refuses
 -- any edit of a stock issuance's security ID.
 test_stock_cancellation_source_security_id_edit_refused : Script ()
 test_stock_cancellation_source_security_id_edit_refused = do
   env <- cancellationBook
-  _ <- applyOps env [cancel (mkCancellation "TX_STOCK_CANCEL_1" (jan 2) 50.0 (Some "SEC-1-R")) (Some (balanceOf "SEC-1-R" (jan 2) 50.0))]
-  restateOpsFails env "cannot change stock issuance ISS-SEC-1's security ID"
-    [RestateEdit (OcfRecordDataStockIssuance (sec1 with security_id = "SEC-RENAMED"; quantity = 25.0))]
+  _ <- updateOps env [cancel (mkCancellation "TX_STOCK_CANCEL_1" (jan 2) 50.0 (Some "SEC-1-R")) (Some (balanceOf "SEC-1-R" (jan 2) 50.0))]
+  updateOpsFails env "cannot change the security ID of TX_STOCK_ISSUANCE ISS-SEC-1"
+    [UpdateEdit (OcfRecordDataStockIssuance (sec1 with security_id = "SEC-RENAMED"; quantity = 25.0))]
 
 -- =============================================================================
 -- SPLITS AND THE UNITS RULE
@@ -152,34 +154,34 @@ test_stock_cancellation_later_split_scales_source : Script ()
 test_stock_cancellation_later_split_scales_source = do
   env <- cancellationBook
   recordSplit env "TX_STOCK_SPLIT_LATER" "CLS-A" 2.0 1.0 (jan 2)
-  applyOpsFails env "exceeds the 200.0 of security SEC-1" [cancel (mkCancellation "CXL-1" (jan 3) 201.0 None) None]
+  updateOpsFails env "exceeds the 200.0 of security SEC-1" [cancel (mkCancellation "CXL-1" (jan 3) 201.0 None) None]
   let c = mkCancellation "TX_STOCK_CANCEL_AFTER_LATER_SPLIT" (jan 3) 150.0 (Some "SEC-1-R")
-  _ <- applyOps env [cancel c (Some (balanceOf "SEC-1-R" (jan 3) 50.0))]
+  _ <- updateOps env [cancel c (Some (balanceOf "SEC-1-R" (jan 3) 50.0))]
   expectRecord env (OcfRecordDataStockCancellation c)
-  b <- stateOf env "SEC-1-R"
+  b <- lotOf env "SEC-1-R"
   b.quantity === 50.0
-  b.split_epoch === 1
+  length b.splits_applied === 1
 
 test_stock_cancellation_later_reverse_split_scales_source : Script ()
 test_stock_cancellation_later_reverse_split_scales_source = do
   env <- cancellationBook
   recordSplit env "TX_STOCK_REVERSE_SPLIT_LATER" "CLS-A" 1.0 2.0 (jan 2)
-  applyOpsFails env "event quantity 60.0 exceeds the 50.0 of security SEC-1"
+  updateOpsFails env "quantity 60.0 exceeds the 50.0 of security SEC-1"
     [cancel (mkCancellation "TX_STOCK_CANCEL_AFTER_REVERSE_SPLIT" (jan 3) 60.0 None) None]
-  _ <- applyOps env [cancel (mkCancellation "CXL-OK" (jan 3) 50.0 None) None]
-  hasState env "SEC-1" >>= (=== False)
+  _ <- updateOps env [cancel (mkCancellation "CXL-OK" (jan 3) 50.0 None) None]
+  isOpen env "SEC-1" >>= (=== False)
 
 -- An issuance dated after a split is already in post-split units: the split does not scale it.
 test_stock_cancellation_earlier_split_does_not_scale_source : Script ()
 test_stock_cancellation_earlier_split_does_not_scale_source = do
   env <- setupEnv
-  _ <- applyRecords env [OcfRecordDataStakeholder (stakeholderData "SH-A"), OcfRecordDataStockClass (stockClass "CLS-A")]
+  _ <- writeRecords env [OcfRecordDataStakeholder (stakeholderData "SH-A"), OcfRecordDataStockClass (stockClass "CLS-A")]
   recordSplit env "TX_STOCK_SPLIT_EARLIER" "CLS-A" 2.0 1.0 (D.date 2023 D.Dec 31)
-  _ <- applyRecords env [OcfRecordDataStockIssuance sec1]
-  (.split_epoch) <$> stateOf env "SEC-1" >>= (=== 1)
-  applyOpsFails env "event quantity 150.0 exceeds the 100.0 of security SEC-1"
+  _ <- writeRecords env [OcfRecordDataStockIssuance sec1]
+  length . (.splits_applied) <$> lotOf env "SEC-1" >>= (=== 1)
+  updateOpsFails env "quantity 150.0 exceeds the 100.0 of security SEC-1"
     [cancel (mkCancellation "TX_STOCK_CANCEL_AFTER_EARLIER_SPLIT" (jan 2) 150.0 None) None]
-  _ <- applyOps env [cancel (mkCancellation "CXL-OK" (jan 2) 100.0 None) None]
+  _ <- updateOps env [cancel (mkCancellation "CXL-OK" (jan 2) 100.0 None) None]
   pure ()
 
 -- v34 refused a reduction on a split's day that fit only if it came after the split. v36's units
@@ -188,43 +190,43 @@ test_stock_cancellation_on_split_day_is_post_split : Script ()
 test_stock_cancellation_on_split_day_is_post_split = do
   env <- cancellationBook
   recordSplit env "TX_STOCK_SPLIT_WITH_SAME_DAY_REDUCTION" "CLS-A" 2.0 1.0 (jan 2)
-  applyOpsFails env "event quantity 201.0 exceeds the 200.0" [cancel (mkCancellation "CXL-1" (jan 2) 201.0 None) None]
+  updateOpsFails env "quantity 201.0 exceeds the 200.0" [cancel (mkCancellation "CXL-1" (jan 2) 201.0 None) None]
   -- A balance in pre-split units is refused.
-  applyOpsFails env "balance SEC-1-R must hold the remaining 50.0"
+  updateOpsFails env "balance SEC-1-R must hold the remaining 50.0"
     [cancel (mkCancellation "TX_STOCK_CANCEL_SAME_DAY_AS_SPLIT" (jan 2) 150.0 (Some "SEC-1-R")) (Some (balanceOf "SEC-1-R" (jan 2) 25.0))]
   let c = mkCancellation "TX_STOCK_CANCEL_SAME_DAY_AS_SPLIT" (jan 2) 150.0 (Some "SEC-1-R")
-  _ <- applyOps env [cancel c (Some (balanceOf "SEC-1-R" (jan 2) 50.0))]
+  _ <- updateOps env [cancel c (Some (balanceOf "SEC-1-R" (jan 2) 50.0))]
   expectRecord env (OcfRecordDataStockCancellation c)
-  b <- stateOf env "SEC-1-R"
+  b <- lotOf env "SEC-1-R"
   b.quantity === 50.0
-  b.split_epoch === 1
+  length b.splits_applied === 1
 
 test_stock_cancellation_on_reverse_split_day_is_post_split : Script ()
 test_stock_cancellation_on_reverse_split_day_is_post_split = do
   env <- cancellationBook
   recordSplit env "TX_STOCK_REVERSE_SPLIT_WITH_SAME_DAY_REDUCTION" "CLS-A" 1.0 2.0 (jan 2)
-  applyOpsFails env "event quantity 60.0 exceeds the 50.0 of security SEC-1"
+  updateOpsFails env "quantity 60.0 exceeds the 50.0 of security SEC-1"
     [cancel (mkCancellation "TX_STOCK_CANCEL_SAME_DAY_AS_REVERSE_SPLIT" (jan 2) 60.0 None) None]
   let c = mkCancellation "TX_STOCK_SAFE_REVERSE_SPLIT_CANCEL" (jan 2) 40.0 (Some "SEC-1-R")
-  _ <- applyOps env [cancel c (Some (balanceOf "SEC-1-R" (jan 2) 10.0))]
-  (.quantity) <$> stateOf env "SEC-1-R" >>= (=== 10.0)
+  _ <- updateOps env [cancel c (Some (balanceOf "SEC-1-R" (jan 2) 10.0))]
+  (.quantity) <$> lotOf env "SEC-1-R" >>= (=== 10.0)
 
 -- A split dated on the issuance's own day but recorded after it cannot say whether the issuance's
--- quantity is pre- or post-split. v34 assumed the lower balance; v36 fails closed: the state's
--- split epoch is stale, and its next event is refused until a restatement fixes it.
+-- quantity is pre- or post-split. The register fails closed: the lot is stale, and its next event is
+-- refused until `UpdateCorrectLot` states it.
 test_stock_cancellation_split_on_issuance_day_fails_closed : Script ()
 test_stock_cancellation_split_on_issuance_day_fails_closed = do
   env <- cancellationBook
   recordSplit env "TX_STOCK_SPLIT_SAME_DAY" "CLS-A" 2.0 1.0 (jan 1)
-  applyOpsFails env "stale split epoch on security SEC-1"
+  updateOpsFails env "security SEC-1 is stale"
     [cancel (mkCancellation "TX_STOCK_CANCEL_AFTER_SAME_DAY_SPLIT" (jan 2) 150.0 (Some "SEC-1-R")) (Some (balanceOf "SEC-1-R" (jan 2) 50.0))]
-  applyOpsFails env "stale split epoch on security SEC-1" [cancel (mkCancellation "CXL-SMALL" (jan 2) 10.0 (Some "SEC-1-R")) (Some (balanceOf "SEC-1-R" (jan 2) 90.0))]
+  updateOpsFails env "security SEC-1 is stale" [cancel (mkCancellation "CXL-SMALL" (jan 2) 10.0 (Some "SEC-1-R")) (Some (balanceOf "SEC-1-R" (jan 2) 90.0))]
 
 test_stock_cancellation_reverse_split_on_issuance_day_fails_closed : Script ()
 test_stock_cancellation_reverse_split_on_issuance_day_fails_closed = do
   env <- cancellationBook
   recordSplit env "TX_STOCK_REVERSE_SPLIT_ON_ISSUANCE_DATE" "CLS-A" 1.0 2.0 (jan 1)
-  applyOpsFails env "stale split epoch on security SEC-1"
+  updateOpsFails env "security SEC-1 is stale"
     [cancel (mkCancellation "TX_STOCK_CANCEL_AFTER_SAME_DAY_REVERSE_SPLIT" (jan 2) 75.0 (Some "SEC-1-R")) (Some (balanceOf "SEC-1-R" (jan 2) 25.0))]
 
 -- =============================================================================
@@ -235,11 +237,11 @@ test_stock_cancellation_ensure_refuses_invalid_data : Script ()
 test_stock_cancellation_ensure_refuses_invalid_data = do
   env <- cancellationBook
   let whole = mkCancellation "CXL-1" (jan 2) 100.0 None
-  applyOpsFails env "precondition" [cancel (mkCancellation "CXL-1" (jan 2) (-1.0) (Some "SEC-1-R")) (Some (balanceOf "SEC-1-R" (jan 2) 101.0))]
-  applyOpsFails env "precondition" [cancel (mkCancellation "CXL-1" (jan 2) 10.0 (Some "")) (Some (balanceOf "" (jan 2) 90.0))]
-  applyOpsFails env "an empty ID cannot be claimed" [cancel (whole with id = "") None]
-  applyOpsFails env "no active state for security  in this write" [cancel (whole with security_id = "") None]
-  hasState env "SEC-1" >>= (=== True)
+  updateOpsFails env "precondition" [cancel (mkCancellation "CXL-1" (jan 2) (-1.0) (Some "SEC-1-R")) (Some (balanceOf "SEC-1-R" (jan 2) 101.0))]
+  updateOpsFails env "precondition" [cancel (mkCancellation "CXL-1" (jan 2) 10.0 (Some "")) (Some (balanceOf "" (jan 2) 90.0))]
+  updateOpsFails env "an empty ID cannot be claimed" [cancel (whole with id = "") None]
+  updateOpsFails env "no lot of security " [cancel (whole with security_id = "") None]
+  isOpen env "SEC-1" >>= (=== True)
 
 test_stock_cancellation_validator_branches : Script ()
 test_stock_cancellation_validator_branches = do

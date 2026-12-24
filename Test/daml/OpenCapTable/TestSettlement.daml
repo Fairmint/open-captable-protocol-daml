@@ -7,13 +7,12 @@ import qualified DA.Date as D
 import DA.Optional (isNone)
 import Daml.Script
 
-import Fairmint.OpenCapTable.Apply hiding (applyOperation)
 import Fairmint.OpenCapTable.CapTable
 import Fairmint.OpenCapTable.Holds hiding (placeHolds, cancelHolds, settle)
 import Fairmint.OpenCapTable.Ids
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.Restate (RestateOperation(..))
-import Fairmint.OpenCapTable.State
+import Fairmint.OpenCapTable.Update (UpdateOperation(..))
+import Fairmint.OpenCapTable.StockLot
 import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
 import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
 import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
@@ -47,16 +46,16 @@ test_settlement_partial_draw = do
   r.stock_class_id === "CLS-A"
   r.quantity === 60.0
   [SettleDrawResult with transfer_id; buyer_security_id; balance_security_id = Some bal] <- pure r.lots
-  -- IDs derive from the source state's security ID and seq (1 after the hold placement).
-  transfer_id === derived env "S-A1" 1 DerivedRoleEvent 0
-  buyer_security_id === derived env "S-A1" 1 DerivedRoleResultingSecurity 0
-  bal === derived env "S-A1" 1 DerivedRoleBalanceSecurity 0
-  hasState env "S-A1" >>= (=== False)
-  b <- stateOf env buyer_security_id
+  -- IDs derive from the source lot's security ID and seq (1 after the hold placement).
+  transfer_id === derived env "S-A1" 1 DerivedRoleTransfer
+  buyer_security_id === derived env "S-A1" 1 DerivedRoleResultingSecurity
+  bal === derived env "S-A1" 1 DerivedRoleBalanceSecurity
+  isOpen env "S-A1" >>= (=== False)
+  b <- lotOf env buyer_security_id
   b.quantity === 60.0
-  b.vesting === StockVestingNone
+  b.vesting === LotVestingNone
   b.holds === []
-  rest <- stateOf env bal
+  rest <- lotOf env bal
   rest.quantity === 540.0
   rest.holds === []
   rest.delivery === None
@@ -67,12 +66,12 @@ test_settlement_partial_draw = do
   t.ocf_data.resulting_security_ids === [buyer_security_id]
   t.ocf_data.balance_security_id === Some bal
   -- Cost bases: 180.00 on the buyer's issuance, 600 × 540 / 600 = 540.00 on the balance.
-  bi <- issuanceCidOf env b.origin_transaction_id
+  bi <- issuanceCidOf env b.issuance_id
   Some bIss <- queryContractId env.transfer_agent bi
   bIss.ocf_data.cost_basis === Some (usd 180.0)
   bIss.ocf_data.share_price === usd 3.0
   bIss.ocf_data.custom_id === "BUY-S-A1"
-  ri <- issuanceCidOf env rest.origin_transaction_id
+  ri <- issuanceCidOf env rest.issuance_id
   Some rIss <- queryContractId env.transfer_agent ri
   rIss.ocf_data.cost_basis === Some (usd 540.0)
 
@@ -85,9 +84,9 @@ test_settlement_full_draw_has_no_balance = do
   draw <- drawLot env "S-A2" 400.0 1.5 []
   buyer <- buyerB env
   r <- settle env "T-9" tradeDay buyer [SettleDraw draw]
-  [SettleDrawResult with balance_security_id; balance_state] <- pure r.lots
+  [SettleDrawResult with balance_security_id; balance_lot] <- pure r.lots
   isNone balance_security_id === True
-  isNone balance_state === True
+  isNone balance_lot === True
 
 test_settlement_draw_checks : Script ()
 test_settlement_draw_checks = do
@@ -107,7 +106,7 @@ test_settlement_draw_checks = do
   seller <- SettleBuyerExisting <$> stakeholderCidOf env "SH-A"
   settleFails env "the same stakeholder" "T-1" tradeDay seller [SettleDraw draw]
   other <- issuanceCidOf env "ISS-S-A2"
-  settleFails env "is not the origin" "T-1" tradeDay buyer [SettleDraw draw with origin_issuance = other]
+  settleFails env "is not security S-A1's" "T-1" tradeDay buyer [SettleDraw draw with issuance_cid = other]
 
 test_settlement_new_buyer_stakeholder : Script ()
 test_settlement_new_buyer_stakeholder = do
@@ -126,7 +125,7 @@ test_settlement_new_buyer_id_must_be_free = do
 test_settlement_two_lots_and_a_cancel : Script ()
 test_settlement_two_lots_and_a_cancel = do
   env <- standardBook
-  _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-A3" "SH-A" "CLS-A" 50.0 d2024)]
+  _ <- writeRecords env [OcfRecordDataStockIssuance (issuance "S-A3" "SH-A" "CLS-A" 50.0 d2024)]
   onDate tradeDay
   l1 <- settlementLot env "S-A1" 100.0
   l2 <- settlementLot env "S-A2" 100.0
@@ -139,7 +138,7 @@ test_settlement_two_lots_and_a_cancel = do
     [SettleDraw d1, SettleDraw d2, SettleCancel CancelHold with security_id = "S-A3"; hold_id = h3.hold_id; reason_text = "undrawn"]
   r.quantity === 150.0
   length r.lots === 3
-  s3 <- stateOf env "S-A3"
+  s3 <- lotOf env "S-A3"
   s3.holds === []
   let drawnPrices = concatMap (\l -> case l of
         SettleDrawResult with share_price -> [share_price]
@@ -156,7 +155,7 @@ test_settlement_cancels_only_its_settlement_holds = do
   buyer <- buyerB env
   settleFails env "is not a settlement hold under T-1" "T-1" tradeDay buyer
     [SettleDraw draw, SettleCancel CancelHold with security_id = "S-A2"; hold_id = stop.hold_id; reason_text = "undrawn"]
-  s2 <- stateOf env "S-A2"
+  s2 <- lotOf env "S-A2"
   map (.hold_type) s2.holds === [OcfHoldTypeStopTransfer]
   _ <- settle env "T-1" tradeDay buyer [SettleDraw draw]
   pure ()
@@ -164,7 +163,7 @@ test_settlement_cancels_only_its_settlement_holds = do
 test_settlement_lots_of_one_stakeholder_and_class : Script ()
 test_settlement_lots_of_one_stakeholder_and_class = do
   env <- standardBook
-  _ <- applyRecords env [OcfRecordDataStakeholder (stakeholderData "SH-C"), OcfRecordDataStockIssuance (issuance "S-C1" "SH-C" "CLS-A" 50.0 d2024)]
+  _ <- writeRecords env [OcfRecordDataStakeholder (stakeholderData "SH-C"), OcfRecordDataStockIssuance (issuance "S-C1" "SH-C" "CLS-A" 50.0 d2024)]
   onDate tradeDay
   l1 <- settlementLot env "S-A1" 10.0
   lc <- settlementLot env "S-C1" 10.0
@@ -202,7 +201,7 @@ test_settlement_tranche_lot_balance = do
         , OcfVesting with amount = 25.0; date = D.date 2025 D.Jul 1
         , OcfVesting with amount = 25.0; date = D.date 2025 D.Oct 1
         ]
-  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "S-T1" "SH-A" "CLS-A" 100.0 d2024) with vestings = tranches)]
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((issuance "S-T1" "SH-A" "CLS-A" 100.0 d2024) with vestings = tranches)]
   onDate tradeDay
   lot <- settlementLot env "S-T1" 30.0
   _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" tradeDay [lot]
@@ -212,9 +211,9 @@ test_settlement_tranche_lot_balance = do
   settleFails env "the ledger's to compute" "T-1" tradeDay buyer [SettleDraw draw with balance_vestings = tranches]
   r <- settle env "T-1" tradeDay buyer [SettleDraw draw]
   [SettleDrawResult with balance_security_id = Some bal] <- pure r.lots
-  rest <- stateOf env bal
+  rest <- lotOf env bal
   rest.quantity === 70.0
-  rest.vesting === StockVestingTranches
+  rest.vesting === LotVestingTranches
     [ OcfVesting with amount = 20.0; date = D.date 2025 D.Apr 1
     , OcfVesting with amount = 25.0; date = D.date 2025 D.Jul 1
     , OcfVesting with amount = 25.0; date = D.date 2025 D.Oct 1
@@ -225,9 +224,9 @@ test_settlement_tranche_lot_balance = do
 test_settlement_terms_lot_balance : Script ()
 test_settlement_terms_lot_balance = do
   env <- standardBook
-  _ <- applyRecords env [OcfRecordDataVestingTerms vestingTerms4y]
-  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "S-V1" "SH-A" "CLS-A" 100.0 d2024) with vesting_terms_id = Some "VT-4Y")]
-  _ <- applyOps env [ApplyVestingSnapshot with security_id = "S-V1"; as_of = D.date 2025 D.Mar 1; vested = 40.0]
+  _ <- writeRecords env [OcfRecordDataVestingTerms vestingTerms4y]
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((issuance "S-V1" "SH-A" "CLS-A" 100.0 d2024) with vesting_terms_id = Some "VT-4Y")]
+  _ <- updateOps env [UpdateVestingSnapshot with security_id = "S-V1"; as_of = D.date 2025 D.Mar 1; vested = 40.0]
   onDate tradeDay
   lot <- settlementLot env "S-V1" 41.0
   placeHoldsFails env "at most its vested" OcfHoldTypeRegisterSettlement "T-1" tradeDay [lot]
@@ -246,12 +245,12 @@ test_settlement_terms_lot_balance = do
   draw <- drawLot env "S-V1" 30.0 1.0 good
   r <- settle env "T-1" tradeDay buyer [SettleDraw draw]
   [SettleDrawResult with balance_security_id = Some bal] <- pure r.lots
-  rest <- stateOf env bal
-  rest.vesting === StockVestingTranches good
+  rest <- lotOf env bal
+  rest.vesting === LotVestingTranches good
   rest.snapshot === None
 
 -- The result carries the delivered terms the desk checks against the accepted terms before it pays,
--- and a trade's draw settles once: the draw consumed its lot, so a second settle finds no state.
+-- and a trade's draw settles once: the draw ended its lot, so a second settle finds it ended.
 test_settlement_result_carries_delivered_terms : Script ()
 test_settlement_result_carries_delivered_terms = do
   env <- tradeBook
@@ -266,7 +265,7 @@ test_settlement_result_carries_delivered_terms = do
   r.quantity === 60.0
   [SettleDrawResult with share_price] <- pure r.lots
   share_price === usd 3.0
-  settleFails env "no active state for security S-A1" "T-1" tradeDay buyer [SettleDraw draw]
+  settleFails env "security S-A1 was ended by TX_STOCK_TRANSFER" "T-1" tradeDay buyer [SettleDraw draw]
 
 test_settlement_only_ta_settles : Script ()
 test_settlement_only_ta_settles = do
@@ -279,63 +278,66 @@ test_settlement_only_ta_settles = do
   submitMustFail env.system_operator do
     exerciseCmd env.cap_table CapTable_Settle with inputs; settlement_id = "T-1"; date = tradeDay; buyer; lots = [SettleDraw draw]
 
--- A hold or draw copies the lot's origin issuance, so a restatement cannot leave it naming another
--- stakeholder than the lot's: not while the lot is on hold, whose stakeholder stays, nor by editing
--- the record alone.
-test_settlement_origin_must_agree_with_the_lot : Script ()
-test_settlement_origin_must_agree_with_the_lot = do
+-- A hold or draw copies the lot's issuance, which always names the lot's stakeholder: neither changes
+-- while the lot is on hold, and otherwise the two change together.
+test_settlement_issuance_agrees_with_the_lot : Script ()
+test_settlement_issuance_agrees_with_the_lot = do
   env <- tradeBook
-  let sellerOf sec q = RestateEdit (OcfRecordDataStockIssuance (issuance sec "SH-B" "CLS-A" q d2024))
-  held <- stateOf env "S-A1"
-  restateOpsFails env "a restatement corrects both" [sellerOf "S-A1" 600.0]
-  restateOpsFails env "keeps its stakeholder" [sellerOf "S-A1" 600.0, RestateSetState (restatementOf held) with stakeholder_id = "SH-B"]
-  s <- stateOf env "S-A2"
-  _ <- restateOps env [sellerOf "S-A2" 400.0, RestateSetState (restatementOf s) with stakeholder_id = "SH-B"]
+  let sellerOf sec q = UpdateEdit (OcfRecordDataStockIssuance (issuance sec "SH-B" "CLS-A" q d2024))
+  updateOpsFails env "carries an open hold, so its issuance keeps its stakeholder" [sellerOf "S-A1" 600.0]
+  _ <- updateOps env [sellerOf "S-A2" 400.0]
   lot <- settlementLot env "S-A2" 10.0
   [r] <- placeHolds env OcfHoldTypeRegisterSettlement "T-2" tradeDay [lot]
   r.stakeholder_id === "SH-B"
 
--- The origin of a lot a trade sold is never deleted: its hold records name it, and the transfer a
--- register choice wrote consumed it.
+-- The issuance of a lot a trade sold is never deleted: its hold records name it, and the transfer that
+-- ended it is never deleted either.
 test_settlement_origin_of_a_sold_lot_is_never_deleted : Script ()
 test_settlement_origin_of_a_sold_lot_is_never_deleted = do
   env <- tradeBook
   draw <- drawLot env "S-A1" 60.0 3.0 []
   buyer <- buyerB env
   _ <- settle env "T-1" tradeDay buyer [SettleDraw draw]
-  restateOpsFails env "has hold history" [RestateDelete (stockIssuanceKey "ISS-S-A1")]
+  updateOpsFails env "was ended by TX_STOCK_TRANSFER" [UpdateDelete (stockIssuanceKey "ISS-S-A1")]
 
--- While a lot carries a settlement hold, its tranches keep covering its quantity.
-test_settlement_hold_keeps_full_cover : Script ()
-test_settlement_hold_keeps_full_cover = do
+-- A settlement hold needs tranches that cover its lot, so a correction that leaves them covering less
+-- voids it.
+test_settlement_hold_needs_full_cover : Script ()
+test_settlement_hold_needs_full_cover = do
   env <- standardBook
   let early = OcfVesting with amount = 400.0; date = D.date 2024 D.Jun 1
-      late = OcfVesting with amount = 600.0; date = D.date 2026 D.Jun 1
-  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "S-T" "SH-A" "CLS-A" 1000.0 d2024) with vestings = [early, late])]
+      late amount = OcfVesting with amount; date = D.date 2026 D.Jun 1
+      last = OcfVesting with amount = 300.0; date = D.date 2027 D.Jun 1
+      correct s ts = UpdateCorrectLot (correctionOf s) with vesting = Some (LotVestingTranches ts)
+      voided = map (.void) . (.holds) <$> lotOf env "S-T"
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((issuance "S-T" "SH-A" "CLS-A" 1000.0 d2024) with vestings = [early, late 600.0])]
   onDate tradeDay
   lot <- settlementLot env "S-T" 300.0
   _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" tradeDay [lot]
-  s <- stateOf env "S-T"
-  restateOpsFails env "precondition" [RestateSetState (restatementOf s) with vesting = StockVestingTranches [early]]
-  _ <- restateOps env [RestateSetState (restatementOf s) with vesting = StockVestingTranches [early, (late with amount = 300.0), (OcfVesting with amount = 300.0; date = D.date 2027 D.Jun 1)]]
-  pure ()
+  s <- lotOf env "S-T"
+  _ <- updateOps env [correct s [early, late 300.0, last]]
+  voided >>= (=== [False])
+  _ <- updateOps env [correct s [early]]
+  voided >>= (=== [True])
+  -- A void hold never comes back: the TA cancels it and places another.
+  _ <- updateOps env [correct s [early, late 600.0]]
+  voided >>= (=== [True])
 
 -- An OCF-valid schedule of only zero tranches vests nothing, also when the issuance names vesting
--- terms (present vestings govern): no settlement hold goes on the lot, no draw takes its shares,
--- and a held lot cannot be restated onto such a schedule.
+-- terms (present vestings govern): no settlement hold goes on the lot and no draw takes its shares.
 test_settlement_all_zero_tranches_draw_nothing : Script ()
 test_settlement_all_zero_tranches_draw_nothing = do
   env <- tradeBook
-  _ <- applyRecords env [OcfRecordDataVestingTerms vestingTerms4y]
+  _ <- writeRecords env [OcfRecordDataVestingTerms vestingTerms4y]
   let zero = OcfVesting with amount = 0.0; date = d2024
-  _ <- applyRecords env
+  _ <- writeRecords env
     [ OcfRecordDataStockIssuance ((issuance "S-Z" "SH-A" "CLS-A" 100.0 d2024) with vestings = [zero])
     , OcfRecordDataStockIssuance ((issuance "S-ZT" "SH-A" "CLS-A" 100.0 d2024) with
         vestings = [zero, zero with date = D.date 2025 D.Jan 1]; vesting_terms_id = Some "VT-4Y")
     ]
   forA_ ["S-Z", "S-ZT"] \sec -> do
-    s <- stateOf env sec
-    s.vesting === StockVestingTranches []
+    s <- lotOf env sec
+    s.vesting === LotVestingTranches []
     vestedAt s tradeDay === 0.0
     lot <- settlementLot env sec 1.0
     placeHoldsFails env "covering less than its quantity" OcfHoldTypeRegisterSettlement ("T-" <> sec) tradeDay [lot]
@@ -343,16 +345,13 @@ test_settlement_all_zero_tranches_draw_nothing = do
     draw <- drawLot env "S-A1" 1.0 1.0 []
     buyer <- buyerB env
     settleFails env ("is not open on security " <> sec) "T-1" tradeDay buyer [SettleDraw draw with security_id = sec]
-  -- A lot that carries a settlement hold cannot be restated onto a schedule that vests nothing.
-  held <- stateOf env "S-A1"
-  restateOpsFails env "precondition" [RestateSetState (restatementOf held) with vesting = StockVestingTranches []]
 
 -- The shared floor function is exact far beyond 10^18: a 2,000,000,000-share lot with a cost
 -- basis of 3,000,000,000.00 USD keeps 2,999,999,998.50 USD on the balance of a one-share draw.
 test_settlement_floor_on_a_large_lot : Script ()
 test_settlement_floor_on_a_large_lot = do
   env <- standardBook
-  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "S-BIG" "SH-A" "CLS-A" 2000000000.0 d2024) with cost_basis = Some (usd 3000000000.0))]
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((issuance "S-BIG" "SH-A" "CLS-A" 2000000000.0 d2024) with cost_basis = Some (usd 3000000000.0))]
   onDate tradeDay
   lot <- settlementLot env "S-BIG" 1.0
   _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-BIG" tradeDay [lot]
@@ -361,26 +360,25 @@ test_settlement_floor_on_a_large_lot = do
   buyer <- buyerB env
   r <- settle env "T-BIG" tradeDay buyer [SettleDraw draw]
   [SettleDrawResult with balance_security_id = Some bal] <- pure r.lots
-  rest <- stateOf env bal
+  rest <- lotOf env bal
   rest.quantity === 1999999999.0
-  restIssuance <- issuanceCidOf env rest.origin_transaction_id
+  restIssuance <- issuanceCidOf env rest.issuance_id
   Some ri <- queryContractId env.transfer_agent restIssuance
   ri.ocf_data.cost_basis === Some (usd 2999999998.5)
 
--- A restatement cannot end a buyer's lot by pointing it at an unrelated record it deletes.
-test_settlement_buyer_lot_is_not_ended_by_a_restatement : Script ()
-test_settlement_buyer_lot_is_not_ended_by_a_restatement = do
+-- Nor is a buyer's issuance deleted, or its lot changed to another holder's.
+test_settlement_buyer_lot_is_never_deleted : Script ()
+test_settlement_buyer_lot_is_never_deleted = do
   env <- tradeBook
   draw <- drawLot env "S-A1" 60.0 3.0 []
   buyer <- buyerB env
   r <- settle env "T-1" tradeDay buyer [SettleDraw draw]
-  [SettleDrawResult with buyer_security_id] <- pure r.lots
-  bought <- stateOf env buyer_security_id
-  _ <- applyRecords env [OcfRecordDataStakeholder (stakeholderData "SH-X")]
-  restateOpsFails env "keeps its origin transaction"
-    [RestateSetState ((restatementOf bought) with origin_transaction_id = "SH-X"), RestateDelete (ObjectKey OcfObjectTypeStakeholder "SH-X"), RestateEndState buyer_security_id]
-  restateOpsFails env "was written by a register choice" [RestateDelete (stockIssuanceKey bought.origin_transaction_id), RestateEndState buyer_security_id]
-  hasState env buyer_security_id >>= (=== True)
+  [SettleDrawResult with buyer_security_id; transfer_id; buyer_issuance_id] <- pure r.lots
+  let never = "was written by a settlement and is never corrected"
+  updateOpsFails env never [UpdateDelete (stockIssuanceKey buyer_issuance_id)]
+  updateOpsFails env never [UpdateDelete (ObjectKey OcfObjectTypeTxStockTransfer transfer_id)]
+  updateOpsFails env never [UpdateEdit (OcfRecordDataStockIssuance ((issuance buyer_security_id "SH-A" "CLS-A" 60.0 tradeDay) with id = buyer_issuance_id))]
+  isOpen env buyer_security_id >>= (=== True)
 
 -- Helpers
 

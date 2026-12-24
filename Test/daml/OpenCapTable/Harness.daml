@@ -5,11 +5,11 @@ import DA.Action (unless)
 import qualified DA.Date as D
 import qualified DA.Map as Map
 import qualified DA.Text as T
+import DA.Optional (isNone)
 import DA.Time (time)
 import Daml.Script
 
 import Fairmint.OpenCapTableApi.OcfObject (OcfObject, OcfObjectView(..))
-import Fairmint.OpenCapTable.Apply hiding (applyOperation)
 import Fairmint.OpenCapTable.Book (BookInputs(..), BookResult(..))
 import Fairmint.OpenCapTable.CapTable
 import Fairmint.OpenCapTable.Holds hiding (placeHolds, cancelHolds, settle)
@@ -19,9 +19,11 @@ import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.Numeric (floorMulDiv)
 import Fairmint.OpenCapTable.OcpFactory
 import Fairmint.OpenCapTable.References (stockIssuanceKey)
-import Fairmint.OpenCapTable.Restate (RestateOperation(..), StateRestatement(..))
-import Fairmint.OpenCapTable.Update (UpdateOperation(..))
-import Fairmint.OpenCapTable.State
+import Fairmint.OpenCapTable.Update (LotCorrection(..), UpdateOperation(..))
+import Fairmint.OpenCapTable.OcfIdShard (OcfIdShard(..))
+import Fairmint.OpenCapTable.StockClassSplits
+import Fairmint.OpenCapTable.NonStockSecurity (NonStockSecurity)
+import Fairmint.OpenCapTable.StockLot
 import Fairmint.OpenCapTable.Types.Core (Context(..))
 import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..), ocfObjectTypeValue)
 import Fairmint.OpenCapTable.Types.Monetary (OcfMonetary(..))
@@ -108,36 +110,52 @@ secondCapTable env = newCapTable env.system_operator env.issuer env.transfer_age
 -- ACTIVE CONTRACT SET
 -- =============================================================================
 
-statesOf : Env -> Script [(ContractId StockSecurity, StockSecurity)]
-statesOf env = filter (\(_, s) -> s.context == env.ctx) <$> query @StockSecurity env.transfer_agent
+lotsOf : Env -> Script [(ContractId StockLot, StockLot)]
+lotsOf env = filter (\(_, s) -> s.context == env.ctx) <$> query @StockLot env.transfer_agent
 
-stateOf : Env -> Text -> Script StockSecurity
-stateOf env sec = do
-  ss <- filter (\(_, s) -> s.security_id == sec) <$> statesOf env
+lotOf : Env -> Text -> Script StockLot
+lotOf env sec = do
+  ss <- filter (\(_, s) -> s.security_id == sec) <$> lotsOf env
   case ss of
     [(_, s)] -> pure s
-    [] -> fail ("no active state for " <> sec)
-    _ -> fail ("several active states for " <> sec)
+    [] -> fail ("no lot for " <> sec)
+    _ -> fail ("several lots for " <> sec)
 
-stateCidOf : Env -> Text -> Script (ContractId StockSecurity)
-stateCidOf env sec = do
-  ss <- filter (\(_, s) -> s.security_id == sec) <$> statesOf env
+lotCidOf : Env -> Text -> Script (ContractId StockLot)
+lotCidOf env sec = do
+  ss <- filter (\(_, s) -> s.security_id == sec) <$> lotsOf env
   case ss of
     [(cid, _)] -> pure cid
-    _ -> fail ("expected one active state for " <> sec)
+    _ -> fail ("expected one lot for " <> sec)
 
-hasState : Env -> Text -> Script Bool
-hasState env sec = any (\(_, s) -> s.security_id == sec) <$> statesOf env
+-- | Whether a security has a lot that no event has ended.
+isOpen : Env -> Text -> Script Bool
+isOpen env sec = any (\(_, s) -> s.security_id == sec && isNone s.ended) <$> lotsOf env
 
-epochsOf : Env -> Script [(ContractId StockClassEpoch, StockClassEpoch)]
-epochsOf env = filter (\(_, e) -> e.context == env.ctx) <$> query @StockClassEpoch env.transfer_agent
+-- | Whether the register holds a lot, open or ended, for a security.
+hasLot : Env -> Text -> Script Bool
+hasLot env sec = any (\(_, s) -> s.security_id == sec) <$> lotsOf env
 
-epochOf : Env -> Text -> Script (ContractId StockClassEpoch, StockClassEpoch)
-epochOf env cls = do
-  es <- filter (\(_, e) -> e.stock_class_id == cls) <$> epochsOf env
+-- | The contracts of the book's convertibles, warrants and equity compensation securities.
+nonStockOf : Env -> Script [(ContractId NonStockSecurity, NonStockSecurity)]
+nonStockOf env = filter (\(_, x) -> x.context == env.ctx) <$> query @NonStockSecurity env.transfer_agent
+
+nonStockSecurityOf : Env -> Text -> Script NonStockSecurity
+nonStockSecurityOf env sec = do
+  xs <- filter (\(_, x) -> x.security_id == sec) <$> nonStockOf env
+  case xs of
+    [(_, x)] -> pure x
+    _ -> fail ("expected one contract for " <> sec)
+
+classSplitsOf : Env -> Script [(ContractId StockClassSplits, StockClassSplits)]
+classSplitsOf env = filter (\(_, e) -> e.context == env.ctx) <$> query @StockClassSplits env.transfer_agent
+
+splitsOf : Env -> Text -> Script (ContractId StockClassSplits, StockClassSplits)
+splitsOf env cls = do
+  es <- filter (\(_, e) -> e.stock_class_id == cls) <$> classSplitsOf env
   case es of
     [e] -> pure e
-    _ -> fail ("expected one active epoch for " <> cls)
+    _ -> fail ("expected one splits contract for " <> cls)
 
 shardsOf : Env -> Script [(ContractId OcfIdShard, OcfIdShard)]
 shardsOf env = filter (\(_, s) -> s.context == env.ctx) <$> query @OcfIdShard env.transfer_agent
@@ -181,48 +199,54 @@ issuanceCidOf env objectId = do
     OcfRecordCidStockIssuance cid -> pure cid
     _ -> fail (objectId <> " is not a stock issuance")
 
--- | Every active contract of the book a write could need: all states, epochs, shards and records.
+-- | Every active contract of the book a write could need: all securities, class splits, shards and records.
 allInputs : Env -> Script BookInputs
 allInputs env = do
-  states <- map fst <$> statesOf env
-  epochs <- map fst <$> epochsOf env
+  lots <- map fst <$> lotsOf env
+  class_splits <- map fst <$> classSplitsOf env
   shards <- map fst <$> shardsOf env
   records <- map fst <$> recordsOf env
-  pure BookInputs with states; epochs; shards; records
+  non_stock <- map fst <$> nonStockOf env
+  pure BookInputs with lots; non_stock; class_splits; shards; records
 
 -- | The book's contracts as a caller holds them after one read, keyed as a write's result names
 -- its replacements. `advance` keeps it current from results alone, without reading the ledger
 -- again, as a caller that does not refetch between writes.
 data Snapshot = Snapshot
   with
-    states : [(ContractId StockSecurity, Text)]
-    epochs : [(ContractId StockClassEpoch, Text)]
+    lots : [(ContractId StockLot, Text)]
+    non_stock : [(ContractId NonStockSecurity, Text)]
+    class_splits : [(ContractId StockClassSplits, Text)]
     shards : [(ContractId OcfIdShard, Text)]
     records : [OcfRecordCid]
   deriving (Eq, Show)
 
 snapshotOf : Env -> Script Snapshot
 snapshotOf env = do
-  states <- map (\(cid, s) -> (cid, s.security_id)) <$> statesOf env
-  epochs <- map (\(cid, e) -> (cid, e.stock_class_id)) <$> epochsOf env
+  lots <- map (\(cid, s) -> (cid, s.security_id)) <$> lotsOf env
+  class_splits <- map (\(cid, e) -> (cid, e.stock_class_id)) <$> classSplitsOf env
   shards <- map (\(cid, sh) -> (cid, sh.prefix)) <$> shardsOf env
   records <- map fst <$> recordsOf env
-  pure Snapshot with states; epochs; shards; records
+  non_stock <- map (\(cid, x) -> (cid, x.security_id)) <$> nonStockOf env
+  pure Snapshot with lots; non_stock; class_splits; shards; records
 
 inputsOf : Snapshot -> BookInputs
 inputsOf snap = BookInputs with
-  states = map fst snap.states
-  epochs = map fst snap.epochs
+  lots = map fst snap.lots
+  non_stock = map fst snap.non_stock
+  class_splits = map fst snap.class_splits
   shards = map fst snap.shards
   records = snap.records
 
--- | The book after a write that archived no record, from its result and the securities it ended:
--- a shard is replaced by any created shard its prefix starts (a split's children).
-advance : [Text] -> BookResult -> Snapshot -> Snapshot
-advance ended r snap = Snapshot with
-  states = [ (cid, sec) | (cid, sec) <- snap.states, not (Map.member sec r.states), sec `notElem` ended ]
-    <> map (\(sec, cid) -> (cid, sec)) (Map.toList r.states)
-  epochs = [ e | e@(_, cls) <- snap.epochs, not (Map.member cls r.epochs) ] <> map (\(cls, cid) -> (cid, cls)) (Map.toList r.epochs)
+-- | The book after a write that archived no record, from its result: a shard is replaced by any
+-- created shard its prefix starts (a split's children).
+advance : BookResult -> Snapshot -> Snapshot
+advance r snap = Snapshot with
+  lots = [ l | l@(_, sec) <- snap.lots, not (Map.member sec r.lots) ] <> map (\(sec, cid) -> (cid, sec)) (Map.toList r.lots)
+  non_stock = [ x | x@(_, sec) <- snap.non_stock, not (Map.member sec r.non_stock) ]
+    <> map (\(sec, cid) -> (cid, sec)) (Map.toList r.non_stock)
+  class_splits = [ c | c@(_, cls) <- snap.class_splits, not (Map.member cls r.class_splits) ]
+    <> map (\(cls, cid) -> (cid, cls)) (Map.toList r.class_splits)
   shards = [ sh | sh@(_, p) <- snap.shards, not (any (p `T.isPrefixOf`) (Map.keys r.shards)) ]
     <> map (\(p, cid) -> (cid, p)) (Map.toList r.shards)
   records = snap.records <> Map.values r.records
@@ -255,57 +279,30 @@ updateWithFails env inputs expected ops =
   expectSubmitFailure expected env.transfer_agent (
     exerciseCmd env.cap_table CapTable_Update with batch_id = None; inputs; operations = ops)
 
-applyOps : Env -> [ApplyOperation] -> Script BookResult
-applyOps env ops = updateOps env (map UpdateCreate ops)
+-- | Writes a record that takes no outputs.
+write : OcfRecordData -> UpdateOperation
+write record = UpdateCreate with record; outputs = []
 
-applyWith : Env -> BookInputs -> [ApplyOperation] -> Script BookResult
-applyWith env inputs ops = updateWith env inputs (map UpdateCreate ops)
+writeRecords : Env -> [OcfRecordData] -> Script BookResult
+writeRecords env ds = updateOps env (map write ds)
 
--- | Submits creates with the given inputs and requires failure with a message containing `expected`.
-applyWithFails : Env -> BookInputs -> Text -> [ApplyOperation] -> Script ()
-applyWithFails env inputs expected ops =
-  expectSubmitFailure expected env.transfer_agent (
-    exerciseCmd env.cap_table CapTable_Update with batch_id = None; inputs; operations = map UpdateCreate ops)
+writeRecordsFails : Env -> Text -> [OcfRecordData] -> Script ()
+writeRecordsFails env expected ds = updateOpsFails env expected (map write ds)
 
-applyRecords : Env -> [OcfRecordData] -> Script BookResult
-applyRecords env ds = applyOps env (map ApplyRecord ds)
-
-applyOpsFails : Env -> Text -> [ApplyOperation] -> Script ()
-applyOpsFails env expected ops = updateOpsFails env expected (map UpdateCreate ops)
-
-applyRecordsFails : Env -> Text -> [OcfRecordData] -> Script ()
-applyRecordsFails env expected ds = applyOpsFails env expected (map ApplyRecord ds)
-
-restateOps : Env -> [RestateOperation] -> Script BookResult
-restateOps env ops = updateOps env (map UpdateCorrect ops)
-
-restateOpsFails : Env -> Text -> [RestateOperation] -> Script ()
-restateOpsFails env expected ops = updateOpsFails env expected (map UpdateCorrect ops)
-
--- | A state restated as it is, for a test to change what it corrects.
-restatementOf : StockSecurity -> StateRestatement
-restatementOf s = StateRestatement with
+-- | A lot's correction that states what the lot already says, for a test to change what it corrects.
+correctionOf : StockLot -> LotCorrection
+correctionOf s = LotCorrection with
   security_id = s.security_id
-  issue_date = s.issue_date
   last_event_date = s.last_event_date
-  origin_transaction_id = s.origin_transaction_id
-  quantity = s.quantity
-  stakeholder_id = s.stakeholder_id
-  stock_class_id = s.stock_class_id
-  vesting = s.vesting
+  vesting = Some s.vesting
   snapshot = s.snapshot
-  accelerated_since_snapshot = s.accelerated_since_snapshot
-  seq = None
-  hold_events_through = None
-  derived_ids = s.derived_ids
 
--- | Dates a lot with no open hold at `d`, with no split of its class between, as a dated event
--- would, but at any ledger date and leaving no record: a split recorded later and dated on or
--- before `d` finds it stale.
+-- | Dates a lot with no open hold at `d`, as a dated event would, but at any ledger date and leaving
+-- no record.
 dateLot : Env -> Text -> Date -> Script ()
 dateLot env sec d = do
-  s <- stateOf env sec
-  _ <- restateOps env [RestateSetState (restatementOf s) with last_event_date = d]
+  s <- lotOf env sec
+  _ <- updateOps env [UpdateCorrectLot ((correctionOf s) with last_event_date = d)]
   pure ()
 
 -- | A `CapTable_Update` in the named batch, as the TA, with every active contract as inputs.
@@ -359,19 +356,19 @@ placeHoldsWithFails env inputs expected holdType reference d lots =
     exerciseCmd env.cap_table CapTable_PlaceHolds with
       inputs; hold_type = holdType; reference; date = d; reason_text = "test hold " <> reference; lots)
 
--- | A settlement hold lot, with its origin issuance looked up from the state.
+-- | A settlement hold lot, with its origin issuance looked up from the lot.
 settlementLot : Env -> Text -> Decimal -> Script PlaceHoldLot
 settlementLot env sec q = do
-  s <- stateOf env sec
-  origin <- issuanceCidOf env s.origin_transaction_id
-  pure PlaceHoldLot with security_id = sec; quantity = Some q; origin_issuance = origin
+  s <- lotOf env sec
+  origin <- issuanceCidOf env s.issuance_id
+  pure PlaceHoldLot with security_id = sec; quantity = Some q; issuance_cid = origin
 
--- | A stop lot, with its origin issuance looked up from the state.
+-- | A stop lot, with its origin issuance looked up from the lot.
 stopLot : Env -> Text -> Script PlaceHoldLot
 stopLot env sec = do
-  s <- stateOf env sec
-  origin <- issuanceCidOf env s.origin_transaction_id
-  pure PlaceHoldLot with security_id = sec; quantity = None; origin_issuance = origin
+  s <- lotOf env sec
+  origin <- issuanceCidOf env s.issuance_id
+  pure PlaceHoldLot with security_id = sec; quantity = None; issuance_cid = origin
 
 -- | Places a stop on each security under one reference.
 placeStops : Env -> Text -> Date -> [Text] -> Script [PlaceHoldResult]
@@ -431,11 +428,11 @@ settleFails env expected reference d buyer lots = do
 -- the ledger expects.
 drawLot : Env -> Text -> Decimal -> Decimal -> [OcfVesting] -> Script DrawLot
 drawLot env sec q price balanceVestings = do
-  s <- stateOf env sec
+  s <- lotOf env sec
   hold <- case filter (\h -> h.hold_type == OcfHoldTypeRegisterSettlement) s.holds of
     [h] -> pure h
     _ -> fail ("expected one settlement hold on " <> sec)
-  originCid <- issuanceCidOf env s.origin_transaction_id
+  originCid <- issuanceCidOf env s.issuance_id
   origin <- queryContractId env.transfer_agent originCid
   src <- case origin of
     Some o -> pure o.ocf_data
@@ -453,7 +450,7 @@ drawLot env sec q price balanceVestings = do
         then fmap (\cb -> cb with amount = floorMulDiv cb.amount remaining s.quantity) src.cost_basis
         else None
     balance_vestings = balanceVestings
-    origin_issuance = originCid
+    issuance_cid = originCid
 
 -- | Requires the submission to fail with an error whose text contains `expected`.
 expectSubmitFailure : Text -> Party -> Commands a -> Script ()
@@ -557,7 +554,7 @@ split id cls n d dt = StockClassSplitOcfData with
 standardBook : Script Env
 standardBook = do
   env <- setupEnv
-  _ <- applyRecords env
+  _ <- writeRecords env
     [ OcfRecordDataStakeholder (stakeholderData "SH-A")
     , OcfRecordDataStakeholder (stakeholderData "SH-B")
     , OcfRecordDataStockClass (stockClass "CLS-A")
@@ -566,8 +563,8 @@ standardBook = do
     ]
   pure env
 
--- | The derived ID of an event on a state, as the ledger computes it.
-derived : Env -> Text -> Int -> DerivedRole -> Int -> Text
+-- | The derived ID of an event on a lot, as the ledger computes it.
+derived : Env -> Text -> Int -> DerivedRole -> Text
 derived env = deriveId env.ctx
 
 stakeholderCidOf : Env -> Text -> Script (ContractId Stakeholder)
