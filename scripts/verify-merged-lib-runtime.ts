@@ -21,6 +21,7 @@ const REQUIRED_RELATIVE_FILES = [
   'Fairmint/OpenCapTable/OcpFactory/module.js',
   'Fairmint/OpenCapTable/IssuerAuthorization/module.js',
   'Fairmint/OpenCapTable/StockLot/module.js',
+  'Fairmint/OpenCapTable/NonStockSecurity/module.js',
   'Fairmint/OpenCapTable/OCF/StockHold/module.js',
   'Fairmint/OpenCapTable/OCF/StockHoldCancellation/module.js',
   'Fairmint/OpenCapTableApi/OcfObject/module.js',
@@ -80,7 +81,7 @@ function assertOpenCapTableDarSubpathAndRootSeparation(): void {
     if (!idx.OCP_TEMPLATES || !idx.OCP_TEMPLATES.capTable) process.exit(7);
     if (!idx.OCP_TEMPLATES.issuerAuthorization) process.exit(11);
     if (!idx.OCP_TEMPLATES.ocpFactory) process.exit(12);
-    if (!idx.OCP_TEMPLATES.stockLot || !idx.OCP_TEMPLATES.stockClassSplits || !idx.OCP_TEMPLATES.ocfIdShard) process.exit(13);
+    if (!idx.OCP_TEMPLATES.stockLot || !idx.OCP_TEMPLATES.nonStockSecurity || !idx.OCP_TEMPLATES.stockClassSplits || !idx.OCP_TEMPLATES.ocfIdShard) process.exit(13);
     if (!idx.OCP_INTERFACES || !idx.OCP_INTERFACES.ocfObject || !idx.OCP_INTERFACES.registerContract) process.exit(14);
     if (!idx.Fairmint || !idx.Fairmint.OpenCapTable) process.exit(8);
     if (!idx.Fairmint.OpenCapTableApi) process.exit(16);

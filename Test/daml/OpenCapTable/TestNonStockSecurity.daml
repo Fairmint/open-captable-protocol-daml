@@ -1,0 +1,282 @@
+-- The contracts of convertibles, warrants and equity compensation securities (NonStockSecurity): what ends one, who writes one, and the records that name one, on stock lots too.
+module OpenCapTable.TestNonStockSecurity where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import qualified DA.Date as D
+import qualified DA.Map as Map
+import DA.Optional (isNone)
+import Daml.Script
+
+import Fairmint.OpenCapTable.CapTable
+import Fairmint.OpenCapTable.NonStockSecurity (SecurityEnd(..))
+import Fairmint.OpenCapTable.OcfRecords
+import Fairmint.OpenCapTable.References (stockIssuanceKey)
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
+import Fairmint.OpenCapTable.Update (UpdateOperation(..))
+import Fairmint.OpenCapTable.OCF.ConvertibleConversion (ConvertibleConversionOcfData(..))
+import Fairmint.OpenCapTable.OCF.EquityCompensationCancellation (EquityCompensationCancellationOcfData(..))
+import Fairmint.OpenCapTable.OCF.EquityCompensationExercise (EquityCompensationExerciseOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockAcceptance (StockAcceptanceOcfData(..))
+import Fairmint.OpenCapTable.OCF.WarrantAcceptance (WarrantAcceptanceOcfData(..))
+import Fairmint.OpenCapTable.OCF.WarrantCancellation (WarrantCancellationOcfData(..))
+import Fairmint.OpenCapTable.OCF.WarrantIssuance (WarrantIssuanceOcfData(..))
+import Fairmint.OpenCapTable.OCF.WarrantRetraction (WarrantRetractionOcfData(..))
+import Fairmint.OpenCapTable.OCF.WarrantTransfer (WarrantTransferOcfData(..))
+import OpenCapTable.Harness
+import OpenCapTable.WarrantConvertibleFixtures
+
+-- The warrant W-1, convertible C-1 and RSU grant E-1 of SH-A, on the standard book.
+book : Script Env
+book = do
+  env <- instrumentBook
+  _ <- writeRecords env [OcfRecordDataEquityCompensationIssuance (equityCompensationIssuance "EI-1" "E-1" "SH-A")]
+  pure env
+
+march : Int -> Date
+march = D.date 2025 D.Mar
+
+warrantOf : Text -> Text -> WarrantIssuanceOcfData
+warrantOf sec holder = (warrantIssuance ("WI-" <> sec) sec holder) with date = march 15
+
+issued : WarrantIssuanceOcfData -> OcfRecordData
+issued = OcfRecordDataWarrantIssuance
+
+transferred : Text -> Text -> [Text] -> Optional Text -> OcfRecordData
+transferred id sec resulting balance = OcfRecordDataWarrantTransfer WarrantTransferOcfData with
+  id; date = march 15; quantity = 40.0; security_id = sec; comments = []; resulting_security_ids = resulting
+  balance_security_id = balance; consideration_text = None
+
+cancelledOn : Date -> Text -> Text -> Optional Text -> OcfRecordData
+cancelledOn date id sec balance = OcfRecordDataWarrantCancellation WarrantCancellationOcfData with
+  id; date; quantity = 10.0; reason_text = "x"; security_id = sec; comments = []; balance_security_id = balance
+
+retractedOn : Date -> Text -> Text -> OcfRecordData
+retractedOn date id sec = OcfRecordDataWarrantRetraction WarrantRetractionOcfData with
+  id; date; reason_text = "x"; security_id = sec; comments = []
+
+accepted : Text -> Text -> OcfRecordData
+accepted id sec = OcfRecordDataWarrantAcceptance WarrantAcceptanceOcfData with id; date = march 20; security_id = sec; comments = []
+
+exerciseOf : Date -> Text -> [Text] -> OcfRecordData
+exerciseOf date id resulting = OcfRecordDataEquityCompensationExercise EquityCompensationExerciseOcfData with
+  id; date; quantity = 10.0; security_id = "E-1"; comments = []; resulting_security_ids = resulting
+  consideration_text = None
+
+transferKey : Text -> ObjectKey
+transferKey = ObjectKey OcfObjectTypeTxWarrantTransfer
+
+deleted : OcfObjectType -> Text -> UpdateOperation
+deleted object_type = UpdateDelete . ObjectKey object_type
+
+-- One whole transfer of W-1 into W-2 and the balance W-3.
+partialTransfer : [OcfRecordData]
+partialTransfer = [transferred "WT-1" "W-1" ["W-2"] (Some "W-3"), issued (warrantOf "W-2" "SH-B"), issued (warrantOf "W-3" "SH-A")]
+
+-- An issuance of any of the three gives its security one contract, which the write's result names.
+test_non_stock_contract_per_security : Script ()
+test_non_stock_contract_per_security = do
+  env <- book
+  xs <- map snd <$> nonStockOf env
+  forA_ xs \x -> (x.written_by, x.ended, x.references) === (None, None, 0)
+  w <- nonStockSecurityOf env "W-1"
+  (w.issuance.object_type, w.stakeholder_id) === (OcfObjectTypeTxWarrantIssuance, "SH-A")
+  c <- nonStockSecurityOf env "C-1"
+  c.issuance.object_type === OcfObjectTypeTxConvertibleIssuance
+  e <- nonStockSecurityOf env "E-1"
+  e.issuance.object_type === OcfObjectTypeTxEquityCompensationIssuance
+  r <- writeRecords env [issued (warrantOf "W-9" "SH-A")]
+  Map.keys r.non_stock === ["W-9"]
+  Map.keys r.lots === []
+
+-- A transfer ends its security for good: no second transfer, cancellation or retraction, and the
+-- securities it wrote come from it alone.
+test_non_stock_ends_once : Script ()
+test_non_stock_ends_once = do
+  env <- book
+  r <- writeRecords env partialTransfer
+  Map.keys r.non_stock === ["W-1", "W-2", "W-3"]
+  w1 <- nonStockSecurityOf env "W-1"
+  w1.ended === Some SecurityEnd with ended_by = transferKey "WT-1"; date = march 15
+  forA_ ["W-2", "W-3"] \sec -> do
+    w <- nonStockSecurityOf env sec
+    (w.written_by, w.ended) === (Some (transferKey "WT-1"), None)
+  let ended = "security W-1 was ended by TX_WARRANT_TRANSFER WT-1"
+  writeRecordsFails env ended [transferred "WT-2" "W-1" ["W-4"] None, issued (warrantOf "W-4" "SH-B")]
+  writeRecordsFails env ended [retractedOn (march 1) "WR-1" "W-1"]
+  writeRecordsFails env ended [cancelledOn (march 1) "WC-1" "W-1" (Some "W-4"), issued (warrantOf "W-4" "SH-A")]
+  -- Another transfer cannot claim a security this one wrote.
+  _ <- writeRecords env [issued (warrantOf "W-5" "SH-A")]
+  writeRecordsFails env "security W-2 already came from TX_WARRANT_TRANSFER WT-1" [transferred "WT-2" "W-5" ["W-2"] None]
+  -- Two in one write are refused too.
+  writeRecordsFails env "security W-5 was ended by TX_WARRANT_RETRACTION WR-1" [retractedOn (march 16) "WR-1" "W-5", retractedOn (march 16) "WR-2" "W-5"]
+  -- The securities it wrote go on.
+  _ <- writeRecords env [retractedOn (march 16) "WR-3" "W-2"]
+  pure ()
+
+-- A cancellation without a balance leaves the rest outstanding: OCF's schema lets a partial one leave
+-- the balance out. Such a record may not be dated after the end; entered late, with an earlier date, it may.
+test_non_stock_acts_until_the_end : Script ()
+test_non_stock_acts_until_the_end = do
+  env <- book
+  _ <- writeRecords env [cancelledOn (march 1) "WC-1" "W-1" None, cancelledOn (march 2) "WC-2" "W-1" None]
+  w <- nonStockSecurityOf env "W-1"
+  (w.ended, w.references) === (None, 2)
+  _ <- writeRecords env [retractedOn (march 10) "WR-1" "W-1"]
+  writeRecordsFails env "TX_WARRANT_CANCELLATION WC-3 is dated 2025-03-11, after TX_WARRANT_RETRACTION WR-1 ended security W-1 on 2025-03-10"
+    [cancelledOn (march 11) "WC-3" "W-1" None]
+  _ <- writeRecords env [cancelledOn (march 10) "WC-3" "W-1" None]
+  -- An acceptance or a vesting record is no use of the security: its date is free.
+  _ <- writeRecords env [accepted "WA-1" "W-1"]
+  (.references) <$> nonStockSecurityOf env "W-1" >>= (=== 4)
+
+-- A conversion ends the convertible and an exercise does not end the option; both may name securities
+-- that are records of their own.
+test_non_stock_conversion_and_exercise : Script ()
+test_non_stock_conversion_and_exercise = do
+  env <- book
+  let conversion id = OcfRecordDataConvertibleConversion ConvertibleConversionOcfData with
+        id; date = march 15; reason_text = "x"; security_id = "C-1"; trigger_id = convertibleTriggerId; comments = []
+        resulting_security_ids = ["S-NEW"]; balance_security_id = None; capitalization_definition = None; quantity_converted = None
+      stock = OcfRecordDataStockIssuance (issuance "S-NEW" "SH-A" "CLS-A" 100.0 (march 15))
+  _ <- writeRecords env [conversion "CC-1", stock]
+  writeRecordsFails env "security C-1 was ended by TX_CONVERTIBLE_CONVERSION CC-1" [conversion "CC-2"]
+  _ <- writeRecords env [exerciseOf (march 1) "EX-1" ["S-NEW"], exerciseOf (march 2) "EX-2" ["S-NEW"]]
+  e <- nonStockSecurityOf env "E-1"
+  (e.ended, e.references) === (None, 2)
+  s <- lotOf env "S-NEW"
+  (s.references, s.seq) === (3, 0)
+  updateOpsFails env "security S-NEW is named by other records (3); delete or correct them first" [UpdateDelete (stockIssuanceKey "ISS-S-NEW")]
+  writeRecordsFails env "TX_EQUITY_COMPENSATION_EXERCISE EX-3 is on security E-1, so it cannot result in it" [exerciseOf (march 2) "EX-3" ["E-1"]]
+  _ <- updateOps env
+    [ UpdateDelete (stockIssuanceKey "ISS-S-NEW"), deleted OcfObjectTypeTxConvertibleConversion "CC-1"
+    , deleted OcfObjectTypeTxEquityCompensationExercise "EX-1", UpdateEdit (exerciseOf (march 2) "EX-2" []) ]
+  hasLot env "S-NEW" >>= (=== False)
+  c <- nonStockSecurityOf env "C-1"
+  (c.ended, c.references) === (None, 0)
+
+-- OCF: the rest of a partial event "will remain outstanding to the same holder".
+test_non_stock_balance_keeps_its_holder : Script ()
+test_non_stock_balance_keeps_its_holder = do
+  env <- book
+  let foreign = "balance W-3 must stay with the source's holder"
+  writeRecordsFails env foreign
+    [transferred "WT-1" "W-1" ["W-2"] (Some "W-3"), issued (warrantOf "W-2" "SH-B"), issued (warrantOf "W-3" "SH-B")]
+  _ <- writeRecords env partialTransfer
+  -- Nor may a correction part them, on either side.
+  updateOpsFails env foreign [UpdateEdit (issued (warrantOf "W-3" "SH-B"))]
+  let source holder = UpdateEdit (issued (warrantIssuance "WI-1" "W-1" holder))
+  updateOpsFails env foreign [source "SH-B"]
+  _ <- updateOps env [source "SH-B", UpdateEdit (issued (warrantOf "W-3" "SH-B"))]
+  (.stakeholder_id) <$> nonStockSecurityOf env "W-3" >>= (=== "SH-B")
+  -- A resulting security's holder is free.
+  _ <- updateOps env [UpdateEdit (issued (warrantOf "W-2" "SH-A"))]
+  -- A transfer may list its balance among its results: it is one security.
+  _ <- writeRecords env [transferred "WT-2" "W-2" ["W-6", "W-7"] (Some "W-7"), issued (warrantOf "W-6" "SH-B"), issued (warrantOf "W-7" "SH-A")]
+  (.written_by) <$> nonStockSecurityOf env "W-7" >>= (=== Some (transferKey "WT-2"))
+
+-- Deleting the event reopens its source, and its outputs go only with it or after it.
+test_non_stock_event_deleted : Script ()
+test_non_stock_event_deleted = do
+  env <- book
+  _ <- writeRecords env partialTransfer
+  let gone sec = deleted OcfObjectTypeTxWarrantIssuance ("WI-" <> sec)
+      undo = deleted OcfObjectTypeTxWarrantTransfer "WT-1"
+  updateOpsFails env "security W-2 came from TX_WARRANT_TRANSFER WT-1; delete that record first" [gone "W-2"]
+  updateOpsFails env "security W-1 was ended by TX_WARRANT_TRANSFER WT-1; delete that record first" [gone "1"]
+  -- In any order, in one write.
+  _ <- updateOps env [gone "W-2", undo, gone "W-3"]
+  xs <- map ((.security_id) . snd) <$> nonStockOf env
+  ("W-2" `elem` xs, "W-3" `elem` xs) === (False, False)
+  isNone . (.ended) <$> nonStockSecurityOf env "W-1" >>= (=== True)
+  -- An output may also stay, as a security of its own.
+  _ <- writeRecords env partialTransfer
+  _ <- updateOps env [undo, retracted]
+  w <- nonStockSecurityOf env "W-2"
+  w.written_by === None
+  fmap (.ended_by) . (.ended) <$> nonStockSecurityOf env "W-1" >>= (=== Some (ObjectKey OcfObjectTypeTxWarrantRetraction "WR-1"))
+  where
+    retracted = write (retractedOn (march 16) "WR-1" "W-1")
+
+-- An edit gives up what the old record did and takes on what the new one does, and leaves what both say.
+test_non_stock_event_edited : Script ()
+test_non_stock_event_edited = do
+  env <- book
+  _ <- writeRecords env (partialTransfer <> [issued (warrantOf "W-4" "SH-B"), issued (warrantOf "W-5" "SH-A")])
+  _ <- updateOps env [UpdateEdit (transferred "WT-1" "W-1" ["W-4"] (Some "W-3"))]
+  (.written_by) <$> nonStockSecurityOf env "W-2" >>= (=== None)
+  (.written_by) <$> nonStockSecurityOf env "W-4" >>= (=== Some (transferKey "WT-1"))
+  _ <- updateOps env [UpdateEdit (transferred "WT-1" "W-5" ["W-4"] (Some "W-3"))]
+  isNone . (.ended) <$> nonStockSecurityOf env "W-1" >>= (=== True)
+  isNone . (.ended) <$> nonStockSecurityOf env "W-5" >>= (=== False)
+  -- One that moves an acceptance moves its reference.
+  _ <- writeRecords env [accepted "WA-1" "W-1"]
+  _ <- updateOps env [UpdateEdit (accepted "WA-1" "W-2")]
+  (.references) <$> nonStockSecurityOf env "W-1" >>= (=== 0)
+  (.references) <$> nonStockSecurityOf env "W-2" >>= (=== 1)
+
+-- An issuance deleted and written again under its security ID keeps the records on it; one that comes
+-- back as another instrument, or not at all, may have none.
+test_non_stock_issuance_replaced : Script ()
+test_non_stock_issuance_replaced = do
+  env <- book
+  _ <- writeRecords env [accepted "WA-1" "W-1", retractedOn (march 16) "WR-1" "W-1"]
+  let gone = deleted OcfObjectTypeTxWarrantIssuance "WI-1"
+      again = write (issued (warrantIssuance "WI-1B" "W-1" "SH-A"))
+      convertible = write (OcfRecordDataConvertibleIssuance (convertibleIssuance "CI-W" "W-1" "SH-A"))
+      ended = "security W-1 was ended by TX_WARRANT_RETRACTION WR-1; delete that record first"
+  updateOpsFails env ended [gone]
+  updateOpsFails env ended [gone, convertible]
+  _ <- updateOps env [gone, again]
+  w <- nonStockSecurityOf env "W-1"
+  (w.issuance.object_id, isNone w.ended, w.references) === ("WI-1B", False, 1)
+  -- An edit that moves the issuance to another security ID is the same.
+  updateOpsFails env ended [UpdateEdit (issued (warrantIssuance "WI-1B" "W-1X" "SH-A"))]
+  let undo = [deleted OcfObjectTypeTxWarrantRetraction "WR-1", deleted OcfObjectTypeTxWarrantAcceptance "WA-1"]
+  _ <- updateOps env (UpdateEdit (issued (warrantIssuance "WI-1B" "W-1X" "SH-A")) :: undo)
+  xs <- map ((.security_id) . snd) <$> nonStockOf env
+  ("W-1" `elem` xs, "W-1X" `elem` xs) === (False, True)
+  _ <- updateOps env [convertible]
+  (.issuance.object_type) <$> nonStockSecurityOf env "W-1" >>= (=== OcfObjectTypeTxConvertibleIssuance)
+
+-- A write that names a security brings its contract, whose reference count it changes.
+test_non_stock_needs_the_contract : Script ()
+test_non_stock_needs_the_contract = do
+  env <- book
+  inputs <- allInputs env
+  updateWithFails env (inputs with non_stock = []) "Warrant acceptance security not found: W-1" [write (accepted "WA-1" "W-1")]
+  _ <- writeRecords env [accepted "WA-1" "W-1"]
+  -- The contract as it was before that write is gone.
+  submitMustFail env.transfer_agent do
+    exerciseCmd env.cap_table CapTable_Update with
+      batch_id = None; inputs; operations = [write (accepted "WA-2" "W-1")]
+  now <- allInputs env
+  updateWithFails env (now with non_stock = []) "correcting TX_WARRANT_ACCEPTANCE WA-1 needs the contract of security W-1 in this write"
+    [deleted OcfObjectTypeTxWarrantAcceptance "WA-1"]
+  -- A correction that leaves the security alone does not need it.
+  let later = WarrantAcceptanceOcfData with id = "WA-1"; date = march 21; security_id = "W-1"; comments = []
+  _ <- updateWith env (now with non_stock = []) [UpdateEdit (OcfRecordDataWarrantAcceptance later)]
+  other <- secondCapTable env
+  theirs <- allInputs other
+  updateWithFails other (theirs with non_stock = now.non_stock) "belongs to another cap table" [write (OcfRecordDataStakeholder (stakeholderData "SH-X"))]
+
+-- The records on a stock lot keep its issuance too, without counting as a change of the lot.
+test_non_stock_stock_lot_references : Script ()
+test_non_stock_stock_lot_references = do
+  env <- book
+  before <- lotOf env "S-A1"
+  let acceptance sec = OcfRecordDataStockAcceptance StockAcceptanceOcfData with id = "SA-1"; date = march 15; security_id = sec; comments = []
+  _ <- writeRecords env [acceptance "S-A1"]
+  lotOf env "S-A1" >>= (=== (before with references = 1))
+  updateOpsFails env "security S-A1 is named by other records (1); delete or correct them first" [UpdateDelete (stockIssuanceKey "ISS-S-A1")]
+  _ <- updateOps env [UpdateDelete (stockIssuanceKey "ISS-S-A1"), deleted OcfObjectTypeTxStockAcceptance "SA-1"]
+  hasLot env "S-A1" >>= (=== False)
+
+-- An equity compensation cancellation that names no balance does not end the grant.
+test_non_stock_equity_compensation_partial_cancellation : Script ()
+test_non_stock_equity_compensation_partial_cancellation = do
+  env <- book
+  let cancellation = EquityCompensationCancellationOcfData with
+        id = "EC-1"; date = march 15; quantity = 40.0; reason_text = "x"; security_id = "E-1"; comments = []; balance_security_id = None
+  _ <- writeRecords env [OcfRecordDataEquityCompensationCancellation cancellation, exerciseOf (march 20) "EX-1" ["S-A1"]]
+  isNone . (.ended) <$> nonStockSecurityOf env "E-1" >>= (=== True)

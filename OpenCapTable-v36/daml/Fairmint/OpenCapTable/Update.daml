@@ -9,7 +9,7 @@ import DA.Action (foldlA, unless, when)
 import DA.Foldable (forA_)
 import DA.List (dedup)
 import qualified DA.Map as Map
-import DA.Optional (isNone)
+import DA.Optional (isNone, isSome)
 import qualified DA.Set as Set
 import qualified DA.Text as T
 import Fairmint.OpenCapTable.Book
@@ -20,12 +20,13 @@ import Fairmint.OpenCapTable.OCF.StockClassSplit (StockClassSplitOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.VestingAcceleration (VestingAccelerationOcfData(..))
 import Fairmint.OpenCapTable.References
+import Fairmint.OpenCapTable.SecurityUses
 import Fairmint.OpenCapTable.Splits (requireCurrent, scaleThrough)
 import Fairmint.OpenCapTable.StockClassSplits
 import Fairmint.OpenCapTable.StockEvents
 import Fairmint.OpenCapTable.StockLot
 import Fairmint.OpenCapTable.Types.Core (Context)
-import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..))
 import Fairmint.OpenCapTable.VestingState
 
 -- | One operation of a `CapTable_Update`. The operations run in order on one working set, so a later
@@ -65,16 +66,17 @@ update ctx inputs operations = do
   -- An event deleted after an operation marked it has no totals left.
   forA_ (Set.toList b.unchecked_events) \event ->
     unless (Set.member event b.touched && isNone (lookupRecordData event b)) (checkStockEvent b event)
-  forA_ (dedup (reverse b.requirements)) (checkRequirement b)
-  unless (Set.null b.uncorrected)
-    (abort ("a correction in this write changes what vests on " <> T.intercalate ", " (Set.toList b.uncorrected)
-      <> "; state it with UpdateCorrectLot"))
+  let uncorrected = filter (\sec -> isSome (lookupLot sec b)) (Set.toList b.uncorrected)
+  unless (null uncorrected)
+    (abort ("this write changes what vests on " <> T.intercalate ", " uncorrected <> "; state it with UpdateCorrectLot"))
   -- A write that has a class's splits leaves no open lot it changed behind them.
   forA_ (Map.values b.lots) \slot -> forA_ slot.current \s ->
     when (slot.dirty && isNone s.ended) $
       forA_ (Map.lookup s.stock_class_id b.class_splits >>= (.current)) \c ->
         liftEither (requireCurrent c.splits s)
-  flushBook b
+  applyUses b >>= checkReferences >>= flushBook
+  where
+    checkReferences b = b <$ forA_ (dedup (reverse b.requirements)) (checkRequirement b)
 
 apply : Book -> UpdateOperation -> Update Book
 apply b op = case op of
@@ -111,13 +113,16 @@ writeSplit sp b0 = do
 
 -- OCF's quantity is any Numeric and is stored as written. A lot with tranches accelerates only what
 -- can still vest: nothing for a quantity of zero or less, at most its unvested quantity otherwise.
--- Every other acceleration is a record alone: a fully vested lot has nothing to accelerate, an ended
--- one nothing left, and a lot on vesting terms vests by the TA's snapshots.
+-- Every other acceleration is a record alone: a fully vested lot has nothing to accelerate and a lot
+-- on vesting terms vests by the TA's snapshots. An ended lot has nothing left; it only notes the
+-- acceleration, for the day a correction reopens it.
 writeAcceleration : VestingAccelerationOcfData -> Book -> Update Book
 writeAcceleration x b0 = do
   b1 <- writeRecord (OcfRecordDataVestingAcceleration x) b0
   case lookupLot x.security_id b1 of
-    Some lot | isNone lot.ended, LotVestingTranches _ <- lot.vesting -> do
+    Some lot | Some e <- lot.ended, LotVestingTranches _ <- lot.vesting ->
+      if e.accelerated_since then pure b1 else replaceLot ((successor lot) with ended = Some e with accelerated_since = True) b1
+    Some lot | LotVestingTranches _ <- lot.vesting -> do
       s <- beginAcceleration b1 lot x.date
       splits <- requireSplits s.stock_class_id b1
       -- One dated before a split the lot has taken is in that date's units.
@@ -129,11 +134,9 @@ writeAcceleration x b0 = do
       if quantity <= 0.0 then pure b1 else do
         accelerated <- liftEither (accelerateTranches x.date quantity s tranches)
         replaceLot ((successor s) with vesting = LotVestingTranches accelerated) b1
-    Some _ -> pure b1
-    None -> pure (addRequirements [RequireSecurity with
-      label = "Vesting acceleration (with no stock lot in this write)"
-      security_id = x.security_id
-      object_types = filter (/= OcfObjectTypeTxStockIssuance) vestingTargets] b1)
+    -- Written ahead of its security: should that be stock, the lot is still to take it.
+    None | isNone (lookupNonStock x.security_id b1) -> pure b1 with uncorrected = Set.insert x.security_id b1.uncorrected
+    _ -> pure b1
 
 writeSnapshot : Text -> Date -> Decimal -> Book -> Update Book
 writeSnapshot sec as_of vested b = do

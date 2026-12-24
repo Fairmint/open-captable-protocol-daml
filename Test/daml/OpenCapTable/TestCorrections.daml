@@ -415,7 +415,7 @@ test_corrections_event_deleted_reopens_its_lot = do
   before <- lotOf env "S-A2"
   _ <- updateOps env [cancelled "CX-1" "S-A2" 400.0]
   ended <- lotOf env "S-A2"
-  ended.ended === Some LotEnd with ended_by = ObjectKey OcfObjectTypeTxStockCancellation "CX-1"; wrote = []
+  ended.ended === Some LotEnd with ended_by = ObjectKey OcfObjectTypeTxStockCancellation "CX-1"; wrote = []; accelerated_since = False
   total env >>= (=== 600.0)
   updateOpsFails env "security S-A2 was ended by TX_STOCK_CANCELLATION CX-1" [cancelled "CX-2" "S-A2" 400.0]
   updateOpsFails env "security S-A2 was ended by TX_STOCK_CANCELLATION CX-1" [gone "S-A2"]
@@ -595,20 +595,20 @@ test_corrections_two_events_into_one_lot = do
       _ <- updateOps env [UpdateDelete (ObjectKey kind "E-2"), gone "S-N"]
       total env >>= (=== 1000.0)
 
--- A conversion may name a warrant that a correction later deletes, freeing its security ID for
--- another event's stock output. The conversion never wrote that lot, so deleting it leaves the lot to
--- the event that did.
+-- A conversion may name a warrant. While it does, the warrant's issuance stays, and its security ID
+-- goes to no other instrument.
 test_corrections_event_that_only_named_a_security : Script ()
 test_corrections_event_that_only_named_a_security = do
   env <- standardBook
   _ <- updateOps env
     [ write (OcfRecordDataWarrantIssuance (warrantIssuance "W-1" "SH-A"))
     , conversionInto "CONV-1" "S-A1" 600.0 ["W-1", "S-N", "W-1"] [issuance "S-N" "SH-A" "CLS-A" 600.0 eventDate] ]
-  _ <- updateOps env [UpdateDelete (ObjectKey OcfObjectTypeTxWarrantIssuance "ISS-W-1")]
+  let warrantGone = UpdateDelete (ObjectKey OcfObjectTypeTxWarrantIssuance "ISS-W-1")
+      named = "security W-1 is named by other records (1); delete or correct them first"
+  updateOpsFails env named [warrantGone]
+  updateOpsFails env named [warrantGone, moved "TR-2" "S-A2" 400.0 "W-1" None eventDate]
+  _ <- updateOps env [warrantGone, UpdateDelete (ObjectKey OcfObjectTypeTxStockConversion "CONV-1"), gone "S-N"]
   _ <- updateOps env [moved "TR-2" "S-A2" 400.0 "W-1" None eventDate]
-  _ <- updateOps env [UpdateDelete (ObjectKey OcfObjectTypeTxStockConversion "CONV-1"), gone "S-N"]
-  (.written_by) <$> lotOf env "W-1" >>= (=== Some (ObjectKey OcfObjectTypeTxStockTransfer "TR-2"))
-  updateOpsFails env "was written by TX_STOCK_TRANSFER TR-2" [gone "W-1"]
   total env >>= (=== 1000.0)
 
 -- =============================================================================
@@ -616,7 +616,7 @@ test_corrections_event_that_only_named_a_security = do
 -- =============================================================================
 
 -- The ledger cannot tell what a schedule was before an acceleration, so a write that corrects or
--- deletes one states the lot's tranches. One left on a deleted lot is deleted with nothing else.
+-- deletes one states the lot's tranches. The lot goes only with it.
 test_corrections_acceleration_needs_its_lots_tranches : Script ()
 test_corrections_acceleration_needs_its_lots_tranches = do
   env <- standardBook
@@ -642,6 +642,87 @@ test_corrections_acceleration_needs_its_lots_tranches = do
   _ <- updateOps env [delete, correct None]
   (.vesting) <$> lotOf env "S-T" >>= (=== LotVestingTranches tranches)
   _ <- writeRecords env [accelerationRecord va]
-  _ <- updateOps env [gone "S-T"]
-  _ <- updateOps env [write (OcfRecordDataStockIssuance (issuance "S-T" "SH-A" "CLS-A" 1.0 d2024)), delete]
+  updateOpsFails env "security S-T is named by other records (1); delete or correct them first" [gone "S-T"]
+  _ <- updateOps env [gone "S-T", delete]
   hasRecord env "VA-1" >>= (=== False)
+
+-- An acceleration recorded on an ended lot changes nothing on it, so the write that deletes the event
+-- and reopens the lot states what vests.
+test_corrections_acceleration_of_an_ended_lot : Script ()
+test_corrections_acceleration_of_an_ended_lot = do
+  env <- standardBook
+  let far = [OcfVesting with amount = 600.0; date = D.date 2030 D.Jan 1]
+      va = acceleration "VA-1" "S-V" 100.0
+      stated = [(OcfVesting with amount = 100.0; date = va.date), (OcfVesting with amount = 500.0; date = D.date 2030 D.Jan 1)]
+      reopen = [undoTransfer "TX-1", gone "S-W"]
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((issuance "S-V" "SH-A" "CLS-A" 600.0 d2024) with vestings = far)]
+  _ <- updateOps env [moved "TX-1" "S-V" 600.0 "S-W" None eventDate]
+  _ <- writeRecords env [accelerationRecord va]
+  s <- lotOf env "S-V"
+  (fmap (.accelerated_since) s.ended, s.vesting) === (Some True, LotVestingTranches far)
+  updateOpsFails env "changes what vests on S-V; state it with UpdateCorrectLot" reopen
+  _ <- updateOps env (reopen <> [UpdateCorrectLot (correctionOf s) with vesting = Some (LotVestingTranches stated)])
+  s <- lotOf env "S-V"
+  (isNone s.ended, s.vesting) === (True, LotVestingTranches stated)
+
+-- =============================================================================
+-- SPLITS RECORDED LATE
+-- =============================================================================
+
+-- A hold's number is in the units its lot had when it was placed. A split that a correction brings
+-- into the lot later voids it, whether dated after the hold, on its day or before it.
+test_corrections_late_split_voids_a_hold : Script ()
+test_corrections_late_split_voids_a_hold = do
+  let day = D.date 2025 D.Jun 2
+  forA_ [(50.0, 1.0, 10.0, day, 60.0), (100.0, 2.0, 1.0, D.addDays day (-3), 1200.0)] \(held, n, d, splitDate, quantity) -> do
+    env <- standardBook
+    onDate day
+    lot <- settlementLot env "S-A1" held
+    _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" day [lot]
+    recordSplit env "SPLIT-1" "CLS-A" n d splitDate
+    s <- lotOf env "S-A1"
+    _ <- updateOps env [UpdateCorrectLot (correctionOf s) with vesting = None]
+    s <- lotOf env "S-A1"
+    (s.quantity, map (.void) s.holds) === (quantity, [True])
+
+-- A split that reaches an ended lot changes what the event that ended it took, so the write corrects
+-- that event too.
+test_corrections_late_split_of_an_ended_lot : Script ()
+test_corrections_late_split_of_an_ended_lot = do
+  env <- standardBook
+  let day = D.date 2025 D.Mar 1
+      transfer q = case moved "TX-1" "S-A1" q "S-B1" None day of
+        UpdateCreate with record -> UpdateEdit record
+        op -> op
+  _ <- updateOps env [moved "TX-1" "S-A1" 600.0 "S-B1" None day]
+  recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 (D.date 2025 D.Jan 10)
+  s <- lotOf env "S-A1"
+  let correct = UpdateCorrectLot (correctionOf s) with last_event_date = day; vesting = None
+  updateOpsFails env "leaves 600.0 of security S-A1 and needs a balance issuance" [correct]
+  _ <- updateOps env [correct, transfer 1200.0, editLot (issuance "S-B1" "SH-B" "CLS-A" 1200.0 day)]
+  s <- lotOf env "S-A1"
+  (s.quantity, isNone s.ended) === (1200.0, False)
+
+-- =============================================================================
+-- OUTPUTS THAT CHANGE HANDS
+-- =============================================================================
+
+-- A lot passes only while open: an event further down its own chain may name it too, and would make
+-- its shares their own source.
+test_corrections_output_never_its_own_source : Script ()
+test_corrections_output_never_its_own_source = do
+  env <- standardBook
+  _ <- updateOps env [moved "TX-1" "S-A1" 600.0 "S-X" None eventDate]
+  _ <- updateOps env [moved "TX-2" "S-X" 600.0 "S-Y" None eventDate]
+  _ <- updateOps env [conversionInto "CV" "S-Y" 600.0 ["S-Z", "S-X"] [issuance "S-Z" "SH-A" "CLS-A" 600.0 eventDate]]
+  updateOpsFails env "which wrote security S-X" [undoTransfer "TX-1"]
+  total env >>= (=== 1000.0)
+
+-- The event that takes the lot over is checked with it, as if it had written it.
+test_corrections_output_checked_against_its_new_event : Script ()
+test_corrections_output_checked_against_its_new_event = do
+  env <- standardBook
+  recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 (D.addDays eventDate (-1))
+  _ <- updateOps env [moved "TX-1" "S-A1" 600.0 "S-X" None (D.addDays eventDate (-2))]
+  _ <- updateOps env [conversionInto "CV" "S-A2" 800.0 ["S-X"] []]
+  updateOpsFails env "with a split of the class between them" [undoTransfer "TX-1"]

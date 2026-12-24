@@ -7,6 +7,7 @@ module Fairmint.OpenCapTable.Book
   , ShardSlot(..)
   , RecordEntry(..)
   , Orphan(..)
+  , Standing(..)
   , BookResult(..)
   , loadBook
   , fetchChecked
@@ -17,6 +18,17 @@ module Fairmint.OpenCapTable.Book
   , replaceLot
   , addLot
   , removeLot
+  -- other securities
+  , lookupNonStock
+  , requireNonStock
+  , replaceNonStock
+  , addNonStock
+  , removeNonStock
+  , nonStockIssuance
+  , instrumentOf
+  , newStanding
+  , addUses
+  , removeUses
   -- class splits
   , requireSplits
   , replaceSplits
@@ -50,11 +62,12 @@ import qualified DA.Text as T
 import Fairmint.OpenCapTable.Ids
 import Fairmint.OpenCapTable.OcfIdShard
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.References (Requirement, issuanceSecurityId)
+import Fairmint.OpenCapTable.NonStockSecurity
+import Fairmint.OpenCapTable.References (Requirement, SecurityUse(..), UseKind(..), issuanceSecurityId)
 import Fairmint.OpenCapTable.StockClassSplits
 import Fairmint.OpenCapTable.StockLot
 import Fairmint.OpenCapTable.Types.Core (Context(..))
-import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), ocfObjectTypeValue)
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..), describeObject, ocfObjectTypeValue)
 
 -- =============================================================================
 -- INPUTS
@@ -67,10 +80,15 @@ import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), ocfObjectTypeValue
 data BookInputs = BookInputs
   with
     -- The lots the write reads or changes, ended ones included: each a stock event ends; each an
-    -- acceleration, snapshot, hold or correction is on; the lot of a stock issuance it deletes, or
+    -- acceptance, vesting record, snapshot, hold or correction is on; each a record names as a result
+    -- without writing it; the lot of a stock issuance it deletes, or
     -- edits in more than what the lot does not hold; the lots a stock event it deletes ended and
     -- wrote; and the lots ended by an event whose totals it checks again (`StockEvents`)
     lots : [ContractId StockLot]
+    -- The convertibles, warrants and equity compensation securities that a record written, edited or
+    -- deleted here names; each whose issuance it deletes, or edits in stakeholder or security ID;
+    -- and both the source and the balance of an event whose balance's holder it checks again
+    non_stock : [ContractId NonStockSecurity]
     -- The splits of the class of each lot whose quantity it reads or creates, of each class it
     -- deletes and of each class whose split it records, edits or deletes
     class_splits : [ContractId StockClassSplits]
@@ -82,7 +100,7 @@ data BookInputs = BookInputs
   deriving (Eq, Show)
 
 emptyInputs : BookInputs
-emptyInputs = BookInputs with lots = []; class_splits = []; shards = []; records = []
+emptyInputs = BookInputs with lots = []; non_stock = []; class_splits = []; shards = []; records = []
 
 -- =============================================================================
 -- WORKING SET
@@ -114,6 +132,17 @@ data RecordEntry = RecordEntry
     ocf_data : OcfRecordData
   deriving (Eq, Show)
 
+-- | What the records of the book do to a security, as its contract says.
+data Standing = Standing
+  with
+    -- Its issuance's type
+    instrument : OcfObjectType
+    -- Of a security that is not stock; a lot keeps its own, which its events change (StockEvents)
+    written_by : Optional ObjectKey
+    ended : Optional SecurityEnd
+    references : Int
+  deriving (Eq, Show)
+
 -- | A lot whose stock event the write deleted.
 data Orphan = Orphan
   with
@@ -126,6 +155,7 @@ data Book = Book
   with
     context : Context
     lots : Map Text (Slot StockLot)
+    non_stock : Map Text (Slot NonStockSecurity)
     class_splits : Map Text (Slot StockClassSplits)
     shards : Map Text ShardSlot
     records : Map ObjectKey RecordEntry
@@ -136,6 +166,14 @@ data Book = Book
     -- The rest is what the checks after the last operation read (Update).
     -- References to resolve, newest first
     requirements : [Requirement]
+    -- what the records written, edited and deleted do to the securities they name, oldest first
+    -- (SecurityUses)
+    uses_added : [(ObjectKey, SecurityUse)]
+    uses_removed : [(ObjectKey, SecurityUse)]
+    -- the securities given, as the write found them
+    loaded_standings : Map Text Standing
+    -- events on other securities than stock whose balance's holder to check
+    unchecked_balances : Set.Set ObjectKey
     -- records edited or deleted: each at most once
     touched : Set.Set ObjectKey
     -- stock events whose totals to check
@@ -153,6 +191,8 @@ data BookResult = BookResult
   with
     -- The lots created, by security ID, ended ones included
     lots : Map Text (ContractId StockLot)
+    -- The other securities created, by security ID, ended ones included
+    non_stock : Map Text (ContractId NonStockSecurity)
     -- The class splits created, by stock class ID
     class_splits : Map Text (ContractId StockClassSplits)
     -- The ID shards created, by prefix
@@ -177,6 +217,7 @@ fetchChecked ctx what cid = do
 loadBook : Context -> BookInputs -> Update Book
 loadBook ctx inputs = do
   lots <- loadSlots ctx "stock lot" (.security_id) inputs.lots
+  non_stock <- loadSlots ctx "security that is not stock" (.security_id) inputs.non_stock
   class_splits <- loadSlots ctx "stock class's splits" (.stock_class_id) inputs.class_splits
   let shardCids = dedup inputs.shards
   given <- mapA (fetchChecked ctx "an ID shard") shardCids
@@ -185,12 +226,19 @@ loadBook ctx inputs = do
   let empty = Book with
         context = ctx
         lots
+        non_stock
         class_splits
         shards
         records = Map.empty
         securities = Map.empty
         created_records = Map.empty
         requirements = []
+        uses_added = []
+        uses_removed = []
+        loaded_standings = Map.fromList
+          ([(sec, lotStanding s) | (sec, slot) <- Map.toList lots, Some s <- [slot.current]]
+            <> [(sec, nonStockStanding x) | (sec, slot) <- Map.toList non_stock, Some x <- [slot.current]])
+        unchecked_balances = Set.empty
         touched = Set.empty
         unchecked_events = Set.empty
         uncorrected = Set.empty
@@ -277,6 +325,82 @@ removeLot sec b = do
   _ <- requireLot sec b
   lots <- putSlot sec None b.lots
   pure b with lots
+
+lookupNonStock : Text -> Book -> Optional NonStockSecurity
+lookupNonStock sec b = Map.lookup sec b.non_stock >>= (.current)
+
+requireNonStock : Text -> Book -> Update NonStockSecurity
+requireNonStock sec b = case lookupNonStock sec b of
+  Some x -> pure x
+  None -> abort ("no contract of security " <> sec <> " in this write")
+
+replaceNonStock : NonStockSecurity -> Book -> Update Book
+replaceNonStock x b = do
+  non_stock <- putSlot x.security_id (Some x) b.non_stock
+  pure b with non_stock
+
+-- | Adds the contract of a new convertible, warrant or equity compensation issuance.
+addNonStock : (ObjectKey, Text, Text) -> Book -> Update Book
+addNonStock (issuance, security_id, stakeholder_id) b =
+  let x = NonStockSecurity with
+        context = b.context; security_id; issuance; stakeholder_id; written_by = None; ended = None; references = 0
+  in replaceNonStock x b
+
+removeNonStock : Text -> Book -> Update Book
+removeNonStock sec b = do
+  _ <- requireNonStock sec b
+  non_stock <- putSlot sec None b.non_stock
+  pure b with non_stock
+
+-- | The key, security ID and stakeholder of an issuance that is not stock.
+nonStockIssuance : OcfRecordData -> Optional (ObjectKey, Text, Text)
+nonStockIssuance d = case d of
+  OcfRecordDataConvertibleIssuance x -> Some (recordKey d, x.security_id, x.stakeholder_id)
+  OcfRecordDataEquityCompensationIssuance x -> Some (recordKey d, x.security_id, x.stakeholder_id)
+  OcfRecordDataWarrantIssuance x -> Some (recordKey d, x.security_id, x.stakeholder_id)
+  _ -> None
+
+-- | The type of the issuance that carries a security, from its contract.
+instrumentOf : Text -> Book -> Optional OcfObjectType
+instrumentOf sec b = case (lookupLot sec b, lookupNonStock sec b) of
+  (Some _, _) -> Some OcfObjectTypeTxStockIssuance
+  (None, Some x) -> Some x.issuance.object_type
+  _ -> None
+
+newStanding : OcfObjectType -> Standing
+newStanding instrument = Standing with instrument; written_by = None; ended = None; references = 0
+
+lotStanding : StockLot -> Standing
+lotStanding s = (newStanding OcfObjectTypeTxStockIssuance) with references = s.references
+
+nonStockStanding : NonStockSecurity -> Standing
+nonStockStanding x = Standing with
+  instrument = x.issuance.object_type; written_by = x.written_by; ended = x.ended; references = x.references
+
+-- | Queues what a written record does to the securities it names. It ends or acts on one, and what comes
+-- of that is another.
+addUses : ObjectKey -> [SecurityUse] -> Book -> Update Book
+addUses record uses b = do
+  let sources = [u.security_id | u <- uses, isSource u.kind]
+      outputs = [u.security_id | u <- uses, not (isSource u.kind)]
+  forA_ sources \sec -> when (sec `elem` outputs)
+    (abort (describeObject record <> " is on security " <> sec <> ", so it cannot result in it"))
+  pure b with
+    uses_added = b.uses_added <> map (record, ) uses
+    unchecked_balances = if any (isWriting . (.kind)) uses then Set.insert record b.unchecked_balances else b.unchecked_balances
+  where
+    isSource kind = case kind of
+      UseEnds _ -> True
+      UseActs _ -> True
+      _ -> False
+    isWriting kind = case kind of
+      UseEnds _ -> True
+      UseCreates -> True
+      _ -> False
+
+-- | Queues what a deleted or corrected record no longer does to them.
+removeUses : ObjectKey -> [SecurityUse] -> Book -> Book
+removeUses record uses b = b with uses_removed = b.uses_removed <> map (record, ) uses
 
 -- | The recorded splits of a stock class.
 requireSplits : Text -> Book -> Update [RecordedSplit]
@@ -451,6 +575,7 @@ addRequirements rs b = b with requirements = reverse rs <> b.requirements
 flushBook : Book -> Update BookResult
 flushBook b = do
   lots <- flushSlots b.lots
+  non_stock <- flushSlots b.non_stock
   class_splits <- flushSlots b.class_splits
   let changed = filter (\(_, slot) -> isNone slot.original) (Map.toList b.shards)
   shards <- mapA (\(prefix, slot) -> do
@@ -458,6 +583,7 @@ flushBook b = do
     pure (prefix, cid)) changed
   pure BookResult with
     lots
+    non_stock
     class_splits
     shards = Map.fromList shards
     records = b.created_records

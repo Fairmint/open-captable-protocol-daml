@@ -65,7 +65,10 @@ editRecord d b0 = do
     when (key.object_type == OcfObjectTypeTxStockIssuance) (refuse "the security ID")
     released <- optional pure releaseSecurityId (issuanceSecurityId old) b2
     optional pure claimSecurityId (issuanceSecurityId d) released
-  b4 <- addRequirements added <$> addRecord d b3
+  let (uses, usesNow) = (usesOf old, usesOf d)
+  b4 <- (addRequirements added <$> addRecord d b3)
+    >>= addUses key (filter (`notElem` uses) usesNow) . removeUses key (filter (`notElem` usesNow) uses)
+    >>= correctNonStock old d
   case (old, d) of
     (OcfRecordDataStockIssuance o, OcfRecordDataStockIssuance n) -> editIssuance o n b4
     (OcfRecordDataStockClassSplit o, OcfRecordDataStockClassSplit n) -> do
@@ -83,6 +86,19 @@ editRecord d b0 = do
     (OcfRecordDataStockReissuance o, OcfRecordDataStockReissuance n) ->
       pure (if o.split_transaction_id == n.split_transaction_id then b4 else recheck [key] b4)
     _ -> pure (if eventQuantity old == eventQuantity d then b4 else recheck [key] b4)
+
+-- Brings the contract of a security that is not stock along with its issuance. A new stakeholder is
+-- checked against the balances the security is on either side of.
+correctNonStock : OcfRecordData -> OcfRecordData -> Book -> Update Book
+correctNonStock old new b = case (nonStockIssuance old, nonStockIssuance new) of
+  (Some (_, sec, holder), Some issued@(_, sec', holder'))
+    | sec /= sec' -> removeNonStock sec b >>= addNonStock issued
+    | holder /= holder' -> do
+        x <- requireNonStock sec b
+        b' <- replaceNonStock (x with stakeholder_id = holder') b
+        let events = optionalToList x.written_by <> optionalToList (fmap (.ended_by) x.ended)
+        pure b' with unchecked_balances = foldr Set.insert b'.unchecked_balances events
+  _ -> pure b
 
 -- Records a holds or settlement choice wrote are never corrected: their IDs are not claimed, and a
 -- hold's number is what was held.
@@ -106,13 +122,12 @@ recheck events b = b with unchecked_events = foldr Set.insert b.unchecked_events
 recordedSplit : StockClassSplitOcfData -> RecordedSplit
 recordedSplit sp = RecordedSplit with split_id = sp.id; date = sp.date; ratio = sp.split_ratio
 
--- Whether a security is stock, from its issuance or lot in the write, one deleted here included.
+-- Whether a security is stock, from its contract in the write, one deleted here included.
 isStock : Text -> Book -> Update Bool
-isStock sec b = case lookupSecurity sec b of
-  Some (OcfRecordDataStockIssuance _) -> pure True
-  Some _ -> pure False
-  None | isSome (lookupLot sec b) || Map.member sec b.removed_lots -> pure True
-       | otherwise -> abort ("a correction of an acceleration needs security " <> sec <> "'s issuance or lot in this write")
+isStock sec b
+  | isSome (lookupLot sec b) || Map.member sec b.removed_lots = pure True
+  | Map.member sec b.non_stock = pure False
+  | otherwise = abort ("a correction of an acceleration needs the contract of security " <> sec <> " in this write")
 
 -- A corrected acceleration leaves its lot's tranches as they were: the ledger cannot tell what the
 -- schedule was before it, so the same write states it (`correctLot`). An acceleration changes no other
@@ -149,7 +164,7 @@ editIssuance o n b0
             (abort ("security " <> sec <> " carries an open hold, so its last event stays on " <> show s.last_event_date))
           derived <- vestingIsIssuances s b1
           followed <- liftEither (followIssuance splits n d s)
-          b2 <- replaceLot (voidHolds (successor followed)) b1
+          b2 <- replaceLot (voidHolds s (successor followed)) b1
           pure (if derived then b2 else b2 with uncorrected = Set.insert sec b2.uncorrected)
   where
     sec = n.security_id
@@ -177,14 +192,15 @@ editIssuance o n b0
           Right x -> x.vesting == vesting
           Left _ -> False
 
--- Voids each settlement hold that a split dated after it has changed the units of, or that the lot's
--- vested shares no longer cover.
-voidHolds : StockLot -> StockLot
-voidHolds s = s with holds = map check s.holds
+-- Voids each settlement hold when the correction changes the splits the lot reflects, whatever their
+-- dates (the hold's number is in the units the lot had), or when the lot's vested shares no longer
+-- cover it.
+voidHolds : StockLot -> StockLot -> StockLot
+voidHolds was s = s with holds = map check s.holds
   where
     check h
       | h.hold_type /= OcfHoldTypeRegisterSettlement = h
-      | otherwise = h with void = h.void || any (\sp -> sp.date > h.date) s.splits_applied || not (holdFits s h)
+      | otherwise = h with void = h.void || s.splits_applied /= was.splits_applied || not (holdFits s h)
 
 -- | Restates a lot, open or ended, from its issuance: after a correction left its vesting open, or to
 -- bring a stale lot up to its class's splits.
@@ -204,8 +220,11 @@ correctLot c b = do
   let vesting = fromOptional followed.vesting c.vesting
   unless (sameKind vesting followed.vesting)
     (abort ("security " <> c.security_id <> "'s vesting must be of the kind its issuance gives it"))
-  b' <- replaceLot (voidHolds ((successor followed) with vesting; snapshot = c.snapshot)) b
-  pure b' with uncorrected = Set.delete c.security_id b'.uncorrected
+  b' <- replaceLot (voidHolds s ((successor followed) with vesting; snapshot = c.snapshot)) b
+  -- The event that ended the lot took what it held.
+  let changed = (followed.quantity, followed.last_event_date, followed.splits_applied) /= (s.quantity, s.last_event_date, s.splits_applied)
+      events = if changed then optionalToList (fmap (.ended_by) s.ended) else []
+  pure (recheck events b') with uncorrected = Set.delete c.security_id b'.uncorrected
 
 sameKind : LotVesting -> LotVesting -> Bool
 sameKind a b = case (a, b) of
@@ -227,7 +246,7 @@ deleteRecord key b0 = do
   when (key.object_type == OcfObjectTypeIssuer)
     (abort "the issuer record is never deleted; tear the book down instead")
   b2 <- removeRecord key b1 >>= releaseObjectId key
-  b3 <- optional pure releaseSecurityId (issuanceSecurityId old) b2
+  b3 <- removeUses key (usesOf old) <$> optional pure releaseSecurityId (issuanceSecurityId old) b2
   case old of
     OcfRecordDataStockClass _ -> do
       splits <- requireSplits key.object_id b3
@@ -239,6 +258,7 @@ deleteRecord key b0 = do
     OcfRecordDataVestingAcceleration x -> leaveVesting x.security_id b3
     OcfRecordDataStockIssuance iss -> removeIssuedLot iss b3
     _ | not (null (consumedSecurities old)) -> undoEvent key old b3
+      | Some (_, sec, _) <- nonStockIssuance old -> removeNonStock sec b3
       | otherwise -> pure b3
 
 removeIssuedLot : StockIssuanceOcfData -> Book -> Update Book
@@ -268,13 +288,19 @@ undoEvent event old b0 = do
     _ -> abort ("security " <> s.security_id <> " was not ended by record " <> event.object_id)) lots
   b1 <- foldlA (\b s -> replaceLot ((successor s) with ended = None) b) b0 lots
   let wrote = (head ends).wrote
-  forA_ wrote (`requireLot` b1)
-  pure b1 with
-    orphans = foldl (\m sec -> Map.insert sec (Orphan with event; sources) m) b1.orphans wrote
+      b2 = removeUses event (stockEventUses old wrote) b1
+  forA_ wrote (`requireLot` b2)
+  pure b2 with
+    -- An acceleration recorded on an ended lot left its tranches as they were.
+    uncorrected = foldr Set.insert b2.uncorrected
+      [s.security_id | s <- lots, optional False (.accelerated_since) s.ended]
+    orphans = foldl (\m sec -> Map.insert sec (Orphan with event; sources) m) b2.orphans wrote
 
 -- | Settles, after the last operation, the lots whose stock event the write deleted without deleting
 -- them. One stays only when its shares are nowhere else: as a primary lot, once every lot they came
--- from is deleted too, or as the output of a conversion or reissuance that stays and names it.
+-- from is deleted too, or as the output of a conversion or reissuance that stays and names it. That
+-- needs the lot open: an event further down its own chain may name it too, and would make its shares
+-- their own source.
 adoptOrphans : Book -> Update Book
 adoptOrphans b0 = foldlA adopt b0 (Map.toList b0.orphans)
   where
@@ -282,10 +308,12 @@ adoptOrphans b0 = foldlA adopt b0 (Map.toList b0.orphans)
       s <- requireLot sec b
       if all (gone b) orphan.sources
         then replaceLot ((successor s) with written_by = None) b
-        else case concatMap (adopters b sec) (Map.toList b.lots) of
+        else case if isSome s.ended then [] else concatMap (adopters b sec) (Map.toList b.lots) of
           (event, source, e) :: _ -> do
-            b' <- replaceLot ((successor s) with written_by = Some event) b
-            replaceLot ((successor source) with ended = Some e with wrote = e.wrote <> [sec]) b'
+            -- It named the lot, and now has written it.
+            let named = filter (\u -> u.security_id == sec) (optional [] (`stockEventUses` e.wrote) (lookupRecordData event b))
+            b' <- removeUses event named <$> replaceLot ((successor s) with written_by = Some event) b
+            recheck [event] <$> replaceLot ((successor source) with ended = Some e with wrote = e.wrote <> [sec]) b'
           [] -> abort ("deleting record " <> orphan.event.object_id <> ", which wrote security " <> sec
             <> ", deletes the security's stock issuance in the same write")
     adopters b sec (_, slot) = case slot.current of

@@ -9,7 +9,7 @@ module Fairmint.OpenCapTable.StockEvents
 import DA.Action (foldlA, unless, when)
 import DA.Foldable (forA_)
 import DA.List (dedup)
-import DA.Optional (fromOptional, optionalToList)
+import DA.Optional (fromOptional)
 import qualified DA.Set as Set
 import qualified DA.Text as T
 import Fairmint.OpenCapTable.Book
@@ -20,14 +20,16 @@ import Fairmint.OpenCapTable.OCF.StockReissuance (StockReissuanceOcfData(..))
 import Fairmint.OpenCapTable.References
 import Fairmint.OpenCapTable.Splits (applySplits, newLot)
 import Fairmint.OpenCapTable.StockLot
-import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..), ocfObjectTypeValue)
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..), describeObject)
 
 -- | Claims a record's writer-chosen IDs, creates it and queues its references.
 writeRecord : OcfRecordData -> Book -> Update Book
 writeRecord d b0 = do
   b1 <- claimObjectId (recordKey d) b0
   b2 <- optional pure claimSecurityId (issuanceSecurityId d) b1
-  addRequirements (requirementsOf d) <$> addRecord d b2
+  b3 <- addRequirements (requirementsOf d) <$> addRecord d b2
+  b4 <- optional pure addNonStock (nonStockIssuance d) b3
+  addUses (recordKey d) (usesOf d) b4
 
 -- | Writes a stock issuance and its lot: a primary one, or the output of a stock event with the date
 -- the event states the quantity on.
@@ -56,20 +58,18 @@ writeStockEvent date d outputs b0 = do
       wrote = map (.security_id) outputs
       written = Set.fromList wrote
       missing = filter (\sec -> not (Set.member sec written)) (dedup (resultingSecurities d))
-      missingBalance = filter (\sec -> not (Set.member sec written) && sec `notElem` missing) (optionalToList (namedBalanceOf d))
-  when (null sources) (abort (describe event <> " needs at least one security"))
-  unless (dedup sources == sources) (abort (describe event <> " names each security once"))
+  when (null sources) (abort (describeObject event <> " needs at least one security"))
+  unless (dedup sources == sources) (abort (describeObject event <> " names each security once"))
   forA_ sources \sec -> when (Set.member sec named)
-    (abort (describe event <> " ends security " <> sec <> ", so it cannot result in it"))
+    (abort (describeObject event <> " ends security " <> sec <> ", so it cannot result in it"))
   forA_ wrote \sec -> unless (Set.member sec named)
-    (abort (describe event <> " does not name security " <> sec <> ", whose issuance is given with it"))
-  references <- case d of
-    OcfRecordDataStockConversion _ -> pure (map (resultingRef "Stock conversion resulting security") missing)
-    OcfRecordDataStockReissuance _ -> pure (map (resultingRef "Stock reissuance resulting security") missing)
-    _ -> do
-      unless (null missing)
-        (abort (describe event <> " must write the issuance of each resulting security; missing " <> T.intercalate ", " missing))
-      pure []
+    (abort (describeObject event <> " does not name security " <> sec <> ", whose issuance is given with it"))
+  let mayName = case d of
+        OcfRecordDataStockConversion _ -> True
+        OcfRecordDataStockReissuance _ -> True
+        _ -> False
+  unless (mayName || null missing)
+    (abort (describeObject event <> " must write the issuance of each resulting security; missing " <> T.intercalate ", " missing))
   lots <- mapA (`requireOpenLot` b0) sources
   forA_ lots \s -> do
     requireAfterHoldEvents s date
@@ -81,8 +81,7 @@ writeStockEvent date d outputs b0 = do
         OcfRecordDataStockReissuance _ -> Some (event, iss.date)
         _ -> Some (event, date)
   b3 <- foldlA (\b iss -> writeIssuance (writtenBy iss) iss b) b2 outputs
-  pure (addRequirements (references <> map (securityRef "Stock event balance" OcfObjectTypeTxStockIssuance) missingBalance)
-    b3 with unchecked_events = Set.insert event b3.unchecked_events)
+  addUses event (stockEventUses d wrote) b3 with unchecked_events = Set.insert event b3.unchecked_events
 
 -- | Checks what a stock event states against the lots it ended and the issuances it wrote: when it is
 -- written, and again when a correction changes a figure on either side. What the event converts into
@@ -105,7 +104,7 @@ checkStockEvent b event = do
         checkOutputDate c.date o
         -- Quantities add up only in one class's units.
         when (all (\s -> s.stock_class_id == o.stock_class_id) sources && o.quantity /= sum quantities)
-          (abort (describe event <> " within one class must yield the sum of its inputs, " <> show (sum quantities)))
+          (abort (describeObject event <> " within one class must yield the sum of its inputs, " <> show (sum quantities)))
     (_, Some quantity, s :: _) -> do
       let date = fromOptional s.last_event_date (consumedOn d)
       available <- quantityAt date s
@@ -120,24 +119,24 @@ checkStockEvent b event = do
       checkBalance event s quantity available balances
       case d of
         OcfRecordDataStockTransfer _ -> unless (sum (map (.quantity) results) == quantity)
-          (abort ("the resulting securities of " <> describe event <> " must hold exactly its quantity " <> show quantity))
+          (abort ("the resulting securities of " <> describeObject event <> " must hold exactly its quantity " <> show quantity))
         _ -> pure ()
-    _ -> abort (describe event <> " is not a stock event")
+    _ -> abort (describeObject event <> " is not a stock event")
   where
     requireIssuance sec = case lookupSecurity sec b of
       Some (OcfRecordDataStockIssuance iss) -> pure iss
-      _ -> abort ("checking " <> describe event <> " needs the stock issuance of security " <> sec <> ", which it wrote")
+      _ -> abort ("checking " <> describeObject event <> " needs the stock issuance of security " <> sec <> ", which it wrote")
     -- What a lot held when an event dated `d` ended it.
     quantityAt d s = do
       splits <- requireSplits s.stock_class_id b
       when (d < s.last_event_date)
-        (requireNoSplitBetween splits (describe event) d ("the last event on security " <> s.security_id) s.last_event_date)
+        (requireNoSplitBetween splits (describeObject event) d ("the last event on security " <> s.security_id) s.last_event_date)
       (.quantity) <$> liftEither (applySplits splits (max d s.last_event_date) s)
     -- OCF does not tie an output issuance's date to its event's; before or after it is the writer's
     -- (owner decision).
     checkOutputDate d o = do
       splits <- requireSplits o.stock_class_id b
-      requireNoSplitBetween splits ("output issuance " <> o.id) o.date (describe event) d
+      requireNoSplitBetween splits ("output issuance " <> o.id) o.date (describeObject event) d
 
 -- A partial event leaves the rest of the lot in one new lot, of the same class and holder: OCF's docs
 -- (TraversingTransactions.md) say the remainder "will remain outstanding to the same holder". The
@@ -147,13 +146,13 @@ checkBalance : ObjectKey -> StockLot -> Decimal -> Decimal -> [StockIssuanceOcfD
 checkBalance event s quantity available balances = do
   let remaining = available - quantity
   when (remaining < 0.0)
-    (abort (describe event <> "'s quantity " <> show quantity <> " exceeds the " <> show available <> " of security " <> s.security_id))
+    (abort (describeObject event <> "'s quantity " <> show quantity <> " exceeds the " <> show available <> " of security " <> s.security_id))
   case balances of
     [] -> when (remaining > 0.0)
-      (abort (describe event <> " leaves " <> show remaining <> " of security " <> s.security_id <> " and needs a balance issuance"))
+      (abort (describeObject event <> " leaves " <> show remaining <> " of security " <> s.security_id <> " and needs a balance issuance"))
     bal :: _ -> do
       when (remaining == 0.0)
-        (abort (describe event <> " takes the whole of security " <> s.security_id <> " and has no balance"))
+        (abort (describeObject event <> " takes the whole of security " <> s.security_id <> " and has no balance"))
       unless (bal.quantity == remaining)
         (abort ("balance " <> bal.security_id <> " must hold the remaining " <> show remaining))
       unless (bal.stock_class_id == s.stock_class_id)
@@ -176,6 +175,3 @@ checkReissuance b s r = forA_ r.split_transaction_id \splitId -> do
       when (sp.date > r.date)
         (abort ("reissuance " <> r.id <> " names split " <> splitId <> ", which is dated after it"))
     _ -> pure ()
-
-describe : ObjectKey -> Text
-describe key = ocfObjectTypeValue key.object_type <> " " <> key.object_id

@@ -9,11 +9,11 @@ contracts for Canton. It also publishes generated JavaScript bindings and the bu
 
 [`multi-package.yaml`](multi-package.yaml) lists the DAML packages:
 
-| Package               | What it holds                                                                                                                                                            |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `OpenCapTable-v36`    | The register: `OcpFactory`, `IssuerAuthorization`, the `CapTable` anchor, one contract per OCF record, and the `StockLot`, `StockClassSplits` and `OcfIdShard` contracts |
-| `OpenCapTableApi-v01` | The reader interfaces `OcfObject` and `RegisterContract`, whose views hold only builtin types (OCF `object_type` strings), since an interface package is never upgraded  |
-| `Test`                | Daml Script tests (not released)                                                                                                                                         |
+| Package               | What it holds                                                                                                                                                                                |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OpenCapTable-v36`    | The register: `OcpFactory`, `IssuerAuthorization`, the `CapTable` anchor, one contract per OCF record, and the `StockLot`, `NonStockSecurity`, `StockClassSplits` and `OcfIdShard` contracts |
+| `OpenCapTableApi-v01` | The reader interfaces `OcfObject` and `RegisterContract`, whose views hold only builtin types (OCF `object_type` strings), since an interface package is never upgraded                      |
+| `Test`                | Daml Script tests (not released)                                                                                                                                                             |
 
 OpenCapTable-v36 data-depends on `OpenCapTableApi-v01`, embeds it in its DAR and has no Splice
 dependency. The interfaces' comments name OpenCapTable-v35, the line they shipped with; the package
@@ -75,6 +75,29 @@ claimed once.
   instrument's security, or a stock lot that another event wrote (two certificates converted into
   one). A transfer writes every result, and its results hold exactly its quantity.
 
+## Convertibles, warrants and equity compensation
+
+Each convertible, warrant and equity compensation issuance has one `NonStockSecurity` contract for
+as long as the issuance stands. It keeps no quantity or terms, which stay on the OCF records. It
+says which record ended the security and when, which record wrote it, and how many other records
+name it.
+
+| A record that...                                                                                   | ...does this to the security                                                                    |
+| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| transfers, retracts or converts it, or cancels it and names a balance                              | ends it, once                                                                                   |
+| exercises, releases or reprices it, or cancels it and names no balance                             | acts on it, on a date no later than its end; several may, as OCF does not say which is the last |
+| accepts it, starts, records or accelerates its vesting, or results in it by conversion or exercise | names it, on any date                                                                           |
+| transfers into it, or leaves it as a balance                                                       | writes it: only one record may                                                                  |
+
+A balance stays with its source's stakeholder, also after a correction of either. The register does
+not add up quantities on these securities: whether a grant is over-exercised, or a partial event's
+parts add up, is the SDK's to report.
+
+A stock lot counts the records that only name it too (`references`). The issuance of any security
+stays while a record names, ends or wrote it: the records go first, or in the same update. An update
+that writes, edits or deletes such a record therefore needs the security's contract among its
+inputs.
+
 ## Splits
 
 A split is a plain record. It may take any date OCF allows, and recording, editing or deleting one
@@ -92,8 +115,8 @@ the records of a class when a split is recorded behind them. Which of them quote
 only the source data can tell, so the SDK lists the class's records dated on or after the split and
 the writer corrects those. That includes valuations and per-share prices.
 
-A split voids each open settlement hold placed before its date. The TA cancels a void hold and
-places a new one.
+A split that a lot applies voids each open settlement hold on it, whatever the split's date, as the
+hold's number is in the units before it. The TA cancels a void hold and places a new one.
 
 ## Corrections
 
@@ -116,13 +139,17 @@ operation, so a correction may span several records:
   later. Once it had a settlement hold, the issuance's quantity does not shrink and its class stays.
   Its shares are not frozen: new records transfer, cancel, repurchase or convert them as usual once
   the hold is canceled or drawn.
+- **An event on another security.** Editing it moves what it did from the securities it named to
+  those it names now. Deleting it reopens the security it ended, and the securities it wrote are
+  deleted in the same update or stay as primary ones.
 - **Accelerations.** Editing or deleting one on a lot with tranches needs the lot's vesting in the
-  same update.
+  same update. So does reopening a lot that got one after it ended.
+- **Splits recorded late.** Bringing an ended lot up to date checks the event that ended it again,
+  so the same update corrects that event's quantity and outputs.
 
 The register cannot list records, so it cannot see what an update leaves out. The SDK checks that
-every record dated after a new split was reviewed, that no acceleration is left behind on a deleted
-issuance, and that a lot shared by several events still holds what they put into it. See
-[`ocf-extension/`](ocf-extension) for how readers interpret holds.
+every record dated after a new split was reviewed, and that a lot shared by several events still
+holds what they put into it. See [`ocf-extension/`](ocf-extension) for how readers interpret holds.
 
 ## Install and use the package
 
@@ -137,7 +164,8 @@ IDs:
 ```ts
 import { Fairmint, OCP_INTERFACES, OCP_TEMPLATES } from '@fairmint/open-captable-protocol-daml-js';
 
-OCP_TEMPLATES.capTable; // also ocpFactory, issuerAuthorization, stockLot, stockClassSplits, ocfIdShard
+OCP_TEMPLATES.capTable; // also ocpFactory, issuerAuthorization, stockLot, nonStockSecurity,
+// stockClassSplits, ocfIdShard
 OCP_INTERFACES.ocfObject; // and registerContract: what readers filter by
 ```
 
