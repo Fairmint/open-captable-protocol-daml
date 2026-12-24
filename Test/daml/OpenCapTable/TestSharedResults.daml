@@ -1,0 +1,287 @@
+-- Several stock transfers into one certificate: OCF lets each name it among its results, so one writes the lot, the others name it, and together their results hold exactly what they move, also after a correction of any of them.
+module OpenCapTable.TestSharedResults where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.Optional (isNone)
+import qualified DA.Date as D
+import Daml.Script
+
+import Fairmint.OpenCapTable.OcfRecords
+import Fairmint.OpenCapTable.OCF.StockConversion (StockConversionOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..))
+import Fairmint.OpenCapTable.References (stockIssuanceKey)
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
+import Fairmint.OpenCapTable.Update (UpdateOperation(..))
+import OpenCapTable.Harness
+import OpenCapTable.StockHelpers
+
+-- `standardBook` has S-A1 of 600 and S-A2 of 400 shares, both SH-A's in CLS-A.
+
+transferData : Text -> Text -> Decimal -> [Text] -> Optional Text -> StockTransferOcfData
+transferData id security_id quantity resulting_security_ids balance_security_id = StockTransferOcfData with
+  id; date = eventDate; security_id; quantity; resulting_security_ids; balance_security_id
+  comments = []; consideration_text = None
+
+transferInto : Text -> Text -> Decimal -> [Text] -> [StockIssuanceOcfData] -> UpdateOperation
+transferInto id source quantity names outputs = UpdateCreate with
+  record = OcfRecordDataStockTransfer (transferData id source quantity names None); outputs
+
+convertInto : Text -> Text -> Decimal -> [Text] -> [StockIssuanceOcfData] -> UpdateOperation
+convertInto id security_id quantity_converted resulting_security_ids outputs = UpdateCreate with
+  record = OcfRecordDataStockConversion StockConversionOcfData with
+    id; date = eventDate; quantity_converted; security_id; comments = []; resulting_security_ids; balance_security_id = None
+  outputs
+
+to : Text -> Decimal -> StockIssuanceOcfData
+to sec q = issuance sec "SH-B" "CLS-A" q eventDate
+
+transferKey : Text -> ObjectKey
+transferKey = ObjectKey OcfObjectTypeTxStockTransfer
+
+undo : Text -> UpdateOperation
+undo = UpdateDelete . transferKey
+
+gone : Text -> UpdateOperation
+gone sec = UpdateDelete (stockIssuanceKey ("ISS-" <> sec))
+
+edited : StockIssuanceOcfData -> UpdateOperation
+edited = UpdateEdit . OcfRecordDataStockIssuance
+
+total : Env -> Script Decimal
+total env = sum . map (\(_, s) -> s.quantity) . filter (\(_, s) -> isNone s.ended) <$> lotsOf env
+
+-- T-1 and T-2 move all of S-A1 and S-A2 into S-N, which the first writes.
+joined : [UpdateOperation]
+joined = [transferInto "T-1" "S-A1" 600.0 ["S-N"] [to "S-N" 1000.0], transferInto "T-2" "S-A2" 400.0 ["S-N"] []]
+
+-- =============================================================================
+-- WRITING
+-- =============================================================================
+
+-- Either transfer may write the lot, whichever comes first.
+test_shared_transfers_into_one_lot : Script ()
+test_shared_transfers_into_one_lot = forA_ [True, False] \firstWrites -> do
+  env <- standardBook
+  let lot = to "S-N" 1000.0
+  _ <- updateOps env
+    [ transferInto "T-1" "S-A1" 600.0 ["S-N"] (if firstWrites then [lot] else [])
+    , transferInto "T-2" "S-A2" 400.0 ["S-N"] (if firstWrites then [] else [lot]) ]
+  total env >>= (=== 1000.0)
+  s <- lotOf env "S-N"
+  (s.quantity, s.stakeholder_id, s.references) === (1000.0, "SH-B", 1)
+  let (writer, other) = if firstWrites then ("T-1", "T-2") else ("T-2", "T-1")
+  (s.written_by, s.also_from) === (Some (transferKey writer), [transferKey other])
+
+-- The lot holds what the transfers move together: no share appears or is lost.
+test_shared_transfers_hold_exactly_their_sum : Script ()
+test_shared_transfers_hold_exactly_their_sum = do
+  env <- standardBook
+  let attempt q = [transferInto "T-1" "S-A1" 600.0 ["S-N"] [to "S-N" q], transferInto "T-2" "S-A2" 400.0 ["S-N"] []]
+  forA_ [600.0, 999.0, 1001.0] \q ->
+    updateOpsFails env "must hold exactly its quantity 1000.0" (attempt q)
+  -- Alone, a transfer writes no more than it moves.
+  updateOpsFails env "must hold exactly its quantity 600.0" [transferInto "T-1" "S-A1" 600.0 ["S-N"] [to "S-N" 1000.0]]
+  total env >>= (=== 1000.0)
+
+-- Transfers that share only some results are added up through those they share.
+test_shared_transfers_with_results_of_their_own : Script ()
+test_shared_transfers_with_results_of_their_own = do
+  env <- standardBook
+  _ <- writeRecords env [OcfRecordDataStockIssuance (issuance "S-A3" "SH-A" "CLS-A" 50.0 d2024)]
+  let ops c = [ transferInto "T-1" "S-A1" 600.0 ["S-N", "S-M"] [to "S-N" 700.0, to "S-M" 200.0]
+              , transferInto "T-2" "S-A2" 400.0 ["S-N", "S-C"] [to "S-C" c]
+              , transferInto "T-3" "S-A3" 50.0 ["S-C"] [] ]
+  updateOpsFails env "must hold exactly its quantity 1050.0" (ops 100.0)
+  _ <- updateOps env (ops 150.0)
+  total env >>= (=== 1050.0)
+
+-- Each transfer still leaves its own balance with its source's holder.
+test_shared_partial_transfers : Script ()
+test_shared_partial_transfers = do
+  env <- standardBook
+  let part id source q names rest outputs = UpdateCreate with
+        record = OcfRecordDataStockTransfer (transferData id source q names (Some rest))
+        outputs = issuance rest "SH-A" "CLS-A" (if source == "S-A1" then 600.0 - q else 400.0 - q) eventDate :: outputs
+  _ <- updateOps env
+    [ part "T-1" "S-A1" 100.0 ["S-N"] "S-R1" [to "S-N" 300.0]
+    -- OCF's schema lets a transfer list its balance among its results too.
+    , part "T-2" "S-A2" 200.0 ["S-N", "S-R2"] "S-R2" [] ]
+  total env >>= (=== 1000.0)
+  (.quantity) <$> lotOf env "S-N" >>= (=== 300.0)
+  (.stakeholder_id) <$> lotOf env "S-R2" >>= (=== "SH-A")
+
+-- A balance holds what its own event left, so another transfer's shares would be lost in it.
+test_shared_result_is_no_balance : Script ()
+test_shared_result_is_no_balance = do
+  env <- standardBook
+  updateOpsFails env "must hold exactly its quantity 600.0, not 200.0"
+    [ UpdateCreate with
+        record = OcfRecordDataStockTransfer (transferData "T-1" "S-A1" 200.0 ["S-N"] (Some "S-R"))
+        outputs = [to "S-N" 200.0, issuance "S-R" "SH-A" "CLS-A" 400.0 eventDate]
+    , transferInto "T-2" "S-A2" 400.0 ["S-R"] [] ]
+
+-- One seller's shares may reach the certificate in parts, each from the last one's balance.
+test_shared_transfers_from_one_lot : Script ()
+test_shared_transfers_from_one_lot = do
+  env <- standardBook
+  _ <- updateOps env
+    [ UpdateCreate with
+        record = OcfRecordDataStockTransfer (transferData "T-1" "S-A1" 200.0 ["S-N"] (Some "S-R"))
+        outputs = [to "S-N" 600.0, issuance "S-R" "SH-A" "CLS-A" 400.0 eventDate]
+    , transferInto "T-2" "S-R" 400.0 ["S-N"] [] ]
+  total env >>= (=== 1000.0)
+
+-- A transfer that joins a lot already written brings its shares to it in the same update, which
+-- takes the transfers there already as inputs.
+test_shared_transfer_joins_later : Script ()
+test_shared_transfer_joins_later = do
+  env <- standardBook
+  _ <- updateOps env [transferInto "T-1" "S-A1" 600.0 ["S-N"] [to "S-N" 600.0]]
+  let join = transferInto "T-2" "S-A2" 400.0 ["S-N"] []
+      ops = [join, edited (to "S-N" 1000.0)]
+  updateOpsFails env "must hold exactly its quantity 1000.0" [join]
+  updateOpsFails env "must hold exactly its quantity 600.0" [edited (to "S-N" 1000.0)]
+  inputs <- allInputs env
+  cid <- recordCidOf env "T-1"
+  updateWithFails env (inputs with records = filter (/= cid) inputs.records) "TX_STOCK_TRANSFER record T-1 is not in this write" ops
+  source <- lotCidOf env "S-A1"
+  updateWithFails env (inputs with lots = filter (/= source) inputs.lots) "no lot of security S-A1 in this write" ops
+  _ <- updateOps env ops
+  total env >>= (=== 1000.0)
+
+-- The lot may have ended since: OCF orders no transactions, and its shares went on from it.
+test_shared_transfer_into_an_ended_lot : Script ()
+test_shared_transfer_into_an_ended_lot = do
+  env <- standardBook
+  _ <- updateOps env [transferInto "T-1" "S-A1" 600.0 ["S-N"] [to "S-N" 600.0]]
+  _ <- updateOps env [transferInto "T-3" "S-N" 600.0 ["S-Z"] [to "S-Z" 600.0]]
+  let join = [transferInto "T-2" "S-A2" 400.0 ["S-N"] [], edited (to "S-N" 1000.0)]
+      onward = UpdateEdit (OcfRecordDataStockTransfer (transferData "T-3" "S-N" 1000.0 ["S-Z"] None))
+  updateOpsFails env "needs a balance issuance" join
+  _ <- updateOps env (join <> [onward, edited (to "S-Z" 1000.0)])
+  total env >>= (=== 1000.0)
+
+test_shared_transfer_refusals : Script ()
+test_shared_transfer_refusals = do
+  env <- standardBook
+  -- A lot no event wrote holds shares of its own.
+  updateOpsFails env "results in security S-A2, which no event wrote" [transferInto "T-1" "S-A1" 400.0 ["S-A2"] []]
+  updateOpsFails env "so it cannot result in it" [transferInto "T-1" "S-A1" 600.0 ["S-A1"] []]
+  updateOpsFails env "Stock transfer resulting security not found: S-N" [transferInto "T-1" "S-A1" 600.0 ["S-N"] []]
+  -- A split between a transfer and the shared issuance puts their quantities in different units.
+  recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 (D.addDays eventDate 1)
+  let late = (to "S-N" 1000.0) with date = D.addDays eventDate 2
+  updateOpsFails env "with a split of the class between them"
+    [transferInto "T-1" "S-A1" 600.0 ["S-N"] [late], transferInto "T-2" "S-A2" 400.0 ["S-N"] []]
+
+-- =============================================================================
+-- WITH OTHER EVENTS
+-- =============================================================================
+
+-- What a conversion, exercise or release brings is its writer's, so a lot it shares with a transfer
+-- holds at least what the transfer moves; and exactly that again once the other event is deleted.
+test_shared_with_another_event : Script ()
+test_shared_with_another_event = do
+  env <- standardBook
+  let mix q = [transferInto "T-1" "S-A1" 600.0 ["S-N"] [to "S-N" q], convertInto "C-1" "S-A2" 400.0 ["S-N"] []]
+      unconvert = UpdateDelete (ObjectKey OcfObjectTypeTxStockConversion "C-1")
+  updateOpsFails env "must hold at least its quantity 600.0" (mix 599.0)
+  _ <- updateOps env (mix 5000.0)
+  updateOpsFails env "must hold exactly its quantity 600.0" [unconvert]
+  _ <- updateOps env [unconvert, edited (to "S-N" 600.0)]
+  total env >>= (=== 1000.0)
+  -- The conversion may write the lot, and the transfer name it.
+  env2 <- standardBook
+  let mix2 q = [convertInto "C-1" "S-A2" 400.0 ["S-N"] [to "S-N" q], transferInto "T-1" "S-A1" 600.0 ["S-N"] []]
+  updateOpsFails env2 "must hold at least its quantity 600.0" (mix2 400.0)
+  _ <- updateOps env2 (mix2 1000.0)
+  updateOpsFails env2 "must hold at least its quantity 600.0" [edited (to "S-N" 400.0)]
+  updateOpsFails env2 "must hold exactly its quantity 600.0" [unconvert]
+  _ <- updateOps env2 [unconvert, edited (to "S-N" 600.0)]
+  (.written_by) <$> lotOf env2 "S-N" >>= (=== Some (transferKey "T-1"))
+  total env2 >>= (=== 1000.0)
+
+test_shared_with_an_exercise : Script ()
+test_shared_with_an_exercise = do
+  env <- instrumentBook
+  let exercise = write (OcfRecordDataWarrantExercise (warrantExercise "WX-1" "W-1" ["S-N"]))
+      transfer = transferInto "T-1" "S-A1" 600.0 ["S-N"] [to "S-N" 700.0]
+  updateOpsFails env "must hold exactly its quantity 600.0" [transfer]
+  _ <- updateOps env [exercise, transfer]
+  s <- lotOf env "S-N"
+  s.also_from === [ObjectKey OcfObjectTypeTxWarrantExercise "WX-1"]
+  updateOpsFails env "must hold exactly its quantity 600.0" [UpdateDelete (ObjectKey OcfObjectTypeTxWarrantExercise "WX-1")]
+
+-- =============================================================================
+-- CORRECTIONS
+-- =============================================================================
+
+-- Either transfer goes and the lot stays for the other, with its shares, and goes with the last.
+test_shared_transfer_deleted : Script ()
+test_shared_transfer_deleted = forA_ [("T-1", "T-2", "S-A2", 400.0), ("T-2", "T-1", "S-A1", 600.0)] \(wrong, right, source, q) -> do
+  env <- standardBook
+  _ <- updateOps env joined
+  updateOpsFails env ("must hold exactly its quantity " <> show q) [undo wrong]
+  _ <- updateOps env [undo wrong, edited (to "S-N" q)]
+  total env >>= (=== 1000.0)
+  s <- lotOf env "S-N"
+  (s.written_by, s.also_from, s.references) === (Some (transferKey right), [], 0)
+  from <- lotOf env source
+  fmap (.wrote) from.ended === Some ["S-N"]
+  updateOpsFails env "which wrote security S-N" [undo right]
+  _ <- updateOps env [undo right, gone "S-N"]
+  total env >>= (=== 1000.0)
+
+test_shared_transfers_deleted_together : Script ()
+test_shared_transfers_deleted_together = do
+  env <- standardBook
+  _ <- updateOps env joined
+  updateOpsFails env "which wrote security S-N" [undo "T-1", undo "T-2"]
+  updateOpsFails env "security S-N is named by other records (1)" [undo "T-1", gone "S-N"]
+  _ <- updateOps env [undo "T-1", undo "T-2", gone "S-N"]
+  total env >>= (=== 1000.0)
+  _ <- updateOps env joined
+  total env >>= (=== 1000.0)
+
+-- A quantity changes only with the other side's.
+test_shared_transfer_edited : Script ()
+test_shared_transfer_edited = do
+  env <- standardBook
+  _ <- updateOps env joined
+  let more = transferData "T-2" "S-A2" 450.0 ["S-N"] None
+      source = edited (issuance "S-A2" "SH-A" "CLS-A" 450.0 d2024)
+      correct = UpdateEdit (OcfRecordDataStockTransfer more)
+  updateOpsFails env "must hold exactly its quantity 1050.0" [source, correct]
+  updateOpsFails env "must hold exactly its quantity 1000.0" [edited (to "S-N" 1050.0)]
+  _ <- updateOps env [source, correct, edited (to "S-N" 1050.0)]
+  total env >>= (=== 1050.0)
+
+-- A lot written again under its security ID answers to the transfers that kept naming it.
+test_shared_lot_written_again : Script ()
+test_shared_lot_written_again = do
+  env <- standardBook
+  _ <- updateOps env joined
+  let again q = [undo "T-1", gone "S-N", convertInto "C-1" "S-A1" 600.0 ["S-N"] [to "S-N" q]]
+  updateOpsFails env "must hold at least its quantity 400.0" (again 399.0)
+  updateOpsFails env "results in security S-N, which no event wrote"
+    [undo "T-1", gone "S-N", write (OcfRecordDataStockIssuance (to "S-N" 400.0))]
+  _ <- updateOps env (again 1000.0)
+  total env >>= (=== 1000.0)
+
+-- A lot whose writer and its source are deleted would stand on its own, but not while a transfer
+-- results in it: that one takes it over, and only while it is open.
+test_shared_lot_outlives_its_writers_source : Script ()
+test_shared_lot_outlives_its_writers_source = do
+  env <- standardBook
+  _ <- updateOps env joined
+  _ <- updateOps env [undo "T-1", gone "S-A1", edited (to "S-N" 400.0)]
+  (.written_by) <$> lotOf env "S-N" >>= (=== Some (transferKey "T-2"))
+  total env >>= (=== 400.0)
+  env2 <- standardBook
+  _ <- updateOps env2 joined
+  _ <- updateOps env2 [transferInto "T-3" "S-N" 1000.0 ["S-Z"] [to "S-Z" 1000.0]]
+  updateOpsFails env2 "results in security S-N, which no event wrote"
+    [ undo "T-1", gone "S-A1", edited (to "S-N" 400.0), edited (to "S-Z" 400.0)
+    , UpdateEdit (OcfRecordDataStockTransfer (transferData "T-3" "S-N" 400.0 ["S-Z"] None)) ]

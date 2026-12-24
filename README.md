@@ -71,9 +71,16 @@ claimed once.
   and no hold was placed or canceled after it. An acceleration written after a later-dated one takes
   that one's shares first, so the lot vests less than in date order, never more; the SDK states the
   schedule in the same update with `UpdateCorrectLot`.
-- **Shared results.** A conversion or reissuance may name a result it does not write: another
-  instrument's security, or a stock lot that another event wrote (two certificates converted into
-  one). A transfer writes every result, and its results hold exactly its quantity.
+- **Shared results.** OCF lets several events result in one security. One of them writes the lot
+  (`written_by`) and the others name it (`also_from`): two certificates transferred, reissued or
+  converted into one. A conversion or reissuance may also name another instrument's security. Only a
+  consolidation always writes its result.
+- **What transfers hold.** A transfer's results hold exactly its quantity. OCF does not say how much
+  each transfer brought to a result they share, so transfers that share results are added up
+  together: their results hold exactly the sum. When a conversion, reissuance, exercise or release
+  results in one of those lots too, they hold at least that. Transfers that share a lot are
+  therefore written in one update, and an update that checks one of them again needs the others
+  among its inputs. A transfer that joins a lot later comes with the edit of the lot's issuance.
 
 ## Convertibles, warrants and equity compensation
 
@@ -134,8 +141,8 @@ operation, so a correction may span several records:
   a quantity changes on the event, on a lot it ended or on one it wrote, the event's totals are
   checked again. Deleting the event reopens each lot it ended. The issuances of the lots it wrote
   are deleted in the same update, unless the shares are nowhere else: every lot they came from is
-  deleted too, or a conversion or reissuance that stays results in them. A chain of events is
-  deleted from its newest.
+  deleted too, or another event that stays results in them. A chain of events is deleted from its
+  newest.
 - **Holds.** Hold and settlement records are never corrected, because their numbers are what was
   held and paid for. So a security with hold history keeps its issuance, whose date does not move
   later. Once it had a settlement hold, the issuance's quantity does not shrink and its class stays.
@@ -150,8 +157,9 @@ operation, so a correction may span several records:
   so the same update corrects that event's quantity and outputs.
 
 The register cannot list records, so it cannot see what an update leaves out. The SDK checks that
-every record dated after a new split was reviewed, and that a lot shared by several events still
-holds what they put into it. See [`ocf-extension/`](ocf-extension) for how readers interpret holds.
+every record dated after a new split was reviewed, and that a lot shared by conversions or
+reissuances still holds what they put into it. See [`ocf-extension/`](ocf-extension) for how readers
+interpret holds.
 
 ## Install and use the package
 

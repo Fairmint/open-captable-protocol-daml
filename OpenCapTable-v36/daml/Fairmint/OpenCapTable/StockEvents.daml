@@ -3,13 +3,13 @@ module Fairmint.OpenCapTable.StockEvents
   ( writeRecord
   , writeIssuance
   , writeStockEvent
-  , checkStockEvent
+  , checkStockEvents
   ) where
 
 import DA.Action (foldlA, unless, when)
 import DA.Foldable (forA_)
 import DA.List (dedup)
-import DA.Optional (fromOptional)
+import DA.Optional (fromOptional, isNone, isSome, optionalToList)
 import qualified DA.Map as Map
 import qualified DA.Set as Set
 import qualified DA.Text as T
@@ -46,7 +46,9 @@ writeIssuance event iss b0 = do
       onTranches = case lot.vesting of
         LotVestingTranches _ -> True
         _ -> False
-  b2 <- addLot lot b1
+      -- The transfers that share the lot this one replaces
+      sharing = optional [] (filter isTransfer . (.also_from)) (Map.lookup iss.security_id b1.loaded_standings)
+  b2 <- (\b -> b with unchecked_events = foldr Set.insert b.unchecked_events sharing) <$> addLot lot b1
   -- An acceleration may be among the records on the lot this issuance's replaces.
   pure (if again && named && onTranches then b2 with uncorrected = Set.insert iss.security_id b2.uncorrected else b2)
 
@@ -56,11 +58,11 @@ writeIssuance event iss b0 = do
 -- before a hold event on it. Its totals are checked after the write's last operation
 -- (`checkStockEvent`).
 --
--- The event names its outputs. A transfer and a consolidation write the issuance of each result. A
--- conversion or reissuance may name results it does not write, whose issuances are records of their
--- own: another instrument's, as OCF limits neither to stock, or a stock lot another event writes (two
--- certificates converted into one name one result). An event on a whole lot may likewise name a
--- balance it does not write.
+-- The event names its outputs. A consolidation writes the issuance of its result. A transfer,
+-- conversion or reissuance may name results it does not write: a stock lot that another event writes
+-- (two certificates transferred or converted into one name one result), or, for a conversion or
+-- reissuance, another instrument's security, as OCF limits neither to stock. An event on a whole lot
+-- may likewise name a balance it does not write.
 writeStockEvent : Date -> OcfRecordData -> [StockIssuanceOcfData] -> Book -> Update Book
 writeStockEvent date d outputs b0 = do
   let event = recordKey d
@@ -75,12 +77,10 @@ writeStockEvent date d outputs b0 = do
     (abort (describeObject event <> " ends security " <> sec <> ", so it cannot result in it"))
   forA_ wrote \sec -> unless (Set.member sec named)
     (abort (describeObject event <> " does not name security " <> sec <> ", whose issuance is given with it"))
-  let mayName = case d of
-        OcfRecordDataStockConversion _ -> True
-        OcfRecordDataStockReissuance _ -> True
-        _ -> False
-  unless (mayName || null missing)
-    (abort (describeObject event <> " must write the issuance of each resulting security; missing " <> T.intercalate ", " missing))
+  case d of
+    OcfRecordDataStockConsolidation _ -> unless (null missing)
+      (abort (describeObject event <> " must write the issuance of its resulting security " <> T.intercalate ", " missing))
+    _ -> pure ()
   lots <- mapA (`requireOpenLot` b0) sources
   forA_ lots \s -> do
     requireAfterHoldEvents s date
@@ -94,10 +94,93 @@ writeStockEvent date d outputs b0 = do
   b3 <- foldlA (\b iss -> writeIssuance (writtenBy iss) iss b) b2 outputs
   pure (addUses event (stockEventUses d wrote) b3) with unchecked_events = Set.insert event b3.unchecked_events
 
+-- | Checks the stock events the write marked, after its last operation.
+checkStockEvents : Book -> Update ()
+checkStockEvents b = do
+  -- A lot no event wrote holds its shares of its own; a transfer into it would only end shares.
+  forA_ (Map.values b.lots) \slot -> forA_ slot.current \s ->
+    when (slot.dirty && isNone s.written_by) $ forA_ (transfersInto s) \event ->
+      abort (describeObject event <> " results in security " <> s.security_id
+        <> ", which no event wrote; delete its issuance and write it with the transfer")
+  -- An event deleted after an operation marked it has no totals left.
+  let events = filter (\event -> not (Set.member event b.touched) || isSome (lookupRecordData event b)) (Set.toList b.unchecked_events)
+  forA_ events (checkStockEvent b)
+  _ <- foldlA (checkTransfers b) Set.empty (filter isTransfer events)
+  pure ()
+
+-- Transfers that share results, directly or through each other's, and what became of their shares.
+data SharingTransfers = SharingTransfers
+  with
+    transfers : Set.Set ObjectKey
+    -- What they result in and their balances, by security ID, so that one they share counts once
+    outputs : Map.Map Text (StockLot, StockIssuanceOcfData)
+    -- What the lots they ended held
+    ended : Decimal
+    -- What they moved of it
+    moved : Decimal
+
+-- Checks that a transfer's results hold exactly what it moves. OCF lets several transfers result in
+-- one security and says nothing of how much each brought, so transfers that share results are added
+-- up together, with their balances: a transfer that names another's balance as its result brings
+-- nothing to it. Another event that results in one of these brings what its writer says: the
+-- results then hold at least what the transfers move. Returns the transfers checked so far.
+checkTransfers : Book -> Set.Set ObjectKey -> ObjectKey -> Update (Set.Set ObjectKey)
+checkTransfers b done event
+  | Set.member event done = pure done
+  | otherwise = do
+      g <- gatherSharing b (SharingTransfers with transfers = Set.empty; outputs = Map.empty; ended = 0.0; moved = 0.0) [event]
+      let lots = Map.values g.outputs
+          excess = sum (map (\(_, iss) -> iss.quantity) lots) - g.ended
+          fromOthers = any (\(s, _) -> not (all isTransfer (optionalToList s.written_by <> s.also_from))) lots
+          sharing = Set.toList g.transfers
+          names = T.intercalate ", " (map (.object_id) (take 5 sharing)) <> (if length sharing > 5 then ", ..." else "")
+      unless (excess == 0.0 || fromOthers && excess > 0.0)
+        (abort ("the resulting securities of a transfer must hold " <> (if fromOthers then "at least" else "exactly")
+          <> " its quantity " <> show g.moved <> ", not " <> show (g.moved + excess)
+          <> ", added up with every transfer that shares one: " <> names))
+      pure (Set.union g.transfers done)
+
+gatherSharing : Book -> SharingTransfers -> [ObjectKey] -> Update SharingTransfers
+gatherSharing _ g [] = pure g
+gatherSharing b g (key :: rest)
+  | Set.member key g.transfers = gatherSharing b g rest
+  | otherwise = do
+      d <- requireRecord key b
+      sources <- mapA (`requireLot` b) (consumedSecurities d)
+      held <- sum <$> mapA (\s -> quantityWhenEnded b key (fromOptional s.last_event_date (consumedOn d)) s) sources
+      let quantity = fromOptional 0.0 (eventQuantity d)
+          -- A transfer of a whole lot may name a balance all the same.
+          balance = if held > quantity then optionalToList (namedBalanceOf d) else []
+          added = filter (\sec -> not (Map.member sec g.outputs)) (dedup (resultingSecurities d <> balance))
+      new <- mapA (\sec -> (,) <$> requireLot sec b <*> requireStockIssuance b key sec) added
+      gatherSharing b (g with
+        transfers = Set.insert key g.transfers
+        outputs = foldl (\m (s, iss) -> Map.insert s.security_id (s, iss) m) g.outputs new
+        ended = g.ended + held
+        moved = g.moved + quantity) (concatMap (transfersInto . fst) new <> rest)
+
+-- Whether an output of an event is its balance. The schema lets an event list its balance among its
+-- results too: while shares remain, that lot is the balance.
+isBalance : OcfRecordData -> Decimal -> Text -> Bool
+isBalance d remaining sec = namedBalanceOf d == Some sec && (remaining > 0.0 || sec `notElem` resultingSecurities d)
+
+requireStockIssuance : Book -> ObjectKey -> Text -> Update StockIssuanceOcfData
+requireStockIssuance b event sec = case lookupSecurity sec b of
+  Some (OcfRecordDataStockIssuance iss) -> pure iss
+  _ -> abort ("checking " <> describeObject event <> " needs the stock issuance of security " <> sec <> ", which it results in")
+
+-- What a lot held when an event dated `d` ended it.
+quantityWhenEnded : Book -> ObjectKey -> Date -> StockLot -> Update Decimal
+quantityWhenEnded b event d s = do
+  splits <- requireSplits s.stock_class_id b
+  when (d < s.last_event_date)
+    (requireNoSplitBetween splits (describeObject event) d ("the last event on security " <> s.security_id) s.last_event_date)
+  (.quantity) <$> liftEither (applySplits splits (max d s.last_event_date) s)
+
 -- | Checks what a stock event states against the lots it ended and the issuances it wrote: when it is
 -- written, and again when a correction changes a figure on either side. What the event converts into
 -- in a conversion is the writer's (OCF ties no resulting quantity to `quantity_converted`), as are a
--- resulting security's holder, class and vesting.
+-- resulting security's holder, class and vesting. What a transfer's results hold is `checkTransfers`'.
 checkStockEvent : Book -> ObjectKey -> Update ()
 checkStockEvent b event = do
   d <- requireRecord event b
@@ -105,12 +188,16 @@ checkStockEvent b event = do
   let wrote = case sources of
         s :: _ -> optional [] (.wrote) s.ended
         [] -> []
-  outputs <- mapA requireIssuance wrote
+      -- A transfer's figures are compared with every result's, also one another event wrote.
+      stated = case d of
+        OcfRecordDataStockTransfer _ -> dedup (wrote <> resultingSecurities d)
+        _ -> wrote
+  outputs <- mapA (requireStockIssuance b event) stated
   case (d, eventQuantity d, sources) of
     (OcfRecordDataStockRetraction _, _, _) -> pure ()
     (OcfRecordDataStockReissuance r, _, s :: _) -> checkReissuance b s r
     (OcfRecordDataStockConsolidation c, _, _) -> do
-      quantities <- mapA (quantityAt c.date) sources
+      quantities <- mapA (quantityWhenEnded b event c.date) sources
       forA_ outputs \o -> do
         checkOutputDate c.date o
         -- Quantities add up only in one class's units.
@@ -118,31 +205,11 @@ checkStockEvent b event = do
           (abort (describeObject event <> " within one class must yield the sum of its inputs, " <> show (sum quantities)))
     (_, Some quantity, s :: _) -> do
       let date = fromOptional s.last_event_date (consumedOn d)
-      available <- quantityAt date s
+      available <- quantityWhenEnded b event date s
       forA_ outputs (checkOutputDate date)
-      let remaining = available - quantity
-          -- The schema lets an event list its balance among its results too: while shares remain,
-          -- that lot is the balance.
-          isBalance o = namedBalanceOf d == Some o.security_id
-            && (remaining > 0.0 || o.security_id `notElem` resultingSecurities d)
-          balances = filter isBalance outputs
-          results = filter (not . isBalance) outputs
-      checkBalance event s quantity available balances
-      case d of
-        OcfRecordDataStockTransfer _ -> unless (sum (map (.quantity) results) == quantity)
-          (abort ("the resulting securities of " <> describeObject event <> " must hold exactly its quantity " <> show quantity))
-        _ -> pure ()
+      checkBalance event s quantity available (filter (\o -> isBalance d (available - quantity) o.security_id) outputs)
     _ -> abort (describeObject event <> " is not a stock event")
   where
-    requireIssuance sec = case lookupSecurity sec b of
-      Some (OcfRecordDataStockIssuance iss) -> pure iss
-      _ -> abort ("checking " <> describeObject event <> " needs the stock issuance of security " <> sec <> ", which it wrote")
-    -- What a lot held when an event dated `d` ended it.
-    quantityAt d s = do
-      splits <- requireSplits s.stock_class_id b
-      when (d < s.last_event_date)
-        (requireNoSplitBetween splits (describeObject event) d ("the last event on security " <> s.security_id) s.last_event_date)
-      (.quantity) <$> liftEither (applySplits splits (max d s.last_event_date) s)
     -- OCF does not tie an output issuance's date to its event's; before or after it is the writer's
     -- (owner decision).
     checkOutputDate d o = do
