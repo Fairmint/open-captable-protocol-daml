@@ -43,9 +43,35 @@ a result's `records` are keyed the same way. A `TX_PLAN_SECURITY_*` alias is sto
 `TX_EQUITY_COMPENSATION_*` type and shares that type's IDs. A security ID is unique across all
 instruments, as OCF refers to a security without naming its type; the two are separate namespaces.
 
-The register does not resolve a financing's references, which name no type
-(`Financing.issuance_ids`), so an ID that two issuance types share is ambiguous there: the SDK
-reports it.
+## What a write checks
+
+A record is refused if it breaks a rule of OCF, whether the schema has a keyword for it or a
+description states it in words. Each record's rules are its `validate...OcfData` function; the ones
+that need another record are in `References.daml` and run after the update's last operation, so
+records of one update may be in any order.
+
+- **IDs of other records exist**: a security's stakeholder, class, plan, vesting terms and legends,
+  a conversion right's target class, a plan's or valuation's class, an adjustment's subject, the
+  split a reissuance names. A right into a class that is not known yet uses
+  `converts_to_future_round`.
+- **A vesting start or event** names a condition of its security's vesting terms, with the trigger
+  it is for.
+- **An exercise or conversion** names a trigger of its security and, for an `ELECTIVE_IN_RANGE` one,
+  is dated in its range. A window that was extended is recorded on the issuance.
+- **Vesting terms** give each condition its own ID, name only their own conditions and have no
+  circle.
+
+An update that writes such a record needs the records it names among its inputs. The register cannot
+list records, so deleting or editing a definition does not look for the records that name it: the
+SDK does.
+
+Where OCF allows a value it is stored, however unusual: a negative amount, an event dated before its
+security, an empty comment. The SDK warns of those. The one exception is a negative quantity of
+stock, on an issuance or an event, which would let a security create shares.
+
+The register does not resolve the lists that may name any number of records: a document's related
+objects, a financing's issuances (`Financing.issuance_ids`, which name no type, so an ID that two
+issuance types share is ambiguous) and the IDs in a capitalization definition. The SDK checks them.
 
 ## Stock lots
 
