@@ -19,12 +19,13 @@ import DA.Optional (isNone)
 import DA.Time (isLedgerTimeGE, isLedgerTimeLT, time)
 import qualified DA.Text as T
 import Fairmint.OpenCapTable.Book
+import Fairmint.OpenCapTable.OCF.VestingTerms (OcfVestingTrigger(..))
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.References
 import Fairmint.OpenCapTable.Splits (applySplits)
 import Fairmint.OpenCapTable.StockClassSplits
 import Fairmint.OpenCapTable.StockLot
-import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..))
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
 
 liftEither : Either Text a -> Update a
 liftEither = either abort pure
@@ -119,9 +120,32 @@ checkRequirement : Book -> Requirement -> Update ()
 checkRequirement b r = case r of
   RequireObject with label; object ->
     when (isNone (lookupRecordData object b)) (abort (label <> " not found: " <> object.object_id))
-  RequireTrigger with label; security_id; trigger_id -> do
-    let has triggers = unless (trigger_id `elem` triggers) (abort (label <> " trigger not found: " <> trigger_id))
+  RequireTrigger with label; security_id; trigger_id; date -> do
+    -- Only an ELECTIVE_IN_RANGE trigger has a range, "valid on or after start_date and until or
+    -- before end_date". A window that was extended is recorded on the issuance.
+    let holds ranges = case ranges of
+          [] -> abort (label <> " trigger not found: " <> trigger_id)
+          (from, to) :: _ -> unless (optional True (<= date) from && optional True (date <=) to)
+            (abort (label <> " is dated " <> show date <> ", outside the range of trigger " <> trigger_id))
     case lookupSecurity security_id b of
-      Some (OcfRecordDataWarrantIssuance w) -> has (map (.trigger_id) w.exercise_triggers)
-      Some (OcfRecordDataConvertibleIssuance c) -> has (map (.trigger_id) c.conversion_triggers)
+      Some (OcfRecordDataWarrantIssuance w) -> holds [(t.start_date, t.end_date) | t <- w.exercise_triggers, t.trigger_id == trigger_id]
+      Some (OcfRecordDataConvertibleIssuance c) -> holds [(t.start_date, t.end_date) | t <- c.conversion_triggers, t.trigger_id == trigger_id]
       _ -> abort (label <> " needs the issuance of security " <> security_id <> " in this write")
+  RequireVestingCondition with label; security_id; condition_id; is_start -> do
+    termsId <- case lookupSecurity security_id b of
+      None -> abort (label <> " needs the issuance of security " <> security_id <> " in this write")
+      Some d -> optional (abort (label <> " on security " <> security_id <> ", which has no vesting terms")) pure (vestingTermsOf d)
+    conditions <- case lookupRecordData (ObjectKey with object_type = OcfObjectTypeVestingTerms; object_id = termsId) b of
+      Some (OcfRecordDataVestingTerms t) -> pure t.vesting_conditions
+      _ -> abort (label <> " vesting terms not found: " <> termsId)
+    let trigger = if is_start then OcfVestingStartTrigger else OcfVestingEventTrigger
+    case find (\c -> c.id == condition_id) conditions of
+      None -> abort (label <> " condition " <> condition_id <> " is not in vesting terms " <> termsId)
+      Some c -> unless (c.trigger == trigger)
+        (abort (label <> " condition " <> condition_id <> " of vesting terms " <> termsId <> " has another kind of trigger"))
+  where
+    vestingTermsOf d = case d of
+      OcfRecordDataStockIssuance x -> x.vesting_terms_id
+      OcfRecordDataWarrantIssuance x -> x.vesting_terms_id
+      OcfRecordDataEquityCompensationIssuance x -> x.vesting_terms_id
+      _ -> None

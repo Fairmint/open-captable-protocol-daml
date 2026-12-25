@@ -2,6 +2,9 @@
 module Fairmint.OpenCapTable.OCF.VestingTerms where
 
 import DA.List (unique)
+import DA.Map (Map)
+import qualified DA.Map as Map
+import DA.Optional (fromOptional)
 import Fairmint.OpenCapTable.Types.ObjectType (OcfObjectType(..), ocfObjectTypeValue)
 import Fairmint.OpenCapTableApi.OcfObject (OcfObject, OcfObjectView(..))
 import Fairmint.OpenCapTable.Types.Core (Context, validateContext)
@@ -50,14 +53,46 @@ data VestingTermsOcfData = VestingTermsOcfData
     vesting_conditions : [OcfVestingCondition]
   deriving (Eq, Show)
 
--- OCF's prose intends the conditions to have distinct IDs and to form a graph closed under
--- `next_condition_ids` and `relative_to_condition_id` and free of cycles, but its schema requires
--- none of it and the register never walks the graph, so all of that is the SDK's to check.
+-- OCF states three rules on the conditions in prose. An ID is the "Reference identifier for this
+-- condition", so no two share one; both kinds of reference name a condition of these terms; and the
+-- graph is "directed and acyclic".
 validateVestingTermsOcfData : VestingTermsOcfData -> Bool
 validateVestingTermsOcfData d =
   d.id /= "" &&
   not (null d.vesting_conditions) &&
-  all validateOcfVestingCondition d.vesting_conditions
+  all validateOcfVestingCondition d.vesting_conditions &&
+  validateConditionGraph d.vesting_conditions
+
+-- An edge runs from a condition to its `next_condition_ids`, and to each relative condition that
+-- counts from it, since OCF counts from a condition "that has already been met".
+validateConditionGraph : [OcfVestingCondition] -> Bool
+validateConditionGraph conditions =
+  let ids = map (.id) conditions
+      edges = concatMap conditionEdges conditions
+      none = Map.fromList (map (, 0) ids)
+      waiting = foldl (\m (_, to) -> Map.insertWith (+) to 1 m) none edges
+      following = foldl (\m (from, to) -> Map.insertWith (<>) from [to] m) Map.empty edges
+      roots = filter (\id -> Map.lookup id waiting == Some 0) ids
+  in Map.size none == length ids &&
+     all (\(from, to) -> Map.member from none && Map.member to none) edges &&
+     countMet following waiting roots 0 == length ids
+
+conditionEdges : OcfVestingCondition -> [(Text, Text)]
+conditionEdges c = map (c.id, ) c.next_condition_ids <> case c.trigger of
+  OcfVestingScheduleRelativeTrigger{relative_to_condition_id} -> [(relative_to_condition_id, c.id)]
+  _ -> []
+
+-- Meets the conditions that wait for nothing, one at a time. A cycle's are never met.
+countMet : Map Text [Text] -> Map Text Int -> [Text] -> Int -> Int
+countMet following waiting ready met = case ready of
+  [] -> met
+  id :: rest ->
+    let release (w, r) next = case Map.lookup next w of
+          Some 1 -> (Map.insert next 0 w, next :: r)
+          Some n -> (Map.insert next (n - 1) w, r)
+          None -> (w, r)
+        (waiting', ready') = foldl release (waiting, rest) (fromOptional [] (Map.lookup id following))
+    in countMet following waiting' ready' (met + 1)
 
 -- Enum - Allocation Type
 -- Enumeration of allocation types for vesting terms. Using an example of 18 shares split across 4 tranches, each allocation type results in a different schedule.
@@ -160,7 +195,7 @@ validateOcfVestingTrigger t =
   case t of
     OcfVestingStartTrigger -> True
     OcfVestingScheduleAbsoluteTrigger{date} -> let _ = date in True
-    -- `relative_to_condition_id` is a plain OCF string: the register does not resolve it
+    -- `relative_to_condition_id` names a condition of the same terms (validateConditionGraph)
     OcfVestingScheduleRelativeTrigger{period} -> validateOcfVestingPeriod period
     OcfVestingEventTrigger -> True
 
@@ -217,7 +252,7 @@ data OcfVestingCondition = OcfVestingCondition
   deriving (Eq, Show)
 
 -- OCF's oneOf: exactly one of portion or quantity. Their numbers are signed OCF Numerics, which the
--- register stores and never computes with, so a zero denominator or a negative quantity is valid.
+-- register stores and never computes with, so a negative one is valid.
 validateExactlyOnePortionOrQuantity : Optional OcfVestingConditionPortion -> Optional Decimal -> Bool
 validateExactlyOnePortionOrQuantity portion quantity =
   case (portion, quantity) of
@@ -230,5 +265,7 @@ validateOcfVestingCondition : OcfVestingCondition -> Bool
 validateOcfVestingCondition c =
   c.id /= "" &&
   validateExactlyOnePortionOrQuantity c.portion c.quantity &&
+  -- A portion is a fraction of the whole, which one over zero is not
+  optional True (\p -> p.denominator /= 0.0) c.portion &&
   validateOcfVestingTrigger c.trigger &&
   unique c.next_condition_ids

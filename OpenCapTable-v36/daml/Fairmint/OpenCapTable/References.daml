@@ -20,8 +20,9 @@ module Fairmint.OpenCapTable.References
   ) where
 
 import DA.List (dedup)
-import DA.Optional (optionalToList)
+import DA.Optional (mapOptional, optionalToList)
 import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
+import Fairmint.OpenCapTable.Types.Conversion (OcfAnyConversionRight(..))
 import Fairmint.OpenCapTable.OcfRecords
 
 -- | A reference a record makes, checked after the write's last operation against the final
@@ -29,17 +30,19 @@ import Fairmint.OpenCapTable.OcfRecords
 -- later are not re-checked on the ledger: the SDK refuses an edit or delete that would orphan a
 -- live reference.
 --
--- The register checks only the references it uses: a security's stakeholder, its stock class and
--- vesting terms, a plan's classes, a trigger an exercise or conversion names and the split a
--- reissuance names. The securities a record names are its uses (`usesOf`). OCF has no referential integrity, so the references the
--- register only stores (a document's related objects, a financing's issuances, a
--- valuation's class, legends, conversion targets, an issuance's plan, a capitalization definition,
--- a vesting record's condition) are the SDK's to check.
+-- The securities a record names are its uses (`usesOf`). What OCF only quotes in lists that may name
+-- any number of records of any kind (a document's related objects, a financing's issuances) and the
+-- IDs a capitalization definition includes or excludes are the SDK's to check: a write would have to
+-- load each of them.
 data Requirement
   = -- | A record of this type with this object ID exists.
     RequireObject with label : Text; object : ObjectKey
-  | -- | The warrant or convertible issuance carrying the security has this trigger.
-    RequireTrigger with label : Text; security_id : Text; trigger_id : Text
+  | -- | The warrant or convertible issuance carrying the security has this trigger, and the trigger's
+    -- range, if it has one, holds the event's date.
+    RequireTrigger with label : Text; security_id : Text; trigger_id : Text; date : Date
+  | -- | The vesting terms of the security have this condition, and a vesting start meets it if
+    -- `is_start`, a vesting event otherwise. The write gives the security's issuance and its terms.
+    RequireVestingCondition with label : Text; security_id : Text; condition_id : Text; is_start : Bool
   deriving (Eq, Ord, Show)
 
 issuanceObjectTypes : [OcfObjectType]
@@ -83,16 +86,20 @@ vestingTermsRef label id = objectRef label OcfObjectTypeVestingTerms id
 requirementsOf : OcfRecordData -> [Requirement]
 requirementsOf d = dedup $ case d of
   OcfRecordDataConvertibleConversion x ->
-    [RequireTrigger with label = "Convertible conversion"; security_id = x.security_id; trigger_id = x.trigger_id]
-  OcfRecordDataConvertibleIssuance x -> [stakeholderRef "Convertible issuance stakeholder" x.stakeholder_id]
+    [RequireTrigger with label = "Convertible conversion"; security_id = x.security_id; trigger_id = x.trigger_id; date = x.date]
+  OcfRecordDataConvertibleIssuance x ->
+    stakeholderRef "Convertible issuance stakeholder" x.stakeholder_id
+      :: conversionTargets "Convertible" (map (.conversion_right) x.conversion_triggers)
   OcfRecordDataEquityCompensationIssuance x ->
     [stakeholderRef "Equity compensation stakeholder" x.stakeholder_id]
       <> map (stockClassRef "Equity compensation stock class") (optionalToList x.stock_class_id)
+      <> map (stockPlanRef "Equity compensation stock plan") (optionalToList x.stock_plan_id)
       <> map (vestingTermsRef "Equity compensation vesting terms") (optionalToList x.vesting_terms_id)
   OcfRecordDataIssuerAuthorizedSharesAdjustment x ->
     [objectRef "Issuer authorized shares adjustment issuer" OcfObjectTypeIssuer x.issuer_id]
   OcfRecordDataStakeholderRelationshipChangeEvent x -> [stakeholderRef "Stakeholder relationship change event stakeholder" x.stakeholder_id]
   OcfRecordDataStakeholderStatusChangeEvent x -> [stakeholderRef "Stakeholder status change event stakeholder" x.stakeholder_id]
+  OcfRecordDataStockClass x -> conversionTargets "Stock class" (map OcfRightStockClass x.conversion_rights)
   OcfRecordDataStockClassAuthorizedSharesAdjustment x -> [stockClassRef "Stock class authorized shares adjustment" x.stock_class_id]
   OcfRecordDataStockClassConversionRatioAdjustment x -> [stockClassRef "Stock class conversion ratio adjustment" x.stock_class_id]
   OcfRecordDataStockClassSplit x -> [stockClassRef "Stock class split" x.stock_class_id]
@@ -100,18 +107,34 @@ requirementsOf d = dedup $ case d of
     [ stakeholderRef "Stock issuance stakeholder" x.stakeholder_id
     , stockClassRef "Stock issuance stock class" x.stock_class_id
     ]
+      <> map (objectRef "Stock issuance legend" OcfObjectTypeStockLegendTemplate) x.stock_legend_ids
+      <> map (stockPlanRef "Stock issuance stock plan") (optionalToList x.stock_plan_id)
       <> map (vestingTermsRef "Stock issuance vesting terms") (optionalToList x.vesting_terms_id)
   OcfRecordDataStockPlan x -> map (stockClassRef ("Stock plan " <> x.id <> " stock class")) x.stock_class_ids
   OcfRecordDataStockPlanPoolAdjustment x -> [stockPlanRef "Stock plan pool adjustment" x.stock_plan_id]
   OcfRecordDataStockPlanReturnToPool x -> [stockPlanRef "Stock plan return to pool" x.stock_plan_id]
   OcfRecordDataStockReissuance x ->
     map (objectRef ("Stock reissuance " <> x.id <> " split") OcfObjectTypeTxStockClassSplit) (optionalToList x.split_transaction_id)
+  OcfRecordDataValuation x -> [stockClassRef "Valuation stock class" x.stock_class_id]
+  OcfRecordDataVestingEvent x ->
+    [RequireVestingCondition with label = "Vesting event"; security_id = x.security_id; condition_id = x.vesting_condition_id; is_start = False]
+  OcfRecordDataVestingStart x ->
+    [RequireVestingCondition with label = "Vesting start"; security_id = x.security_id; condition_id = x.vesting_condition_id; is_start = True]
   OcfRecordDataWarrantExercise x ->
-    [RequireTrigger with label = "Warrant exercise"; security_id = x.security_id; trigger_id = x.trigger_id]
+    [RequireTrigger with label = "Warrant exercise"; security_id = x.security_id; trigger_id = x.trigger_id; date = x.date]
   OcfRecordDataWarrantIssuance x ->
     stakeholderRef "Warrant issuance stakeholder" x.stakeholder_id
       :: map (vestingTermsRef "Warrant vesting terms") (optionalToList x.vesting_terms_id)
+      <> conversionTargets "Warrant" (map (.conversion_right) x.exercise_triggers)
   _ -> []
+  where
+    -- OCF: a right's target is "the existing, known stock class"; one yet to come is
+    -- `converts_to_future_round`.
+    conversionTargets kind rights = map (stockClassRef (kind <> " conversion target")) (mapOptional target rights)
+    target right = case right of
+      OcfRightConvertible r -> r.converts_to_stock_class_id
+      OcfRightWarrant r -> r.converts_to_stock_class_id
+      OcfRightStockClass r -> r.converts_to_stock_class_id
 
 -- =============================================================================
 -- SECURITIES
