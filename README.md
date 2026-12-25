@@ -78,7 +78,9 @@ claimed once.
 - **What transfers hold.** A transfer's results hold exactly its quantity. OCF does not say how much
   each transfer brought to a result they share, so transfers that share results are added up
   together: their results hold exactly the sum. When a conversion, reissuance, exercise or release
-  results in one of those lots too, they hold at least that. Transfers that share a lot are
+  results in one of those lots too, they hold at least that. A balance or a consolidation's result
+  holds what its own event says, so a transfer or conversion that names one as its result brings
+  nothing to it, and the transfer's other results hold all it moves. Transfers that share a lot are
   therefore written in one update, and an update that checks one of them again needs the others
   among its inputs. A transfer that joins a lot later comes with the edit of the lot's issuance.
 

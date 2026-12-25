@@ -8,10 +8,15 @@ import qualified DA.Date as D
 import Daml.Script
 
 import Fairmint.OpenCapTable.OcfRecords
+import Fairmint.OpenCapTable.OCF.StockAcceptance (StockAcceptanceOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockCancellation (StockCancellationOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockConsolidation (StockConsolidationOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockConversion (StockConversionOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockRepurchase (StockRepurchaseOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..))
 import Fairmint.OpenCapTable.References (stockIssuanceKey)
+import Fairmint.OpenCapTable.Types.Monetary (OcfMonetary(..))
 import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
 import Fairmint.OpenCapTable.Update (UpdateOperation(..))
 import OpenCapTable.Harness
@@ -214,6 +219,70 @@ test_shared_with_an_exercise = do
   s.also_from === [ObjectKey OcfObjectTypeTxWarrantExercise "WX-1"]
   updateOpsFails env "must hold exactly its quantity 600.0" [UpdateDelete (ObjectKey OcfObjectTypeTxWarrantExercise "WX-1")]
 
+conversionKey : Text -> ObjectKey
+conversionKey = ObjectKey OcfObjectTypeTxStockConversion
+
+-- Events that take 200 of S-A1 and leave 400 in S-R.
+leavingBalance : [UpdateOperation]
+leavingBalance =
+  [ leaving (OcfRecordDataStockCancellation StockCancellationOcfData with
+      id = "X-1"; date = eventDate; quantity = 200.0; reason_text = "Partial"; security_id = "S-A1"; balance_security_id = Some "S-R"; comments = [])
+  , leaving (OcfRecordDataStockRepurchase StockRepurchaseOcfData with
+      id = "X-1"; date = eventDate; quantity = 200.0; security_id = "S-A1"; balance_security_id = Some "S-R"; comments = []
+      consideration_text = None; price = OcfMonetary with amount = 1.0; currency = "USD")
+  , leaving (OcfRecordDataStockConversion StockConversionOcfData with
+      id = "X-1"; date = eventDate; quantity_converted = 200.0; security_id = "S-A1"; balance_security_id = Some "S-R"; comments = []
+      resulting_security_ids = ["S-X"])
+  ]
+  where
+    leaving record = UpdateCreate with
+      record
+      outputs = issuance "S-R" "SH-A" "CLS-A" 400.0 eventDate :: case record of
+        OcfRecordDataStockConversion _ -> [to "S-X" 200.0]
+        _ -> []
+
+-- A balance holds what its own event left. A transfer that names it brings nothing to it, so its
+-- other results hold all it moves, no more and no less.
+test_shared_with_a_balance : Script ()
+test_shared_with_a_balance = forA_ leavingBalance \event -> do
+  env <- standardBook
+  let into names outputs = [event, transferInto "T-1" "S-A2" 400.0 names outputs]
+  updateOpsFails env "must hold exactly its quantity 400.0, not 0.0" (into ["S-R"] [])
+  forA_ [399.0, 5000.0] \q ->
+    updateOpsFails env "must hold exactly its quantity 400.0" (into ["S-R", "S-M"] [to "S-M" q])
+  _ <- updateOps env (into ["S-R", "S-M"] [to "S-M" 400.0])
+  (.quantity) <$> lotOf env "S-R" >>= (=== 400.0)
+  -- The same holds once the balance is on the ledger.
+  updateOpsFails env "must hold exactly its quantity 400.0" [edited (to "S-M" 5000.0)]
+
+test_shared_with_a_consolidation : Script ()
+test_shared_with_a_consolidation = do
+  env <- standardBook
+  _ <- writeRecords env [OcfRecordDataStockIssuance (issuance "S-A3" "SH-A" "CLS-A" 50.0 d2024)]
+  let consolidation = UpdateCreate with
+        record = OcfRecordDataStockConsolidation StockConsolidationOcfData with
+          id = "CS-1"; date = eventDate; security_ids = ["S-A1", "S-A2"]; resulting_security_id = "S-N"; reason_text = None; comments = []
+        outputs = [to "S-N" 1000.0]
+      into names outputs = [consolidation, transferInto "T-1" "S-A3" 50.0 names outputs]
+  updateOpsFails env "must hold exactly its quantity 50.0, not 0.0" (into ["S-N"] [])
+  updateOpsFails env "must hold exactly its quantity 50.0" (into ["S-N", "S-M"] [to "S-M" 7000.0])
+  _ <- updateOps env (into ["S-N", "S-M"] [to "S-M" 50.0])
+  total env >>= (=== 1050.0)
+
+-- A conversion that names a transfer's balance brings nothing to it either, so it does not free the
+-- transfer's other results.
+test_shared_balance_of_a_transfer : Script ()
+test_shared_balance_of_a_transfer = do
+  env <- standardBook
+  let ops q =
+        [ UpdateCreate with
+            record = OcfRecordDataStockTransfer (transferData "T-1" "S-A1" 200.0 ["S-N"] (Some "S-R"))
+            outputs = [to "S-N" q, issuance "S-R" "SH-A" "CLS-A" 400.0 eventDate]
+        , convertInto "C-1" "S-A2" 400.0 ["S-R"] [] ]
+  updateOpsFails env "must hold exactly its quantity 200.0" (ops 5000.0)
+  _ <- updateOps env (ops 200.0)
+  total env >>= (=== 600.0)
+
 -- =============================================================================
 -- CORRECTIONS
 -- =============================================================================
@@ -285,3 +354,30 @@ test_shared_lot_outlives_its_writers_source = do
   updateOpsFails env2 "results in security S-N, which no event wrote"
     [ undo "T-1", gone "S-A1", edited (to "S-N" 400.0), edited (to "S-Z" 400.0)
     , UpdateEdit (OcfRecordDataStockTransfer (transferData "T-3" "S-N" 400.0 ["S-Z"] None)) ]
+
+-- An event that takes the place of a lot's writer in the same write is its writer, and nothing else.
+test_shared_lot_with_its_writer_replaced : Script ()
+test_shared_lot_with_its_writer_replaced = do
+  env <- standardBook
+  _ <- updateOps env [transferInto "T-1" "S-A1" 600.0 ["S-N"] [to "S-N" 600.0]]
+  _ <- updateOps env [undo "T-1", transferInto "T-2" "S-A1" 600.0 ["S-N"] []]
+  s <- lotOf env "S-N"
+  (s.written_by, s.also_from, s.references) === (Some (transferKey "T-2"), [], 0)
+  total env >>= (=== 1000.0)
+
+-- So once that event goes too, the transfers left must fill the lot.
+test_shared_lot_with_its_conversion_replaced : Script ()
+test_shared_lot_with_its_conversion_replaced = do
+  env <- standardBook
+  let convert id outputs = convertInto id "S-A2" 400.0 ["S-N"] outputs
+      accept = write (OcfRecordDataStockAcceptance StockAcceptanceOcfData with id = "ACC-1"; date = eventDate; security_id = "S-N"; comments = [])
+  _ <- updateOps env [convert "C-1" [to "S-N" 5000.0], accept]
+  _ <- updateOps env [UpdateDelete (conversionKey "C-1"), convert "C-2" []]
+  s <- lotOf env "S-N"
+  (s.written_by, s.also_from, s.references) === (Some (conversionKey "C-2"), [], 1)
+  _ <- updateOps env [transferInto "T-1" "S-A1" 600.0 ["S-N"] []]
+  updateOpsFails env "must hold exactly its quantity 600.0" [UpdateDelete (conversionKey "C-2")]
+  _ <- updateOps env [UpdateDelete (conversionKey "C-2"), edited (to "S-N" 600.0)]
+  s <- lotOf env "S-N"
+  (s.written_by, s.also_from, s.references) === (Some (transferKey "T-1"), [], 1)
+  total env >>= (=== 1000.0)

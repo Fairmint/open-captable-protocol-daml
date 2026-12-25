@@ -6,7 +6,7 @@ module Fairmint.OpenCapTable.StockEvents
   , checkStockEvents
   ) where
 
-import DA.Action (foldlA, unless, when)
+import DA.Action (filterA, foldlA, unless, when)
 import DA.Foldable (forA_)
 import DA.List (dedup)
 import DA.Optional (fromOptional, isNone, isSome, optionalToList)
@@ -114,6 +114,8 @@ data SharingTransfers = SharingTransfers
     transfers : Set.Set ObjectKey
     -- What they result in and their balances, by security ID, so that one they share counts once
     outputs : Map.Map Text (StockLot, StockIssuanceOcfData)
+    -- The balances among them
+    balances : Set.Set Text
     -- What the lots they ended held
     ended : Decimal
     -- What they moved of it
@@ -122,16 +124,19 @@ data SharingTransfers = SharingTransfers
 -- Checks that a transfer's results hold exactly what it moves. OCF lets several transfers result in
 -- one security and says nothing of how much each brought, so transfers that share results are added
 -- up together, with their balances: a transfer that names another's balance as its result brings
--- nothing to it. Another event that results in one of these brings what its writer says: the
--- results then hold at least what the transfers move. Returns the transfers checked so far.
+-- nothing to it, and neither does one that names a lot another kind of event filled (`isFilled`).
+-- Another event that results in one of these brings what its writer says: the results then hold at
+-- least what the transfers move. It brings nothing to a balance, which holds what its transfer left.
+-- Returns the transfers checked so far.
 checkTransfers : Book -> Set.Set ObjectKey -> ObjectKey -> Update (Set.Set ObjectKey)
 checkTransfers b done event
   | Set.member event done = pure done
   | otherwise = do
-      g <- gatherSharing b (SharingTransfers with transfers = Set.empty; outputs = Map.empty; ended = 0.0; moved = 0.0) [event]
+      g <- gatherSharing b (SharingTransfers with transfers = Set.empty; outputs = Map.empty; balances = Set.empty; ended = 0.0; moved = 0.0) [event]
       let lots = Map.values g.outputs
           excess = sum (map (\(_, iss) -> iss.quantity) lots) - g.ended
-          fromOthers = any (\(s, _) -> not (all isTransfer (optionalToList s.written_by <> s.also_from))) lots
+          fromOthers = any (\(s, _) -> not (Set.member s.security_id g.balances)
+            && not (all isTransfer (optionalToList s.written_by <> s.also_from))) lots
           sharing = Set.toList g.transfers
           names = T.intercalate ", " (map (.object_id) (take 5 sharing)) <> (if length sharing > 5 then ", ..." else "")
       unless (excess == 0.0 || fromOthers && excess > 0.0)
@@ -152,12 +157,27 @@ gatherSharing b g (key :: rest)
           -- A transfer of a whole lot may name a balance all the same.
           balance = if held > quantity then optionalToList (namedBalanceOf d) else []
           added = filter (\sec -> not (Map.member sec g.outputs)) (dedup (resultingSecurities d <> balance))
-      new <- mapA (\sec -> (,) <$> requireLot sec b <*> requireStockIssuance b key sec) added
+      lots <- mapA (`requireLot` b) added
+      open <- filterA (fmap not . isFilled b) lots
+      new <- mapA (\s -> (s, ) <$> requireStockIssuance b key s.security_id) open
       gatherSharing b (g with
         transfers = Set.insert key g.transfers
         outputs = foldl (\m (s, iss) -> Map.insert s.security_id (s, iss) m) g.outputs new
+        balances = foldr Set.insert g.balances balance
         ended = g.ended + held
         moved = g.moved + quantity) (concatMap (transfersInto . fst) new <> rest)
+
+-- Whether another event than a transfer wrote the lot and says itself exactly what it holds, so that
+-- no transfer can bring it anything: a cancellation's, repurchase's or conversion's balance, or a
+-- consolidation's result.
+isFilled : Book -> StockLot -> Update Bool
+isFilled b s = case s.written_by of
+  Some event
+    | event.object_type `elem` [OcfObjectTypeTxStockCancellation, OcfObjectTypeTxStockRepurchase, OcfObjectTypeTxStockConsolidation] -> pure True
+    | event.object_type == OcfObjectTypeTxStockConversion -> do
+        d <- requireRecord event b
+        pure (namedBalanceOf d == Some s.security_id)
+  _ -> pure False
 
 -- Whether an output of an event is its balance. The schema lets an event list its balance among its
 -- results too: while shares remain, that lot is the balance.
