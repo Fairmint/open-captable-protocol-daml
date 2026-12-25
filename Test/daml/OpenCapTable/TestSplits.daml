@@ -1,73 +1,41 @@
--- Splits: recorded on a frozen class epoch, applied lazily to each state at its next event, with the units rule, rounding, and voided settlement holds.
+-- Splits: recorded on their class, applied by each lot at its next event, with the units rule, rounding, voided settlement holds, and the lots a split behind their last event leaves stale.
 module OpenCapTable.TestSplits where
 
 import DA.Assert ((===))
 import qualified DA.Date as D
-import DA.Foldable (forA_)
 import Daml.Script
 
-import Fairmint.OpenCapTable.Apply hiding (applyOperation)
 import Fairmint.OpenCapTable.Update (UpdateOperation(..))
 import Fairmint.OpenCapTable.Holds hiding (placeHolds, cancelHolds, settle)
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.State
-import Fairmint.OpenCapTable.Splits (applyOneAt, scaleBalanceTranches)
-import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..), OcfRatio(..))
+import Fairmint.OpenCapTable.StockLot
+import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
 import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
 import Fairmint.OpenCapTable.OCF.StockAcceptance (StockAcceptanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockCancellation (StockCancellationOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockReissuance (StockReissuanceOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockRetraction (StockRetractionOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockTransfer (StockTransferOcfData(..))
-import Fairmint.OpenCapTable.Restate (RestateOperation(..))
 import OpenCapTable.EquityFixtures (startCondition, terms, termsRecord)
 import OpenCapTable.Harness
 
 splitDay : Date
 splitDay = D.date 2025 D.Jan 10
 
-freeze : Env -> Text -> Script ()
-freeze env cls = do
-  _ <- updateOps env [UpdateFreezeClass cls]
-  pure ()
-
-unfreeze : Env -> Text -> Script ()
-unfreeze env cls = do
-  _ <- updateOps env [UpdateUnfreezeClass cls]
-  pure ()
-
--- Records a split in one update: freeze, record, unfreeze.
 recordSplit : Env -> Text -> Text -> Decimal -> Decimal -> Date -> Script ()
 recordSplit env id cls n d dt = do
-  _ <- updateOps env
-    [ UpdateFreezeClass cls
-    , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split id cls n d dt)))
-    , UpdateUnfreezeClass cls
-    ]
+  _ <- writeRecords env [OcfRecordDataStockClassSplit (split id cls n d dt)]
   pure ()
+
+-- The splits a lot has taken.
+taken : StockLot -> [Text]
+taken s = map (.split_id) s.splits_applied
 
 acceptance : Text -> Text -> Date -> OcfRecordData
 acceptance id sec d = OcfRecordDataStockAcceptance StockAcceptanceOcfData with id; date = d; security_id = sec; comments = []
 
-test_splits_need_a_frozen_epoch : Script ()
-test_splits_need_a_frozen_epoch = do
-  env <- standardBook
-  applyRecordsFails env "must be frozen" [OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 2.0 1.0 splitDay)]
-  freeze env "CLS-A"
-  -- While frozen, no write that creates or changes a stock state in the class commits.
-  applyRecordsFails env "is frozen" [OcfRecordDataStockIssuance (issuance "S-NEW" "SH-A" "CLS-A" 1.0 splitDay)]
-  applyRecordsFails env "is frozen" [acceptance "ACC-1" "S-A1" splitDay]
-  updateOpsFails env "already frozen" [UpdateFreezeClass "CLS-A"]
-  _ <- applyRecords env [OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 2.0 1.0 splitDay)]
-  (_, e) <- epochOf env "CLS-A"
-  e.frozen === True
-  map (.split_id) e.splits === ["SPLIT-1"]
-  e.split_window === Some (SplitWindow with split_id = "SPLIT-1"; converted = False)
-  unfreeze env "CLS-A"
-  updateOpsFails env "is not frozen" [UpdateUnfreezeClass "CLS-A"]
-
 -- A split may take any date OCF allows: before the class's latest split, or on its date. The
--- epoch keeps its splits in date order, splits of one date in the order recorded, and a lot whose
+-- class keeps its splits in date order, splits of one date in the order recorded, and a lot whose
 -- last event is before them all takes them in that order.
 test_splits_any_date_in_date_order : Script ()
 test_splits_any_date_in_date_order = do
@@ -75,106 +43,51 @@ test_splits_any_date_in_date_order = do
   recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 splitDay
   recordSplit env "SPLIT-2" "CLS-A" 3.0 1.0 (D.addDays splitDay (-1))
   recordSplit env "SPLIT-3" "CLS-A" 5.0 1.0 splitDay
-  (_, e) <- epochOf env "CLS-A"
+  (_, e) <- splitsOf env "CLS-A"
   map (\sp -> (sp.split_id, sp.date)) e.splits === [("SPLIT-2", D.addDays splitDay (-1)), ("SPLIT-1", splitDay), ("SPLIT-3", splitDay)]
   moveLot env "S-A1" splitDay
-  s <- stateOf env "S-A1"
-  (s.quantity, s.split_epoch) === (18000.0, 3)
+  s <- lotOf env "S-A1"
+  (s.quantity, taken s) === (18000.0, ["SPLIT-2", "SPLIT-1", "SPLIT-3"])
 
 -- A lot that took a split is stale once a split dated on or before its last event is recorded
--- after it, before or on that split's date, and fails closed until it is restated.
+-- after it, before or on that split's date, and fails closed until it is corrected.
 test_splits_out_of_order_split_leaves_later_lots_stale : Script ()
 test_splits_out_of_order_split_leaves_later_lots_stale = do
   env <- standardBook
   recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 splitDay
   moveLot env "S-A1" (D.addDays splitDay 1)
   recordSplit env "SPLIT-0" "CLS-A" 3.0 1.0 (D.addDays splitDay (-5))
-  moveLotFails env "stale split epoch on security S-A1: 1, the class has 2 splits" "S-A1" (D.addDays splitDay 2)
+  moveLotFails env "security S-A1 is stale" "S-A1" (D.addDays splitDay 2)
   -- A lot untouched since before both takes them in date order.
   moveLot env "S-A2" (D.addDays splitDay 2)
-  (.quantity) <$> stateOf env "S-A2" >>= (=== 2400.0)
-  s <- stateOf env "S-A1"
-  _ <- restateOps env [RestateSetState ((restatementOf s) with quantity = s.quantity * 3.0)]
+  (.quantity) <$> lotOf env "S-A2" >>= (=== 2400.0)
+  s <- lotOf env "S-A1"
+  _ <- updateOps env [UpdateCorrectLot (correctionOf s)]
   moveLot env "S-A1" (D.addDays splitDay 2)
-  (.split_epoch) <$> stateOf env "S-A1" >>= (=== 2)
+  s <- lotOf env "S-A1"
+  (s.quantity, taken s) === (3600.0, ["SPLIT-0", "SPLIT-1"])
 
--- Recording a split opens its window on the class's frozen epoch, whatever its date; unfreezing
--- the class closes it. No second split is recorded while a window is open.
-test_splits_window_opens_and_closes : Script ()
-test_splits_window_opens_and_closes = do
-  env <- standardBook
-  let future = D.addDays splitDay 400
-  freeze env "CLS-A"
-  _ <- applyRecords env [OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 2.0 1.0 future)]
-  (_, e) <- epochOf env "CLS-A"
-  e.split_window === Some (SplitWindow with split_id = "SPLIT-1"; converted = False)
-  applyRecordsFails env "has split SPLIT-1's window open"
-    [OcfRecordDataStockClassSplit (split "SPLIT-2" "CLS-A" 3.0 1.0 splitDay)]
-  applyRecordsFails env "is frozen for a split" [acceptance "ACC-1" "S-A1" future]
-  onDate splitDay
-  lot <- settlementLot env "S-A1" 100.0
-  placeHoldsFails env "is frozen for a split" OcfHoldTypeRegisterSettlement "T-1" splitDay [lot]
-  unfreeze env "CLS-A"
-  (_, e') <- epochOf env "CLS-A"
-  (e'.frozen, e'.split_window) === (False, None)
-  recordSplit env "SPLIT-2" "CLS-A" 3.0 1.0 splitDay
-
--- A split whose window is open and has settled no units is withdrawn exactly: no state has applied
--- it. Its record and object ID go, and the class stays frozen.
-test_splits_withdraw : Script ()
-test_splits_withdraw = do
-  env <- standardBook
-  updateOpsFails env "has no split window to withdraw" [UpdateWithdrawSplit "CLS-A"]
-  freeze env "CLS-A"
-  updateOpsFails env "has no split window to withdraw" [UpdateWithdrawSplit "CLS-A"]
-  _ <- applyRecords env [OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 2.0 1.0 splitDay)]
-  _ <- updateOps env [UpdateWithdrawSplit "CLS-A"]
-  (_, e) <- epochOf env "CLS-A"
-  (e.frozen, e.splits, e.split_window) === (True, [], None)
-  hasRecord env "SPLIT-1" >>= (=== False)
-  -- The ID is free again, and a split withdrawn in the write that recorded it leaves nothing.
-  _ <- updateOps env
-    [ UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 3.0 1.0 splitDay)))
-    , UpdateWithdrawSplit "CLS-A"
-    , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 4.0 1.0 splitDay)))
-    , UpdateUnfreezeClass "CLS-A"
-    ]
-  moveLot env "S-A1" splitDay
-  (.quantity) <$> stateOf env "S-A1" >>= (=== 2400.0)
-
--- A balance's tranches in a split's units are the differences of f(B + q) − f(q), so they sum to
--- f(Q) − f(q) and absorb the floor remainder; at offset 0 (an issuance's) they are scaled
--- cumulatively after sorting.
-test_splits_scale_balance_and_issuance_tranches : Script ()
-test_splits_scale_balance_and_issuance_tranches = do
-  let third = OcfRatio with numerator = 1.0; denominator = 3.0
-      t a m = OcfVesting with amount = a; date = D.date 2025 m 1
-  scaleBalanceTranches third 1.0 [t 1.0 D.Mar, t 0.0 D.Apr, t 1.0 D.Feb, t 1.0 D.May]
-    === [t 0.3333333333 D.Feb, t 0.3333333334 D.Mar, t 0.3333333333 D.May]
-  scaleBalanceTranches third 0.0 [t 1.0 D.Mar, t 0.0 D.Apr, t 1.0 D.Feb, t 1.0 D.May]
-    === [t 0.3333333333 D.Feb, t 0.3333333333 D.Mar, t 0.3333333334 D.May]
-
--- A split touches no state; each state applies it at its next dated event on or after it. An event
--- that carries no quantity, whatever its date, leaves the state's units alone.
+-- A split touches no lot; each lot applies it at its next dated event on or after it. An event
+-- that carries no quantity, whatever its date, leaves the lot's units alone.
 test_splits_applied_lazily : Script ()
 test_splits_applied_lazily = do
   env <- standardBook
   recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 splitDay
-  s <- stateOf env "S-A1"
+  s <- lotOf env "S-A1"
   s.quantity === 600.0
-  s.split_epoch === 0
+  taken s === []
   -- An event dated before the split leaves it unapplied, and so does an acceptance dated after it.
   moveLot env "S-A1" (D.addDays splitDay (-1))
-  _ <- applyRecords env [acceptance "ACC-0" "S-A1" (D.addDays splitDay 1)]
-  s0 <- stateOf env "S-A1"
+  _ <- writeRecords env [acceptance "ACC-0" "S-A1" (D.addDays splitDay 1)]
+  s0 <- lotOf env "S-A1"
   s0.quantity === 600.0
-  s0.split_epoch === 0
+  taken s0 === []
   -- An event dated on the split's day applies it (the units rule: records dated D or later are post-split).
   moveLot env "S-A1" splitDay
-  s1 <- stateOf env "S-A1"
+  s1 <- lotOf env "S-A1"
   s1.quantity === 1200.0
-  s1.split_epoch === 1
-  s2 <- stateOf env "S-A2"
+  taken s1 === ["SPLIT-1"]
+  s2 <- lotOf env "S-A2"
   s2.quantity === 400.0
 
 -- An issuance dated on or after a split is already in post-split units.
@@ -182,54 +95,50 @@ test_splits_issuance_on_split_day_is_post_split : Script ()
 test_splits_issuance_on_split_day_is_post_split = do
   env <- standardBook
   recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 splitDay
-  _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-NEW" "SH-A" "CLS-A" 10.0 splitDay)]
-  s <- stateOf env "S-NEW"
-  s.split_epoch === 1
+  _ <- writeRecords env [OcfRecordDataStockIssuance (issuance "S-NEW" "SH-A" "CLS-A" 10.0 splitDay)]
+  s <- lotOf env "S-NEW"
+  taken s === ["SPLIT-1"]
   moveLot env "S-NEW" (D.addDays splitDay 5)
-  s' <- stateOf env "S-NEW"
+  s' <- lotOf env "S-NEW"
   s'.quantity === 10.0
 
 test_splits_floor_quantities_and_tranches : Script ()
 test_splits_floor_quantities_and_tranches = do
   env <- standardBook
   let tranches = [(OcfVesting with amount = 40.0; date = D.date 2024 D.Jun 1), (OcfVesting with amount = 60.0; date = D.date 2025 D.Jun 1)]
-  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "S-T" "SH-A" "CLS-A" 100.0 d2024) with vestings = tranches)]
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((issuance "S-T" "SH-A" "CLS-A" 100.0 d2024) with vestings = tranches)]
   recordSplit env "SPLIT-1" "CLS-A" 2.0 3.0 splitDay
   moveLot env "S-T" splitDay
-  s <- stateOf env "S-T"
+  s <- lotOf env "S-T"
   -- 100 × 2/3 floors to 66.6666666666; cumulative tranches 40 → 26.6666666666, 100 → 66.6666666666.
   s.quantity === 66.6666666666
-  s.vesting === StockVestingTranches
+  s.vesting === LotVestingTranches
     [ OcfVesting with amount = 26.6666666666; date = D.date 2024 D.Jun 1
     , OcfVesting with amount = 40.0; date = D.date 2025 D.Jun 1
     ]
 
 -- A schedule of only zero tranches vests nothing, and a split keeps it vesting nothing. One whose
--- tranches floor away vests nothing after it, at any offset; only a positive quantity may not vanish.
+-- tranches floor away vests nothing after it; only a positive quantity may not vanish.
 test_splits_keep_an_empty_schedule_empty : Script ()
 test_splits_keep_an_empty_schedule_empty = do
   env <- standardBook
-  _ <- applyRecords env
+  _ <- writeRecords env
     [ OcfRecordDataStockIssuance ((issuance "S-Z" "SH-A" "CLS-A" 100.0 d2024) with vestings = [OcfVesting with amount = 0.0; date = d2024])
     , OcfRecordDataStockIssuance ((issuance "S-SMALL" "SH-A" "CLS-A" 100.0 d2024) with vestings = [OcfVesting with amount = 0.0000000001; date = d2024])
     ]
   recordSplit env "SPLIT-1" "CLS-A" 1.0 10.0 splitDay
   moveLot env "S-Z" splitDay
-  s <- stateOf env "S-Z"
+  s <- lotOf env "S-Z"
   s.quantity === 10.0
-  s.vesting === StockVestingTranches []
-  small <- stateOf env "S-SMALL"
-  let sp = RecordedSplit with split_id = "SPLIT-1"; date = splitDay; recorded = 0; ratio = OcfRatio with numerator = 1.0; denominator = 10.0
-  forA_ [0.0, 1.0] \o ->
-    fmap (\x -> (x.quantity, x.vesting)) (applyOneAt o sp small) === Right (10.0, StockVestingTranches [])
+  s.vesting === LotVestingTranches []
   moveLot env "S-SMALL" splitDay
-  s <- stateOf env "S-SMALL"
-  (s.quantity, s.vesting) === (10.0, StockVestingTranches [])
+  s <- lotOf env "S-SMALL"
+  (s.quantity, s.vesting) === (10.0, LotVestingTranches [])
 
 test_splits_reverse_split_to_zero_fails_closed : Script ()
 test_splits_reverse_split_to_zero_fails_closed = do
   env <- standardBook
-  _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-TINY" "SH-A" "CLS-A" 0.0000000001 d2024)]
+  _ <- writeRecords env [OcfRecordDataStockIssuance (issuance "S-TINY" "SH-A" "CLS-A" 0.0000000001 d2024)]
   recordSplit env "SPLIT-1" "CLS-A" 1.0 10.0 splitDay
   moveLotFails env "floors security S-TINY to zero" "S-TINY" splitDay
 
@@ -247,69 +156,63 @@ test_splits_void_settlement_holds = do
   draw <- drawLot env "S-A1" 100.0 1.0 []
   buyer <- SettleBuyerExisting <$> stakeholderCidOf env "SH-B"
   -- The cost bases are now those of the post-split lot; the hold is void either way.
-  settleFails env "voided hold" "T-1" laterDay buyer [SettleDraw draw with balance_cost_basis = Some (usd 1100.0)]
+  settleFails env "is void" "T-1" laterDay buyer [SettleDraw draw with balance_cost_basis = Some (usd 1100.0)]
   -- The voided hold occupies the lot's settlement-hold slot until the TA cancels it.
   lot' <- settlementLot env "S-A1" 10.0
   placeHoldsFails env "already carries a settlement hold" OcfHoldTypeRegisterSettlement "T-2" laterDay [lot']
   _ <- cancelHolds env laterDay [CancelHold with security_id = "S-A1"; hold_id = h.hold_id; reason_text = "voided by SPLIT-1"]
-  s <- stateOf env "S-A1"
+  s <- lotOf env "S-A1"
   s.quantity === 1200.0
   lot'' <- settlementLot env "S-A1" 200.0
   _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-2" laterDay [lot'']
   pure ()
 
--- A split recorded on or before a lot's last event and a window closed without settling the lot,
--- which the SDK's completeness check should refuse, leaves the lot's split epoch stale, so every
--- dated event on it fails closed, its hold cancellations included. A restatement in the split's
--- units brings a held lot current; its settlement hold, placed before the split, is then void, and
--- the TA cancels it and lifts the stop as on any lot.
-test_splits_stale_held_lot_is_restated : Script ()
-test_splits_stale_held_lot_is_restated = do
+-- A split recorded on or before a lot's last event leaves the lot stale, so every event that reads its
+-- quantity fails closed, its hold cancellations included. A correction brings a held lot current; its
+-- settlement hold, placed before the split, is then void, and the TA cancels it and lifts the stops as
+-- on any lot.
+test_splits_stale_held_lot_is_corrected : Script ()
+test_splits_stale_held_lot_is_corrected = do
   env <- standardBook
   let holdDay = D.date 2025 D.Jan 5
       splitDay = D.date 2025 D.Jan 7
       nextDay = D.date 2025 D.Jan 8
       laterDay = D.date 2025 D.Jan 12
-      snapshot d = ApplyVestingSnapshot with security_id = "S-V"; as_of = d; vested = 600.0
-  _ <- applyRecords env
+      snapshot d = UpdateVestingSnapshot with security_id = "S-V"; as_of = d; vested = 600.0
+  _ <- writeRecords env
     [ termsRecord (terms "VT-S" [startCondition "start"])
     , OcfRecordDataStockIssuance ((issuance "S-V" "SH-A" "CLS-A" 600.0 d2024) with vesting_terms_id = Some "VT-S") ]
-  _ <- applyOps env [snapshot d2024]
+  _ <- updateOps env [snapshot d2024]
   onDate holdDay
   lot <- settlementLot env "S-V" 100.0
   [h] <- placeHolds env OcfHoldTypeRegisterSettlement "T-1" holdDay [lot]
   [stop] <- placeStops env "CASE-1" holdDay ["S-A2"]
-  -- A snapshot and a second stop dated after the split and written before it leave both lots stale
-  -- (the window that would settle them closes here unsettled; TestSplitUnits settles such lots).
+  -- A snapshot and a second stop dated after the split and written before it leave both lots stale.
   onDate nextDay
-  _ <- applyOps env [snapshot nextDay]
+  _ <- updateOps env [snapshot nextDay]
   [stop2] <- placeStops env "CASE-2" nextDay ["S-A2"]
   recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 splitDay
-  cancelHoldsFails env "stale split epoch on security S-V" nextDay
+  cancelHoldsFails env "security S-V is stale" nextDay
     [CancelHold with security_id = "S-V"; hold_id = h.hold_id; reason_text = "voided by SPLIT-1"]
   -- An acceptance carries no quantity and is still recorded, leaving the lot as stale as it was.
-  _ <- applyRecords env [acceptance "ACC-1" "S-V" nextDay]
-  s1 <- stateOf env "S-V"
-  s2 <- stateOf env "S-A2"
-  s1.split_epoch === 0
-  _ <- restateOps env
-    [ RestateSetState ((restatementOf s1) with
-        quantity = s1.quantity * 2.0
-        snapshot = fmap (\x -> x with vested = x.vested * 2.0) s1.snapshot)
-    , RestateSetState ((restatementOf s2) with quantity = s2.quantity * 2.0)
-    ]
-  s1' <- stateOf env "S-V"
-  (s1'.split_epoch, s1'.quantity, map (.hold_id) s1'.holds) === (1, s1.quantity * 2.0, [h.hold_id])
+  _ <- writeRecords env [acceptance "ACC-1" "S-V" nextDay]
+  s1 <- lotOf env "S-V"
+  s2 <- lotOf env "S-A2"
+  taken s1 === []
+  _ <- updateOps env
+    [ UpdateCorrectLot ((correctionOf s1) with snapshot = fmap (\x -> x with vested = x.vested * 2.0) s1.snapshot)
+    , UpdateCorrectLot (correctionOf s2) ]
+  s1' <- lotOf env "S-V"
+  (taken s1', s1'.quantity, map (.hold_id) s1'.holds) === (["SPLIT-1"], 1200.0, [h.hold_id])
   onDate laterDay
   draw <- drawLot env "S-V" 100.0 1.0 []
   buyer <- SettleBuyerExisting <$> stakeholderCidOf env "SH-B"
-  settleFails env "voided hold" "T-1" laterDay buyer [SettleDraw draw]
+  settleFails env "is void" "T-1" laterDay buyer [SettleDraw draw]
   _ <- cancelHolds env laterDay
     [ CancelHold with security_id = "S-V"; hold_id = h.hold_id; reason_text = "voided by SPLIT-1"
     , CancelHold with security_id = "S-A2"; hold_id = stop.hold_id; reason_text = "order lifted"
-    , CancelHold with security_id = "S-A2"; hold_id = stop2.hold_id; reason_text = "order lifted"
-    ]
-  (.holds) <$> stateOf env "S-A2" >>= (=== [])
+    , CancelHold with security_id = "S-A2"; hold_id = stop2.hold_id; reason_text = "order lifted" ]
+  (.holds) <$> lotOf env "S-A2" >>= (=== [])
   lot' <- settlementLot env "S-V" 200.0
   _ <- placeHolds env OcfHoldTypeRegisterSettlement "T-2" laterDay [lot']
   pure ()
@@ -328,10 +231,10 @@ test_splits_reissuance_names_its_split = do
         split_transaction_id = Some "SPLIT-1"
       out q = (issuance "S-A2-R" "SH-A" "CLS-A" q splitDay) with id = "ISS-S-A2-R"
   -- The split applies first, so the post-split lot holds 800.
-  _ <- applyOps env [ApplyStockReissuance with reissuance = r; resulting = [out 800.0]]
-  s <- stateOf env "S-A2-R"
+  _ <- updateOps env [UpdateCreate with record = OcfRecordDataStockReissuance r; outputs = [out 800.0]]
+  s <- lotOf env "S-A2-R"
   s.quantity === 800.0
-  s.split_epoch === 1
+  taken s === ["SPLIT-1"]
 
 test_splits_reissuance_split_must_exist_in_class : Script ()
 test_splits_reissuance_split_must_exist_in_class = do
@@ -344,8 +247,8 @@ test_splits_reissuance_split_must_exist_in_class = do
         resulting_security_ids = ["S-A2-R"]
         reason_text = None
         split_transaction_id = Some "SPLIT-NONE"
-  applyOpsFails env "split not found: SPLIT-NONE"
-    [ApplyStockReissuance with reissuance = r; resulting = [(issuance "S-A2-R" "SH-A" "CLS-A" 400.0 splitDay) with id = "ISS-S-A2-R"]]
+  updateOpsFails env "TX_STOCK_CLASS_SPLIT record SPLIT-NONE is not in this write"
+    [UpdateCreate with record = OcfRecordDataStockReissuance r; outputs = [(issuance "S-A2-R" "SH-A" "CLS-A" 400.0 splitDay) with id = "ISS-S-A2-R"]]
 
 -- OCF sets no count on a class's splits, and the register caps none: a class of 65 splits takes the
 -- last one too, and a lot that never moved applies all of them at its next event.
@@ -353,123 +256,101 @@ test_splits_not_capped : Script ()
 test_splits_not_capped = do
   env <- standardBook
   let n = 65
-  freeze env "CLS-A"
-  -- Each split opens a window, which the class's unfreeze closes.
-  _ <- updateOps env (concatMap (\i ->
-    [ UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split ("SPLIT-" <> show i) "CLS-A" (if i == 1 || i == n then 2.0 else 1.0) 1.0 (D.addDays splitDay i))))
-    , UpdateUnfreezeClass "CLS-A"
-    , UpdateFreezeClass "CLS-A" ]) [1 .. n])
-  unfreeze env "CLS-A"
-  (_, e) <- epochOf env "CLS-A"
+  _ <- writeRecords env (map (\i ->
+    OcfRecordDataStockClassSplit (split ("SPLIT-" <> show i) "CLS-A" (if i == 1 || i == n then 2.0 else 1.0) 1.0 (D.addDays splitDay i))) [1 .. n])
+  (_, e) <- splitsOf env "CLS-A"
   length e.splits === n
   moveLot env "S-A1" (D.addDays splitDay (n + 1))
-  s <- stateOf env "S-A1"
-  (s.split_epoch, s.quantity) === (n, 2400.0)
+  s <- lotOf env "S-A1"
+  (length s.splits_applied, s.quantity) === (n, 2400.0)
 
--- In one update, a split is recorded before any stock state change: a state applies the split at
--- its next dated event, so one written ahead of the split record would miss it. Recorded first, the
--- split reaches an event later in the same update.
-test_splits_come_first_in_an_update : Script ()
-test_splits_come_first_in_an_update = do
+-- The operations of one update run in order: a split recorded first reaches an event later in the
+-- update. A lot moved past the split's date before the split is recorded is left stale: the
+-- update refuses it, since it has the class's splits at hand.
+test_splits_in_order_in_an_update : Script ()
+test_splits_in_order_in_an_update = do
   env <- standardBook
-  let sp = OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 2.0 1.0 splitDay)
+  let sp = write (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS-A" 2.0 1.0 splitDay))
       later = D.addDays splitDay 1
-      cancellation = StockCancellationOcfData with
-        id = "CAN-1"; date = later; security_id = "S-A1"; quantity = 1200.0; reason_text = "x"
-        balance_security_id = None; comments = []
-  updateOpsFails env "freeze stock class CLS-A before any stock state change in this update"
-    [ UpdateCreate (ApplyRecord (acceptance "ACC-1" "S-A1" later))
-    , UpdateFreezeClass "CLS-A"
-    , UpdateCreate (ApplyRecord sp)
-    , UpdateUnfreezeClass "CLS-A"
-    ]
-  _ <- updateOps env
-    [ UpdateFreezeClass "CLS-A"
-    , UpdateCreate (ApplyRecord sp)
-    , UpdateUnfreezeClass "CLS-A"
-    , UpdateCreate (ApplyStockCancellation with cancellation; balance = None)
-    ]
-  hasState env "S-A1" >>= (=== False)
-  -- A lot created and wholly retracted earlier in the update counts as a change too.
-  let ret = StockRetractionOcfData with id = "RET-N"; date = later; reason_text = "x"; security_id = "S-N"; comments = []
-  updateOpsFails env "freeze stock class CLS-A before any stock state change in this update"
-    [ UpdateCreate (ApplyRecord (OcfRecordDataStockIssuance (issuance "S-N" "SH-A" "CLS-A" 100.0 splitDay)))
-    , UpdateCreate (ApplyRecord (OcfRecordDataStockRetraction ret))
-    , UpdateFreezeClass "CLS-A"
-    , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-2" "CLS-A" 2.0 1.0 later)))
-    , UpdateUnfreezeClass "CLS-A"
-    ]
+      partial q rest = UpdateCreate with
+        record = OcfRecordDataStockCancellation StockCancellationOcfData with
+          id = "CAN-1"; date = later; security_id = "S-A1"; quantity = q; reason_text = "x"
+          balance_security_id = Some "S-A1-R"; comments = []
+        outputs = [issuance "S-A1-R" "SH-A" "CLS-A" rest later]
+  updateOpsFails env "must hold the remaining 1100.0" [partial 100.0 500.0, sp]
+  updateOpsFails env "must hold the remaining 1100.0" [sp, partial 100.0 500.0]
+  _ <- updateOps env [sp, partial 100.0 1100.0]
+  s <- lotOf env "S-A1-R"
+  (s.quantity, taken s) === (1100.0, ["SPLIT-1"])
 
 -- Cancels all of a lot.
-cancelAll : Text -> Text -> Decimal -> Date -> ApplyOperation
-cancelAll id sec q d = ApplyStockCancellation with
-  cancellation = StockCancellationOcfData with
+cancelAll : Text -> Text -> Decimal -> Date -> UpdateOperation
+cancelAll id sec q d = UpdateCreate with
+  record = OcfRecordDataStockCancellation StockCancellationOcfData with
     id; date = d; quantity = q; reason_text = "x"; security_id = sec; balance_security_id = None; comments = []
-  balance = None
+  outputs = []
 
--- A terminal event may be backdated past the state's last event only within its split epoch: its
+-- A terminal event may be backdated past the lot's last event only with no split between them: its
 -- quantity is in the units of its own date.
 test_splits_bound_backdated_terminal_events : Script ()
 test_splits_bound_backdated_terminal_events = do
   env <- standardBook
   recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 splitDay
-  s <- stateOf env "S-A2"
-  _ <- restateOps env [RestateSetState ((restatementOf s) with last_event_date = D.addDays splitDay 10; quantity = 800.0)]
+  dateLot env "S-A2" (D.addDays splitDay 10)
+  (.quantity) <$> lotOf env "S-A2" >>= (=== 800.0)
   let can d = cancelAll "CAN-S-A2" "S-A2" 800.0 d
-  applyOpsFails env "precedes a split of stock class CLS-A that security S-A2 has taken" [can (D.addDays splitDay (-1))]
-  -- After the split, before the lot's last event: the same split epoch.
-  _ <- applyOps env [can (D.addDays splitDay 1)]
-  hasState env "S-A2" >>= (=== False)
+  updateOpsFails env "with a split of the class between them (SPLIT-1)" [can (D.addDays splitDay (-1))]
+  _ <- updateOps env [can (D.addDays splitDay 1)]
+  isOpen env "S-A2" >>= (=== False)
 
 -- A retraction carries no quantity, so it may be dated before a split the lot has already taken.
 test_splits_retraction_dated_before_a_recorded_split : Script ()
 test_splits_retraction_dated_before_a_recorded_split = do
   env <- standardBook
   recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 splitDay
-  s <- stateOf env "S-A2"
-  _ <- restateOps env [RestateSetState ((restatementOf s) with last_event_date = D.addDays splitDay 10; quantity = 800.0)]
-  _ <- applyRecords env [OcfRecordDataStockRetraction StockRetractionOcfData with
+  dateLot env "S-A2" (D.addDays splitDay 10)
+  _ <- writeRecords env [OcfRecordDataStockRetraction StockRetractionOcfData with
     id = "RET-S-A2"; date = D.addDays splitDay (-1); reason_text = ""; security_id = "S-A2"; comments = []]
-  hasState env "S-A2" >>= (=== False)
+  isOpen env "S-A2" >>= (=== False)
 
 -- Nor does it matter that a backdated split left the lot stale.
 test_splits_retraction_of_a_stale_lot : Script ()
 test_splits_retraction_of_a_stale_lot = do
   env <- standardBook
   let issued = D.date 2025 D.Jan 10
-  _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-L" "SH-A" "CLS-A" 100.0 issued)]
+  _ <- writeRecords env [OcfRecordDataStockIssuance (issuance "S-L" "SH-A" "CLS-A" 100.0 issued)]
   recordSplit env "SPLIT-BACK" "CLS-A" 2.0 1.0 (D.date 2025 D.Jan 5)
-  _ <- applyRecords env [OcfRecordDataStockRetraction StockRetractionOcfData with
+  _ <- writeRecords env [OcfRecordDataStockRetraction StockRetractionOcfData with
     id = "RET-S-L"; date = issued; reason_text = ""; security_id = "S-L"; comments = []]
-  hasState env "S-L" >>= (=== False)
+  isOpen env "S-L" >>= (=== False)
 
 -- =============================================================================
--- SPLITS DATED ON OR BEFORE A LOT'S LAST EVENT (Bugbot 4631023287)
+-- SPLITS DATED ON OR BEFORE A LOT'S LAST EVENT
 -- =============================================================================
 
--- Bugbot's first sequence: a split on D, an event on a lot on D, then a second split on D. OCF
+-- A split on D, an event on a lot on D, then a second split on D. OCF
 -- allows it. The lot that counted the first cannot tell whether its event came before the second,
--- so it fails closed until it is restated; a lot untouched since before D takes both.
+-- so it fails closed until it is corrected; a lot untouched since before D takes both.
 test_splits_second_split_on_one_date_leaves_a_lot_stale : Script ()
 test_splits_second_split_on_one_date_leaves_a_lot_stale = do
   env <- standardBook
   recordSplit env "SPLIT-1" "CLS-A" 2.0 1.0 splitDay
   moveLot env "S-A1" splitDay
-  s1 <- stateOf env "S-A1"
-  (s1.quantity, s1.split_epoch) === (1200.0, 1)
+  s1 <- lotOf env "S-A1"
+  (s1.quantity, taken s1) === (1200.0, ["SPLIT-1"])
   recordSplit env "SPLIT-2" "CLS-A" 3.0 1.0 splitDay
   moveLot env "S-A2" splitDay
-  moveLotFails env "stale split epoch on security S-A1: 1, the class has 2 splits dated on or before 2025-01-10"
+  moveLotFails env "security S-A1 is stale: its quantities reflect splits SPLIT-1 and its class now has SPLIT-1, SPLIT-2 dated on or before 2025-01-10"
     "S-A1" (D.addDays splitDay 1)
-  (.quantity) <$> stateOf env "S-A2" >>= (=== 2400.0)
-  _ <- restateOps env [RestateSetState ((restatementOf s1) with quantity = 3600.0)]
+  (.quantity) <$> lotOf env "S-A2" >>= (=== 2400.0)
+  _ <- updateOps env [UpdateCorrectLot (correctionOf s1)]
   moveLot env "S-A1" (D.addDays splitDay 1)
-  (\s -> (s.quantity, s.split_epoch)) <$> stateOf env "S-A1" >>= (=== (3600.0, 2))
+  (.quantity) <$> lotOf env "S-A1" >>= (=== 3600.0)
 
--- Bugbot's second sequence: a lot whose last event is on D, then a split dated D. Whether the lot's
+-- A lot whose last event is on D, then a split dated D. Whether the lot's
 -- quantity was written before or after the split is ambiguous, so by design its next event fails
--- closed, a transfer and a hold placement included, until a restatement states it in the split's
--- units; then it moves again.
+-- closed, a transfer and a hold placement included, until a correction brings it through the
+-- split; then it moves again.
 test_splits_split_on_a_lots_last_event_date_fails_closed : Script ()
 test_splits_split_on_a_lots_last_event_date_fails_closed = do
   env <- standardBook
@@ -480,39 +361,36 @@ test_splits_split_on_a_lots_last_event_date_fails_closed = do
         id = "TR-1"; date = later; security_id = "S-A1"; quantity = 1200.0
         resulting_security_ids = ["S-A1-T"]; balance_security_id = None
         comments = []; consideration_text = None
-      xfer = ApplyStockTransfer with
-        transfer = t; resulting = [(issuance "S-A1-T" "SH-B" "CLS-A" 1200.0 later) with id = "ISS-S-A1-T"]; balance = None
-  applyOpsFails env "stale split epoch on security S-A1: 0, the class has 1 splits dated on or before 2025-01-10" [xfer]
+      xfer = UpdateCreate with
+        record = OcfRecordDataStockTransfer t
+        outputs = [(issuance "S-A1-T" "SH-B" "CLS-A" 1200.0 later) with id = "ISS-S-A1-T"]
+  updateOpsFails env "security S-A1 is stale" [xfer]
   onDate later
   lot <- settlementLot env "S-A1" 100.0
-  placeHoldsFails env "stale split epoch on security S-A1" OcfHoldTypeRegisterSettlement "T-1" later [lot]
-  s1 <- stateOf env "S-A1"
-  _ <- restateOps env [RestateSetState ((restatementOf s1) with quantity = 1200.0)]
-  _ <- applyOps env [xfer]
-  hasState env "S-A1" >>= (=== False)
-  t' <- stateOf env "S-A1-T"
-  (t'.quantity, t'.split_epoch) === (1200.0, 1)
+  placeHoldsFails env "security S-A1 is stale" OcfHoldTypeRegisterSettlement "T-1" later [lot]
+  s1 <- lotOf env "S-A1"
+  _ <- updateOps env [UpdateCorrectLot (correctionOf s1)]
+  _ <- updateOps env [xfer]
+  isOpen env "S-A1" >>= (=== False)
+  t' <- lotOf env "S-A1-T"
+  (t'.quantity, taken t') === (1200.0, ["SPLIT-1"])
 
--- A split recorded after a lot's issuance but dated before it: the writer most likely entered the
--- issuance in post-split units, and the register cannot tell. Applying the split would double-scale
--- the lot (100 to 200), so its next event fails closed until a restatement states its quantity.
+-- A split recorded after a lot's issuance but dated before it: OCF reads the issuance's quantity in the
+-- units of its own date, so the split does not scale it. The lot still fails closed until the TA
+-- confirms it with a correction, which leaves its quantity.
 test_splits_backdated_split_before_issuance_fails_closed : Script ()
 test_splits_backdated_split_before_issuance_fails_closed = do
   env <- standardBook
   let issued = D.date 2025 D.Jan 10
-  _ <- applyRecords env [OcfRecordDataStockIssuance (issuance "S-L" "SH-A" "CLS-A" 100.0 issued)]
+      can d = cancelAll "CAN-S-L" "S-L" 100.0 d
+  _ <- writeRecords env [OcfRecordDataStockIssuance (issuance "S-L" "SH-A" "CLS-A" 100.0 issued)]
   recordSplit env "SPLIT-BACK" "CLS-A" 2.0 1.0 (D.date 2025 D.Jan 5)
-  moveLotFails env "stale split epoch on security S-L: 0, the class has 1 splits dated on or before 2025-01-10"
-    "S-L" (D.addDays issued 1)
-  -- A terminal event does not get round it: from the split on the lot's epoch is stale, and before
-  -- it the split lies between the event and the lot's last event.
-  let can d = cancelAll "CAN-S-L" "S-L" 100.0 d
-  applyOpsFails env "stale split epoch on security S-L" [can issued]
-  applyOpsFails env "precedes a split of stock class CLS-A" [can (D.date 2025 D.Jan 4)]
-  s <- stateOf env "S-L"
-  (s.quantity, s.split_epoch) === (100.0, 0)
-  -- The writer restates the lot in post-split units (here, as entered), and it moves again.
-  _ <- restateOps env [RestateSetState (restatementOf s)]
+  moveLotFails env "security S-L is stale" "S-L" (D.addDays issued 1)
+  -- A terminal event does not get round it, on the lot's date or before the split.
+  updateOpsFails env "security S-L is stale" [can issued]
+  updateOpsFails env "with a split of the class between them (SPLIT-BACK)" [can (D.date 2025 D.Jan 4)]
+  s <- lotOf env "S-L"
+  _ <- updateOps env [UpdateCorrectLot (correctionOf s)]
   moveLot env "S-L" (D.addDays issued 1)
-  s' <- stateOf env "S-L"
-  (s'.quantity, s'.split_epoch) === (100.0, 1)
+  s' <- lotOf env "S-L"
+  (s'.quantity, taken s') === (100.0, ["SPLIT-BACK"])

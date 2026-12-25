@@ -5,10 +5,7 @@ import DA.Assert ((===))
 import qualified DA.Date as D
 import Daml.Script
 
-import Fairmint.OpenCapTable.Apply hiding (applyOperation)
-import Fairmint.OpenCapTable.Ids (DerivedRole(..))
 import Fairmint.OpenCapTable.OcfRecords
-import Fairmint.OpenCapTable.Restate (RestateOperation(..))
 import Fairmint.OpenCapTable.Update (UpdateOperation(..))
 import Fairmint.OpenCapTable.OCF.StockCancellation (StockCancellationOcfData(..))
 import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
@@ -23,7 +20,7 @@ issued = D.date 2022 D.Jan 1
 reissuanceBook : Text -> Decimal -> Script Env
 reissuanceBook sec q = do
   env <- standardBook
-  _ <- applyRecords env
+  _ <- writeRecords env
     [OcfRecordDataStockIssuance ((issuance sec "SH-A" "CLS-A" q issued) with id = "TX_STOCK_ISS_1"; custom_id = "CS-1"; share_price = usd 0.0001)]
   pure env
 
@@ -35,8 +32,8 @@ mkReissuance id sec d resulting = StockReissuanceOcfData with
 out : Text -> Text -> Date -> Decimal -> StockIssuanceOcfData
 out id sec d q = (issuance sec "SH-A" "CLS-A" q d) with id
 
-reissue : StockReissuanceOcfData -> [StockIssuanceOcfData] -> ApplyOperation
-reissue r rs = ApplyStockReissuance with reissuance = r; resulting = rs
+reissue : StockReissuanceOcfData -> [StockIssuanceOcfData] -> UpdateOperation
+reissue r rs = UpdateCreate with record = OcfRecordDataStockReissuance r; outputs = rs
 
 test_stock_reissuance_certificate_replacement : Script ()
 test_stock_reissuance_certificate_replacement = do
@@ -44,13 +41,13 @@ test_stock_reissuance_certificate_replacement = do
   let d = D.date 2025 D.Mar 15
       r = (mkReissuance "TX_STOCK_REISSUANCE_1" "SSEC-001" d ["SSEC-001-REISSUED"]) with reason_text = Some "Lost certificate replacement"
       o = out "STOCK-ISS-REISSUANCE-1" "SSEC-001-REISSUED" d 50000.0
-  _ <- applyOps env [reissue r [o]]
+  _ <- updateOps env [reissue r [o]]
   expectRecord env (OcfRecordDataStockReissuance r)
   expectRecord env (OcfRecordDataStockIssuance o)
-  hasState env "SSEC-001" >>= (=== False)
-  s <- stateOf env "SSEC-001-REISSUED"
+  isOpen env "SSEC-001" >>= (=== False)
+  s <- lotOf env "SSEC-001-REISSUED"
   s.quantity === 50000.0
-  s.origin_transaction_id === "STOCK-ISS-REISSUANCE-1"
+  s.issuance_id === "STOCK-ISS-REISSUANCE-1"
 
 -- A reissuance that names a split is in post-split units: the split applies to the source first.
 test_stock_reissuance_after_split : Script ()
@@ -63,11 +60,11 @@ test_stock_reissuance_after_split = do
         reason_text = Some "Stock split adjustment"
         split_transaction_id = Some "TX_STOCK_CLASS_SPLIT_1"
       o = out "STOCK-ISS-REISSUANCE-2" "SSEC-002-SPLIT" d 50000.0
-  _ <- applyOps env [reissue r [o]]
+  _ <- updateOps env [reissue r [o]]
   expectRecord env (OcfRecordDataStockReissuance r)
-  s <- stateOf env "SSEC-002-SPLIT"
+  s <- lotOf env "SSEC-002-SPLIT"
   s.quantity === 50000.0
-  s.split_epoch === 1
+  map (.split_id) s.splits_applied === ["TX_STOCK_CLASS_SPLIT_1"]
 
 -- Legend removal and a certificate split per holder request.
 test_stock_reissuance_multiple_resulting : Script ()
@@ -78,11 +75,11 @@ test_stock_reissuance_multiple_resulting = do
         reason_text = Some "Legend removal and certificate split per holder request"
       oa = out "STOCK-ISS-REISSUANCE-3A" "SSEC-003-FREE-A" d 50000.0
       ob = out "STOCK-ISS-REISSUANCE-3B" "SSEC-003-FREE-B" d 50000.0
-  applyOpsFails env "the resulting issuances must be the event's resulting securities, in order" [reissue r [ob, oa]]
-  _ <- applyOps env [reissue r [oa, ob]]
+  -- The issuances may be given in any order.
+  _ <- updateOps env [reissue r [ob, oa]]
   expectRecord env (OcfRecordDataStockReissuance r)
-  (.quantity) <$> stateOf env "SSEC-003-FREE-A" >>= (=== 50000.0)
-  (.quantity) <$> stateOf env "SSEC-003-FREE-B" >>= (=== 50000.0)
+  (.quantity) <$> lotOf env "SSEC-003-FREE-A" >>= (=== 50000.0)
+  (.quantity) <$> lotOf env "SSEC-003-FREE-B" >>= (=== 50000.0)
 
 -- A reissuance may yield another instrument's security, whose issuance is a record of its own.
 test_stock_reissuance_into_a_warrant : Script ()
@@ -91,27 +88,23 @@ test_stock_reissuance_into_a_warrant = do
   let d = D.date 2025 D.Sep 1
       r = mkReissuance "TX_STOCK_REISSUANCE_4" "SSEC-004" d ["W-1", "SSEC-004-R"]
       o = out "STOCK-ISS-REISSUANCE-4" "SSEC-004-R" d 60.0
-  applyOpsFails env "Stock reissuance resulting security security not found: W-1" [reissue r [o]]
-  _ <- applyOps env [ApplyRecord (OcfRecordDataWarrantIssuance (warrantIssuance "W-1" "SH-A")), reissue r [o]]
+  updateOpsFails env "Stock reissuance resulting security not found: W-1" [reissue r [o]]
+  _ <- updateOps env [write (OcfRecordDataWarrantIssuance (warrantIssuance "W-1" "SH-A")), reissue r [o]]
   expectRecord env (OcfRecordDataStockReissuance r)
-  (.quantity) <$> stateOf env "SSEC-004-R" >>= (=== 60.0)
+  (.quantity) <$> lotOf env "SSEC-004-R" >>= (=== 60.0)
 
 -- OCF sets no uniqueItems on a reissuance's results either: a repeated one is one lot.
 test_stock_reissuance_repeats_a_result : Script ()
 test_stock_reissuance_repeats_a_result = do
   env <- reissuanceBook "SSEC-005" 100.0
   let d = D.date 2025 D.Sep 1
-      idOf role i = derived env "SSEC-005" 0 role i
-      sec = idOf DerivedRoleResultingSecurity 3
-      r = mkReissuance "TX_STOCK_REISSUANCE_5" "SSEC-005" d ["SSEC-005-A", "W-1", "SSEC-005-A", sec, sec, "W-1"]
+      r = mkReissuance "TX_STOCK_REISSUANCE_5" "SSEC-005" d ["SSEC-005-A", "W-1", "SSEC-005-A", "SSEC-005-B", "SSEC-005-B", "W-1"]
       oa = out "ISS-005-A" "SSEC-005-A" d 60.0
-      ob = out (idOf DerivedRoleResultingIssuance 3) sec d 40.0
+      ob = out "ISS-005-B" "SSEC-005-B" d 40.0
   expectTrue "repeated resulting securities" (validateStockReissuanceOcfData r)
-  applyOpsFails env "the resulting issuances must be the event's resulting securities, in order"
-    [reissue (r with resulting_security_ids = [sec, "SSEC-005-A", "SSEC-005-A", sec]) [oa, ob]]
-  _ <- applyOps env [ApplyRecord (OcfRecordDataWarrantIssuance (warrantIssuance "W-1" "SH-A")), reissue r [oa, ob]]
+  _ <- updateOps env [write (OcfRecordDataWarrantIssuance (warrantIssuance "W-1" "SH-A")), reissue r [oa, ob]]
   expectRecord env (OcfRecordDataStockReissuance r)
-  mapA (fmap (.quantity) . stateOf env) ["SSEC-005-A", sec] >>= (=== [60.0, 40.0])
+  mapA (fmap (.quantity) . lotOf env) ["SSEC-005-A", "SSEC-005-B"] >>= (=== [60.0, 40.0])
 
 test_stock_reissuance_retires_source : Script ()
 test_stock_reissuance_retires_source = do
@@ -121,90 +114,68 @@ test_stock_reissuance_retires_source = do
       cxl = StockCancellationOcfData with
         id = "TX_STOCK_CANCEL_AFTER_REISSUANCE"; date = d; security_id = "SSEC-REISSUANCE-BALANCE"; quantity = 1.0
         balance_security_id = None; reason_text = "Cannot reduce a reissued source"; comments = []
-  applyOpsFails env "no active state for security SSEC-REISSUANCE-BALANCE in this write"
+  updateOpsFails env "security SSEC-REISSUANCE-BALANCE was ended by TX_STOCK_REISSUANCE"
     [ reissue r [out "ISS-RESULT" "SSEC-REISSUED-RESULT" d 100.0]
-    , ApplyStockCancellation with cancellation = cxl; balance = None
+    , UpdateCreate with record = OcfRecordDataStockCancellation cxl; outputs = []
     ]
-  hasState env "SSEC-REISSUANCE-BALANCE" >>= (=== True)
+  isOpen env "SSEC-REISSUANCE-BALANCE" >>= (=== True)
 
--- Into another class the arithmetic is the writer's, even for a reissuance that names a split: OCF
--- ties its split to no class.
+-- Into another class the arithmetic is the writer's, even for a reissuance that names a split of
+-- its lot's class.
 test_stock_reissuance_into_another_class : Script ()
 test_stock_reissuance_into_another_class = do
   env <- reissuanceBook "SSEC-X" 100.0
-  _ <- applyRecords env [OcfRecordDataStockClass (stockClass "CLS-B")]
+  _ <- writeRecords env [OcfRecordDataStockClass (stockClass "CLS-B")]
   recordSplit env "SPLIT-A" "CLS-A" 2.0 1.0 (D.date 2025 D.Jun 1)
   let d = D.date 2025 D.Jul 1
       r = mkReissuance "REISS-X" "SSEC-X" d ["SSEC-X-B"]
       o = (out "ISS-X-B" "SSEC-X-B" d 80.0) with stock_class_id = "CLS-B"
-  _ <- applyOps env [reissue (r with split_transaction_id = Some "SPLIT-A") [o]]
-  s <- stateOf env "SSEC-X-B"
+  _ <- updateOps env [reissue (r with split_transaction_id = Some "SPLIT-A") [o]]
+  s <- lotOf env "SSEC-X-B"
   s.stock_class_id === "CLS-B"
   s.quantity === 80.0
 
 test_stock_reissuance_split_reference : Script ()
 test_stock_reissuance_split_reference = do
   env <- reissuanceBook "SSEC-S" 100.0
-  _ <- applyRecords env [OcfRecordDataStockClass (stockClass "CLS-B")]
+  _ <- writeRecords env [OcfRecordDataStockClass (stockClass "CLS-B")]
   recordSplit env "SPLIT-B" "CLS-B" 2.0 1.0 (D.date 2025 D.Jun 1)
   recordSplit env "SPLIT-A-LATE" "CLS-A" 2.0 1.0 (D.date 2025 D.Aug 1)
   let d = D.date 2025 D.Jul 1
       r = mkReissuance "REISS-S" "SSEC-S" d ["SSEC-S-R"]
       o = out "ISS-S-R" "SSEC-S-R" d 100.0
-  -- The split must exist as a split record; OCF ties it to no class or date, so a split of another
-  -- class or dated later is accepted.
-  applyOpsFails env "Stock reissuance REISS-S split not found: SPLIT-NONE"
+  -- OCF: the split is the one the reissuance is "a result of". So it is on record, of the lot's class
+  -- and not dated after the reissuance.
+  updateOpsFails env "TX_STOCK_CLASS_SPLIT record SPLIT-NONE is not in this write"
     [reissue (r with split_transaction_id = Some "SPLIT-NONE") [o]]
-  applyOpsFails env "Stock reissuance REISS-S split not found: SH-B"
+  updateOpsFails env "TX_STOCK_CLASS_SPLIT record SH-B is not in this write"
     [reissue (r with split_transaction_id = Some "SH-B") [o]]
-  hasState env "SSEC-S" >>= (=== True)
-  _ <- applyOps env [reissue (r with split_transaction_id = Some "SPLIT-B") [o]]
-  expectRecord env (OcfRecordDataStockReissuance (r with split_transaction_id = Some "SPLIT-B"))
-
--- A split whose window is open and has settled nothing can still be withdrawn, which deletes its
--- record, so no reissuance may name it until it can no longer be: until its class unfreezes or the
--- window settles units. Written or edited to name it, the reissuance is refused; the reference is
--- checked against the split's class epoch, which the write must give.
-test_stock_reissuance_split_still_withdrawable : Script ()
-test_stock_reissuance_split_still_withdrawable = do
-  env <- reissuanceBook "SSEC-W" 100.0
-  _ <- applyRecords env [OcfRecordDataStockClass (stockClass "CLS-B")]
-  freezeClass env "CLS-B"
-  _ <- applyRecords env [OcfRecordDataStockClassSplit (split "SPLIT-W" "CLS-B" 2.0 1.0 (D.date 2025 D.Jun 1))]
-  let d = D.date 2025 D.Jul 1
-      r = mkReissuance "REISS-W" "SSEC-W" d ["SSEC-W-R"]
-      named = r with split_transaction_id = Some "SPLIT-W"
-      o = out "ISS-W-R" "SSEC-W-R" d 100.0
-      stillWithdrawable = "Stock reissuance REISS-W split SPLIT-W: its window on stock class CLS-B is open with nothing settled"
-  applyOpsFails env stillWithdrawable [reissue named [o]]
-  _ <- applyOps env [reissue r [o]]
-  restateOpsFails env stillWithdrawable [RestateEdit (OcfRecordDataStockReissuance named)]
-  -- Withdrawn, the split would have left a reissuance naming a record that no longer exists.
-  _ <- updateOps env [UpdateWithdrawSplit "CLS-B"]
-  _ <- applyRecords env [OcfRecordDataStockClassSplit (split "SPLIT-W" "CLS-B" 2.0 1.0 (D.date 2025 D.Jun 1))]
-  unfreezeClass env "CLS-B"
-  inputs <- allInputs env
-  (epochB, _) <- epochOf env "CLS-B"
-  updateWithFails env (inputs with epochs = filter (/= epochB) inputs.epochs)
-    "Stock reissuance REISS-W split SPLIT-W: give the epoch of stock class CLS-B"
-    [UpdateCorrect (RestateEdit (OcfRecordDataStockReissuance named))]
-  _ <- restateOps env [RestateEdit (OcfRecordDataStockReissuance named)]
-  expectRecord env (OcfRecordDataStockReissuance named)
+  updateOpsFails env "names split SPLIT-B, which is not of its lot's class CLS-A"
+    [reissue (r with split_transaction_id = Some "SPLIT-B") [o]]
+  updateOpsFails env "names split SPLIT-A-LATE, which is dated after it"
+    [reissue (r with split_transaction_id = Some "SPLIT-A-LATE") [o]]
+  _ <- updateOps env [reissue r [o]]
+  -- An edit is held to the same.
+  updateOpsFails env "which is dated after it"
+    [UpdateEdit (OcfRecordDataStockReissuance (r with split_transaction_id = Some "SPLIT-A-LATE"))]
+  recordSplit env "SPLIT-A" "CLS-A" 2.0 1.0 (D.date 2025 D.Jun 15)
+  _ <- updateOps env [UpdateEdit (OcfRecordDataStockReissuance (r with split_transaction_id = Some "SPLIT-A"))]
+  expectRecord env (OcfRecordDataStockReissuance (r with split_transaction_id = Some "SPLIT-A"))
 
 -- A reissuance's quantities are the writer's: one that rounds fractional shares away after a
 -- split (cash in lieu), or results in nothing on this register, is accepted.
 test_stock_reissuance_quantities_are_the_writers : Script ()
 test_stock_reissuance_quantities_are_the_writers = do
   env <- reissuanceBook "SSEC-Q" 100.0
-  _ <- applyRecords env [OcfRecordDataStockIssuance ((issuance "SSEC-Q2" "SH-A" "CLS-A" 10.0 (D.date 2024 D.Jan 1)) with id = "ISS-SSEC-Q2")]
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((issuance "SSEC-Q2" "SH-A" "CLS-A" 10.0 (D.date 2024 D.Jan 1)) with id = "ISS-SSEC-Q2")]
   let d = D.date 2025 D.Sep 1
       r = mkReissuance "REISS-Q" "SSEC-Q" d ["SSEC-Q-R"]
-  _ <- applyOps env [reissue r [out "ISS-Q-R" "SSEC-Q-R" d 99.0]]
-  (.quantity) <$> stateOf env "SSEC-Q-R" >>= (=== 99.0)
+  _ <- updateOps env [reissue r [out "ISS-Q-R" "SSEC-Q-R" d 99.0]]
+  (.quantity) <$> lotOf env "SSEC-Q-R" >>= (=== 99.0)
   let none = mkReissuance "REISS-NONE" "SSEC-Q2" d []
   expectTrue "no resulting securities" (validateStockReissuanceOcfData none)
-  _ <- applyOps env [reissue none []]
-  hasState env "SSEC-Q2" >>= (=== False)
+  _ <- updateOps env [reissue none []]
+  isOpen env "SSEC-Q2" >>= (=== False)
 
 test_stock_reissuance_validator : Script ()
 test_stock_reissuance_validator = do
@@ -213,11 +184,11 @@ test_stock_reissuance_validator = do
       r = mkReissuance "REISS-V" "SSEC-V" d ["SSEC-V-R"]
       o = out "ISS-V-R" "SSEC-V-R" d 100.0
   -- The record's ensure runs before the split reference is checked.
-  applyOpsFails env "precondition" [reissue (r with split_transaction_id = Some "") [o]]
-  applyOpsFails env "precondition" [reissue (r with resulting_security_ids = [""]) [o with security_id = ""]]
+  updateOpsFails env "precondition" [reissue (r with split_transaction_id = Some "") [o]]
+  updateOpsFails env "precondition" [reissue (r with resulting_security_ids = [""]) [o with security_id = ""]]
   -- With no resulting securities nothing conserves the quantity.
-  applyOpsFails env "an empty ID cannot be claimed" [reissue (r with id = "") [o]]
-  hasState env "SSEC-V" >>= (=== True)
+  updateOpsFails env "an empty ID cannot be claimed" [reissue (r with id = "") [o]]
+  isOpen env "SSEC-V" >>= (=== True)
   let ok = validateStockReissuanceOcfData
   expectTrue "the fixture" (ok r)
   expectTrue "a reason and a split" (ok r with reason_text = Some "Split"; split_transaction_id = Some "SPLIT-1")

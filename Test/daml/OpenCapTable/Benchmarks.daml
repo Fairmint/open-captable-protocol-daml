@@ -5,14 +5,12 @@ import DA.Action (foldlA, unless)
 import DA.Date (addDays, toDateUTC)
 import DA.Foldable (forA_)
 import DA.List (dedup)
-import DA.Optional (fromOptional)
 import DA.Map (Map)
 import qualified DA.Map as Map
 import qualified DA.Text as T
 import DA.Time (convertRelTimeToMicroseconds, subTime)
 import Daml.Script
 
-import Fairmint.OpenCapTable.Apply hiding (applyOperation)
 import Fairmint.OpenCapTable.Book (BookInputs(..))
 import Fairmint.OpenCapTable.CapTable
 import Fairmint.OpenCapTable.Update (UpdateOperation(..))
@@ -21,7 +19,8 @@ import Fairmint.OpenCapTable.Ids (IdNamespace(..), claimHash, hashBits, objectCl
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.OcpFactory (OcpFactory(..))
 import Fairmint.OpenCapTable.References (stockIssuanceKey)
-import Fairmint.OpenCapTable.State
+import Fairmint.OpenCapTable.OcfIdShard (OcfIdShard(..))
+import Fairmint.OpenCapTable.StockLot
 import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
 import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
 import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
@@ -72,21 +71,14 @@ bench_settle cfg = do
       tranches = map (\i -> OcfVesting with amount = (if i == cfg.tranches_per_lot then lastTranche else perTranche); date = addDays issued i) [1 .. cfg.tranches_per_lot]
       lot i = (issuance ("S-" <> show i) "SH-S" "CLS" 1000.0 issued) with
         vestings = if cfg.tranches_per_lot > 0 then tranches else []
-  _ <- applyRecords env [OcfRecordDataStakeholder (stakeholderData "SH-S"), OcfRecordDataStakeholder (stakeholderData "SH-B"), OcfRecordDataStockClass (stockClass "CLS")]
-  (_, s1) <- timed "issue" (forA_ (chunks 50 [1 .. cfg.lots]) \is -> applyRecords env (map (OcfRecordDataStockIssuance . lot) is))
+  _ <- writeRecords env [OcfRecordDataStakeholder (stakeholderData "SH-S"), OcfRecordDataStakeholder (stakeholderData "SH-B"), OcfRecordDataStockClass (stockClass "CLS")]
+  (_, s1) <- timed "issue" (forA_ (chunks 50 [1 .. cfg.lots]) \is -> writeRecords env (map (OcfRecordDataStockIssuance . lot) is))
   holdLots <- mapA (\i -> settlementLot env ("S-" <> show i) 500.0) [1 .. cfg.lots]
-  -- A writer passes exactly what the write reads: the lots' states and their class's epoch, and
-  -- for first settlement holds the shards covering the lots' hold history and settlement history
-  -- marks and their class's mark. The settlement is built from the placement's result and the
-  -- same epoch, which no placement or draw replaces.
-  states <- mapA (\i -> stateCidOf env ("S-" <> show i)) [1 .. cfg.lots]
-  (epoch, _) <- epochOf env "CLS"
-  shards <- shardsOf env
-  let markShards = dedup [ cid | (cid, sh) <- shards, i <- [1 .. cfg.lots]
-                               , ns <- [IdNamespaceHoldHistory, IdNamespaceSettlementHistory]
-                               , sh.prefix `T.isPrefixOf` claimBits ns ("S-" <> show i) ]
-        <> [ cid | (cid, sh) <- shards, sh.prefix `T.isPrefixOf` claimBits IdNamespaceClassSettlementHistory "CLS" ]
-      inputs = BookInputs with states; epochs = [epoch]; shards = markShards; records = []
+  -- A writer passes exactly what the write reads: the lots and their class's splits. The settlement is
+  -- built from the placement's result and the same class splits, which no placement or draw replaces.
+  lots <- mapA (\i -> lotCidOf env ("S-" <> show i)) [1 .. cfg.lots]
+  (classSplits, _) <- splitsOf env "CLS"
+  let inputs = BookInputs with lots; non_stock = []; class_splits = [classSplits]; shards = []; records = []
   (placed, s2) <- timed "place holds" (submit env.transfer_agent do
     exerciseCmd env.cap_table CapTable_PlaceHolds with
       inputs; hold_type = OcfHoldTypeRegisterSettlement; reference = "BENCH-1"; date = today
@@ -94,8 +86,9 @@ bench_settle cfg = do
   draws <- mapA (\i -> drawLot env ("S-" <> show i) 500.0 2.0 []) [1 .. cfg.lots]
   buyer <- SettleBuyerExisting <$> stakeholderCidOf env "SH-B"
   let inputs' = BookInputs with
-        states = map (.state) placed.lots
-        epochs = [epoch]
+        lots = map (.lot) placed.lots
+        non_stock = []
+        class_splits = [classSplits]
         shards = []
         records = []
   (_, s3) <- timed "settle" (submit env.transfer_agent do
@@ -121,61 +114,55 @@ data BookBench = BookBench
 
 type ShardMap = Map Text (ContractId OcfIdShard)
 
--- | Fills one class with `issuances` states in batches of 250 and then records a split. Every write
--- passes exactly what it reads: the shards covering its IDs, the class's epoch and the referenced
--- records. Times the ledger submissions, an active-contract read of the stock states, the split
--- (frozen, recorded and unfrozen in one update) and one event that applies the split to its state:
--- a stop, as an undated event (an acceptance) reads no units and applies none.
+-- | Fills one class with `issuances` lots in batches of 250 and then records a split. Every write
+-- passes exactly what it reads: the shards covering its IDs, the class's splits and the referenced
+-- records. Times the ledger submissions, an active-contract read of the lots, the split and one event
+-- that applies the split to its lot: a stop, as an acceptance reads no units and applies none.
 bench_book : BookBench -> Script [BenchStep]
 bench_book cfg = do
   env <- benchEnv cfg.run
   today <- toDateUTC <$> getTime
-  _ <- applyRecords env [OcfRecordDataStakeholder (stakeholderData "SH-S"), OcfRecordDataStockClass (stockClass "CLS")]
+  _ <- writeRecords env [OcfRecordDataStakeholder (stakeholderData "SH-S"), OcfRecordDataStockClass (stockClass "CLS")]
   holder <- recordCidOf env "SH-S"
   cls <- recordCidOf env "CLS"
-  (epoch, _) <- epochOf env "CLS"
+  (classSplits, _) <- splitsOf env "CLS"
   shards0 <- Map.fromList . map (\(cid, s) -> (s.prefix, cid)) <$> shardsOf env
   -- Pre-split 32 initial shards per write: 32 × (2^bits − 1) operations, at most 480 for 4 bits.
   (shards1, presplits) <- foldlA (\(m, acc) ps -> do
-      let ops = concatMap (\p -> concatMap (\k -> map (\sfx -> ApplyPreSplitShard with prefix = p <> sfx) (bitStrings k)) [0 .. cfg.presplit_bits - 1]) ps
-          inputs = BookInputs with states = []; epochs = []; shards = map (at m) ps; records = []
+      let ops = concatMap (\p -> concatMap (\k -> map (\sfx -> UpdateSplitShard with prefix = p <> sfx) (bitStrings k)) [0 .. cfg.presplit_bits - 1]) ps
+          inputs = BookInputs with lots = []; non_stock = []; class_splits = []; shards = map (at m) ps; records = []
       (r, step) <- timed ("presplit " <> show (length ops)) (submit env.transfer_agent do
-        exerciseCmd env.cap_table CapTable_Update with batch_id = None; inputs; operations = map UpdateCreate ops)
+        exerciseCmd env.cap_table CapTable_Update with batch_id = None; inputs; operations = ops)
       pure (mergeShards m ps r.shards, step :: acc))
     (shards0, []) (if cfg.presplit_bits > 0 then chunks 32 (Map.keys shards0) else [])
   let batch b = map (\i -> issuance ("S-" <> show b <> "-" <> show i) "SH-S" "CLS" 10.0 (addDays today (-2))) [1 .. 250]
-  (shards2, epoch', firstState, batches) <- foldlA (\(m, ep, first, acc) b -> do
+  (shards2, firstLot, batches) <- foldlA (\(m, first, acc) b -> do
       let issued = batch b
           prefixes = dedup (concatMap (\iss -> [cover m (claimBits IdNamespaceObject (objectClaimId (stockIssuanceKey iss.id))), cover m (claimBits IdNamespaceSecurity iss.security_id)]) issued)
-          inputs = BookInputs with states = []; epochs = [ep]; shards = map (at m) prefixes; records = [holder, cls]
+          inputs = BookInputs with lots = []; non_stock = []; class_splits = [classSplits]; shards = map (at m) prefixes; records = [holder, cls]
       (r, step) <- timed ("batch " <> show b) (submit env.transfer_agent do
-        exerciseCmd env.cap_table CapTable_Update with batch_id = None; inputs; operations = map (UpdateCreate . ApplyRecord . OcfRecordDataStockIssuance) issued)
-      pure (mergeShards m prefixes r.shards, fromOptional ep (Map.lookup "CLS" r.epochs), optional first Some (Map.lookup "S-1-1" r.states), step :: acc))
-    (shards1, epoch, None, []) [1 .. cfg.issuances / 250]
-  (states, readStep) <- timed "read stock states" (query @StockSecurity env.transfer_agent)
-  let read = readStep with step = "read " <> show (length states) <> " stock states"
-  let splitPrefixes = dedup [cover shards2 (claimBits IdNamespaceObject (objectClaimId (ObjectKey OcfObjectTypeTxStockClassSplit "SPLIT-1"))), cover shards2 (claimBits IdNamespaceClassSettlementHistory "CLS")]
-      splitInputs = BookInputs with states = []; epochs = [epoch']; shards = map (at shards2) splitPrefixes; records = [cls]
+        exerciseCmd env.cap_table CapTable_Update with batch_id = None; inputs; operations = map (write . OcfRecordDataStockIssuance) issued)
+      pure (mergeShards m prefixes r.shards, optional first Some (Map.lookup "S-1-1" r.lots), step :: acc))
+    (shards1, None, []) [1 .. cfg.issuances / 250]
+  (lots, readStep) <- timed "read stock lots" (query @StockLot env.transfer_agent)
+  let read = readStep with step = "read " <> show (length lots) <> " stock lots"
+  let splitPrefixes = dedup [cover shards2 (claimBits IdNamespaceObject (objectClaimId (ObjectKey OcfObjectTypeTxStockClassSplit "SPLIT-1")))]
+      splitInputs = BookInputs with lots = []; non_stock = []; class_splits = [classSplits]; shards = map (at shards2) splitPrefixes; records = [cls]
   (sr, s1) <- timed "split" (submit env.transfer_agent do
     exerciseCmd env.cap_table CapTable_Update with
       batch_id = None
       inputs = splitInputs
-      operations =
-        [ UpdateFreezeClass "CLS"
-        , UpdateCreate (ApplyRecord (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS" 2.0 1.0 today)))
-        , UpdateUnfreezeClass "CLS"
-        ])
-  let shards3 = mergeShards shards2 splitPrefixes sr.shards
-  Some thawed <- pure (Map.lookup "CLS" sr.epochs)
-  -- The first event after the split applies it to its state.
-  Some st <- pure firstState
+      operations = [write (OcfRecordDataStockClassSplit (split "SPLIT-1" "CLS" 2.0 1.0 today))])
+  Some splitOnce <- pure (Map.lookup "CLS" sr.class_splits)
+  -- The first event after the split applies it to its lot.
+  Some lot <- pure firstLot
   origin <- issuanceCidOf env "ISS-S-1-1"
-  let stopInputs = BookInputs with states = [st]; epochs = [thawed]; shards = [at shards3 (cover shards3 (claimBits IdNamespaceHoldHistory "S-1-1"))]; records = []
+  let stopInputs = BookInputs with lots = [lot]; non_stock = []; class_splits = [splitOnce]; shards = []; records = []
   (stopped, s2) <- timed "event applying the split" (submit env.transfer_agent do
     exerciseCmd env.cap_table CapTable_PlaceHolds with
       inputs = stopInputs; hold_type = OcfHoldTypeStopTransfer; reference = "BENCH-STOP"; date = today
-      reason_text = "benchmark"; lots = [PlaceHoldLot with security_id = "S-1-1"; quantity = None; origin_issuance = origin])
-  [after] <- pure (map (.state) stopped.lots)
+      reason_text = "benchmark"; lots = [PlaceHoldLot with security_id = "S-1-1"; quantity = None; issuance_cid = origin])
+  [after] <- pure (map (.lot) stopped.lots)
   Some s <- queryContractId env.transfer_agent after
   unless (s.quantity == 20.0) (fail ("the split was not applied: " <> show s.quantity))
   pure (reverse presplits <> reverse batches <> [read, s1, s2])

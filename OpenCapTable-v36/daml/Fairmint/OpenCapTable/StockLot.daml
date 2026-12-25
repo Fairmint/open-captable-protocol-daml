@@ -1,0 +1,237 @@
+-- StockLot: the register's one state contract per stock issuance, from its issuance to the end of the book, ended lots included.
+module Fairmint.OpenCapTable.StockLot where
+
+import DA.List (unique)
+import DA.Optional (isNone, isSome, optionalToList)
+import Fairmint.OpenCapTableApi.RegisterContract (RegisterContract, RegisterContractView(..))
+import Fairmint.OpenCapTable.StockClassSplits (RecordedSplit)
+import Fairmint.OpenCapTable.Types.Core (Context(..), validateContext)
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
+import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..))
+import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
+
+-- | A hold open on a lot. A settlement hold puts some of its vested shares on hold for one trade; a
+-- stop holds the whole lot for a case or order.
+data OpenHold = OpenHold
+  with
+    -- The TX_STOCK_HOLD that placed it
+    hold_id : Text
+    hold_type : OcfHoldType
+    -- The settlement ID, or the stop's case or order reference
+    reference : Text
+    -- The TX_STOCK_HOLD's date
+    date : Date
+    -- Some (> 0) iff REGISTER_SETTLEMENT
+    quantity : Optional Decimal
+    -- A void settlement hold can only be canceled, never drawn: a split the lot applies
+    -- after it was placed voids it, and so does a correction that leaves the lot fewer vested shares
+    -- than it holds
+    void : Bool
+  deriving (Eq, Show)
+
+-- | How a buyer's lot was delivered. `CapTable_Settle` sets it; the lot's next change clears it.
+data Delivery = Delivery
+  with
+    -- The settlement ID
+    reference : Text
+    -- The stakeholder that delivered the shares
+    seller_stakeholder_id : Text
+    -- The TX_STOCK_TRANSFER that delivered them
+    transfer_id : Text
+  deriving (Eq, Show)
+
+-- | How a lot vests.
+data LotVesting
+  = LotVestingNone                    -- fully vested
+  | LotVestingTranches [OcfVesting]   -- explicit OCF tranches, sorted by date; [] vests nothing
+  | LotVestingOnTerms Text            -- vesting_terms_id; the vested quantity is the snapshot's
+  deriving (Eq, Show)
+
+-- | The TA's record of how much of a lot on vesting terms has vested: at most its quantity, in the
+-- lot's current units.
+data VestedSnapshot = VestedSnapshot
+  with
+    as_of : Date
+    vested : Decimal
+  deriving (Eq, Show)
+
+-- | How a lot ended.
+data LotEnd = LotEnd
+  with
+    -- The stock event that consumed it
+    ended_by : ObjectKey
+    -- The security IDs of every lot that event wrote. The event's record may name others: OCF lets
+    -- one name a security it does not write.
+    wrote : [Text]
+    -- Whether an acceleration was recorded on the lot since. It changes no tranche here, so the write
+    -- that reopens the lot states what vests
+    accelerated_since : Bool
+  deriving (Eq, Show)
+
+-- | The register's state of one stock security. An event that ends the lot leaves this contract with
+-- `ended` set, and otherwise as it was before the event, so deleting the event reopens exactly the
+-- lot it ended. Only the deletion of its issuance archives it for good. What it says of its
+-- issuance (quantity, stakeholder, class) follows that record through every correction. It names a
+-- stakeholder, never a holder party.
+template StockLot
+  with
+    context : Context
+    security_id : Text
+    -- The TX_STOCK_ISSUANCE that created it
+    issuance_id : Text
+    -- The stock event that wrote its issuance; None for a primary issuance
+    written_by : Optional ObjectKey
+    stakeholder_id : Text
+    stock_class_id : Text
+    -- >= 0, in the units of `splits_applied`
+    quantity : Decimal
+    vesting : LotVesting
+    -- On vesting terms only. An acceleration of such a lot is a record alone: its shares count as
+    -- vested from the TA's next snapshot
+    snapshot : Optional VestedSnapshot
+    -- The date its quantities are stated at: the latest of its issuance and the events that moved it.
+    -- Acceptances and vesting starts and events carry no quantity and never move it
+    last_event_date : Date
+    -- The splits its quantities reflect: its class's splits dated on or before `last_event_date`, in
+    -- the class's order. When the class's list no longer says the same, because a split was recorded,
+    -- corrected or deleted behind that date, the lot is stale: every event that reads its quantity
+    -- fails until `UpdateCorrectLot` brings it up to date
+    splits_applied : [RecordedSplit]
+    -- With distinct references, at most one a settlement hold. Not capped: a cap would refuse a
+    -- court-ordered stop on a lot that already carries many
+    holds : [OpenHold]
+    -- The date of the latest hold placement or cancellation on it; None before the first
+    hold_events_through : Optional Date
+    -- Whether a settlement hold was ever placed on it
+    settlement_history : Bool
+    delivery : Optional Delivery
+    -- Changes so far. Holds and draws derive their IDs from it (`deriveId`), so it only grows
+    seq : Int
+    -- How many records name it without ending or writing it: acceptances, vesting records, and events
+    -- that resulted in it. While any does, its issuance is not deleted. A change of it alone is no
+    -- change of the lot and keeps `seq`
+    references : Int
+    -- Which of those are events that resulted in it, latest first: OCF lets several events result in
+    -- one security, and the one in `written_by` wrote it
+    also_from : [ObjectKey]
+    -- None while the lot is outstanding
+    ended : Optional LotEnd
+  where
+    signatory context.issuer, context.system_operator, context.transfer_agent
+
+    ensure validateContext context && validateStockLot this
+
+    interface instance RegisterContract for StockLot where
+      view = RegisterContractView with
+        cap_table_id = context.cap_table_id
+        -- The kinds are the ones `OpenCapTableApi` documents, whose package never changes
+        kind = "STOCK_SECURITY"
+        key = security_id
+
+validateStockLot : StockLot -> Bool
+validateStockLot s =
+  s.security_id /= "" &&
+  s.issuance_id /= "" &&
+  s.stakeholder_id /= "" &&
+  s.stock_class_id /= "" &&
+  s.quantity >= 0.0 &&
+  s.seq >= 0 &&
+  s.references >= length s.also_from &&
+  (not s.settlement_history || isSome s.hold_events_through) &&
+  (isNone s.ended || null s.holds) &&
+  validateHolds s &&
+  validateLotVesting s.quantity s.vesting &&
+  validateSnapshot s &&
+  optional True validateDelivery s.delivery
+
+validateHolds : StockLot -> Bool
+validateHolds s =
+  unique (map (.hold_id) s.holds) &&
+  unique (map (.reference) s.holds) &&
+  all validHold s.holds &&
+  length settlement <= 1 &&
+  not (isStopped s && not (null settlement)) &&
+  all (\h -> h.void || holdFits s h) settlement
+  where
+    settlement = settlementHolds s
+    validHold h =
+      h.hold_id /= "" &&
+      h.reference /= "" &&
+      h.date <= s.last_event_date &&
+      case (h.hold_type, h.quantity) of
+        (OcfHoldTypeRegisterSettlement, Some q) -> q > 0.0
+        (OcfHoldTypeStopTransfer, None) -> not h.void
+        _ -> False
+
+validateLotVesting : Decimal -> LotVesting -> Bool
+validateLotVesting quantity v = case v of
+  LotVestingNone -> True
+  -- An empty list is an explicit schedule whose tranches were all zero: nothing vests by tranche.
+  -- The count is not capped: OCF sets no maxItems, and an acceleration adds a tranche, so a lot at
+  -- any cap would refuse a valid event.
+  LotVestingTranches ts ->
+    all (\t -> t.amount > 0.0) ts &&
+    trancheTotal ts <= quantity &&
+    and (zipWith (\t next -> t.date <= next.date) ts (drop 1 ts))
+  LotVestingOnTerms termsId -> termsId /= ""
+
+validateSnapshot : StockLot -> Bool
+validateSnapshot s = case s.snapshot of
+  None -> True
+  Some snap ->
+    isOnTerms s.vesting &&
+    snap.vested >= 0.0 &&
+    snap.vested <= s.quantity &&
+    snap.as_of <= s.last_event_date
+
+validateDelivery : Delivery -> Bool
+validateDelivery d = d.reference /= "" && d.seller_stakeholder_id /= "" && d.transfer_id /= ""
+
+trancheTotal : [OcfVesting] -> Decimal
+trancheTotal = sum . map (.amount)
+
+isOnTerms : LotVesting -> Bool
+isOnTerms (LotVestingOnTerms _) = True
+isOnTerms _ = False
+
+-- | Vested shares at a date: all of them with no vesting, the tranches dated on or before it, or the
+-- snapshot's vested quantity on vesting terms (none without a snapshot).
+vestedAt : StockLot -> Date -> Decimal
+vestedAt s d = case s.vesting of
+  LotVestingNone -> s.quantity
+  LotVestingTranches ts -> trancheTotal (filter (\t -> t.date <= d) ts)
+  LotVestingOnTerms _ -> optional 0.0 (.vested) s.snapshot
+
+-- | Whether explicit tranches, if any, cover the whole quantity. A lot whose tranches cover less
+-- takes no settlement hold or draw (its uncovered shares count as unvested).
+fullyCovered : StockLot -> Bool
+fullyCovered s = case s.vesting of
+  LotVestingTranches ts -> trancheTotal ts == s.quantity
+  _ -> True
+
+settlementHolds : StockLot -> [OpenHold]
+settlementHolds s = filter (\h -> h.hold_type == OcfHoldTypeRegisterSettlement) s.holds
+
+-- | A lot is stopped while it carries an open STOP_TRANSFER hold.
+isStopped : StockLot -> Bool
+isStopped s = any (\h -> h.hold_type == OcfHoldTypeStopTransfer) s.holds
+
+-- | Whether the lot's vested shares cover a hold.
+holdFits : StockLot -> OpenHold -> Bool
+holdFits s h = optional True (\q -> fullyCovered s && q <= vestedAt s s.last_event_date) h.quantity
+
+findHold : Text -> StockLot -> Optional OpenHold
+findHold holdId s = case filter (\h -> h.hold_id == holdId) s.holds of
+  [h] -> Some h
+  _ -> None
+
+-- | The stock transfers that resulted in a lot: the one that wrote it and those that share it.
+transfersInto : StockLot -> [ObjectKey]
+transfersInto s = filter isTransfer (optionalToList s.written_by <> s.also_from)
+
+isTransfer : ObjectKey -> Bool
+isTransfer key = key.object_type == OcfObjectTypeTxStockTransfer
+
+-- | The lot after a change: one more in its `seq`, and no delivery record.
+successor : StockLot -> StockLot
+successor s = s with seq = s.seq + 1; delivery = None

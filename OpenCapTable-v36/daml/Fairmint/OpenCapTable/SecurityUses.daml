@@ -1,0 +1,123 @@
+-- What records do to the securities they name, applied to those securities' contracts after a write's last operation.
+module Fairmint.OpenCapTable.SecurityUses (applyUses) where
+
+import DA.Action (foldlA, unless, when)
+import DA.Foldable (forA_)
+import DA.List (dedup, delete)
+import qualified DA.Map as Map
+import DA.Map (Map)
+import DA.Optional (fromOptional, optionalToList)
+import qualified DA.Set as Set
+import Fairmint.OpenCapTable.Book
+import Fairmint.OpenCapTable.NonStockSecurity
+import Fairmint.OpenCapTable.References
+import Fairmint.OpenCapTable.StockLot
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..), describeObject)
+
+-- | Applies the uses the write's records gave up and took on: all of the first, then all of the
+-- second. So the order of the operations does not matter, and an issuance deleted and written again
+-- under its security ID keeps the records on it. A security whose issuance is gone, or is now
+-- another instrument's, must have none left in between.
+applyUses : Book -> Update Book
+applyUses b = do
+  givenUp <- foldlA (giveUp b) Map.empty b.uses_removed
+  forA_ (Map.toList b.loaded_standings) \(sec, was) ->
+    unless (instrumentOf sec b == Some was.instrument) (requireUnused sec (fromOptional was (Map.lookup sec givenUp)))
+  standings <- foldlA (takeOn b) givenUp b.uses_added
+  forA_ b.uses_added \(record, use) -> requireOutstanding record use standings
+  b' <- foldlA (putStanding standings) b (dedup (Map.keys b.loaded_standings <> Map.keys standings))
+  forA_ (dedup (Set.toList b'.unchecked_balances <> concatMap (holderEvents b') (Map.toList b.loaded_standings))) (checkBalanceHolder b')
+  pure b'
+
+-- The events on a security whose stakeholder the write changed, by an edit of its issuance or with
+-- another issuance in its place: the one that wrote it and the one that ended it.
+holderEvents : Book -> (Text, Standing) -> [ObjectKey]
+holderEvents b (sec, was) = case lookupNonStock sec b of
+  Some x | x.stakeholder_id /= was.stakeholder_id -> optionalToList x.written_by <> optionalToList (fmap (.ended_by) x.ended)
+  _ -> []
+
+-- The standing of a security so far in the pass: a new one has none of its fields set.
+standingOf : Book -> Map Text Standing -> Text -> Optional Standing
+standingOf b standings sec = case Map.lookup sec standings of
+  Some s -> Some s
+  None -> case Map.lookup sec b.loaded_standings of
+    Some s -> Some s
+    None -> standingNow sec b
+
+giveUp : Book -> Map Text Standing -> (ObjectKey, SecurityUse) -> Update (Map Text Standing)
+giveUp b standings (record, use) = do
+  let sec = use.security_id
+  s <- case standingOf b standings sec of
+    Some s -> pure s
+    None -> abort ("correcting " <> describeObject record <> " needs the contract of security " <> sec <> " in this write")
+  case use.kind of
+    UseEnds _ -> do
+      unless (fmap (.ended_by) s.ended == Some record) (abort ("security " <> sec <> " was not ended by " <> describeObject record))
+      pure (Map.insert sec (s with ended = None) standings)
+    UseCreates -> do
+      unless (s.written_by == Some record) (abort ("security " <> sec <> " did not come from " <> describeObject record))
+      pure (Map.insert sec (s with written_by = None) standings)
+    UseResults | record `elem` s.also_from ->
+      pure (Map.insert sec (s with references = s.references - 1; also_from = delete record s.also_from) standings)
+    _ -> pure (Map.insert sec (s with references = s.references - 1) standings)
+
+requireUnused : Text -> Standing -> Update ()
+requireUnused sec s = do
+  forA_ s.ended \e -> abort ("security " <> sec <> " was ended by " <> describeObject e.ended_by <> "; delete that record first")
+  forA_ s.written_by \w -> abort ("security " <> sec <> " came from " <> describeObject w <> "; delete that record first")
+  when (s.references /= 0)
+    (abort ("security " <> sec <> " is named by other records (" <> show s.references <> "); delete or correct them first"))
+
+takeOn : Book -> Map Text Standing -> (ObjectKey, SecurityUse) -> Update (Map Text Standing)
+takeOn b standings (record, use) = do
+  let sec = use.security_id
+  s <- case (standingOf b standings sec, standingNow sec b) of
+    (_, None) -> abort (use.label <> " security not found: " <> sec)
+    (Some s, Some now) | s.instrument == now.instrument -> pure s
+    -- Another instrument's issuance took the place of the one loaded.
+    (_, Some now) -> pure now
+  unless (s.instrument `elem` use.object_types)
+    (abort (use.label <> " security " <> sec <> " is carried by a " <> show s.instrument))
+  case use.kind of
+    UseEnds date -> do
+      forA_ s.ended \e -> abort ("security " <> sec <> " was ended by " <> describeObject e.ended_by)
+      pure (Map.insert sec (s with ended = Some SecurityEnd with ended_by = record; date) standings)
+    UseCreates -> do
+      forA_ s.written_by \w -> abort ("security " <> sec <> " already came from " <> describeObject w)
+      pure (Map.insert sec (s with written_by = Some record) standings)
+    UseResults | s.instrument == OcfObjectTypeTxStockIssuance ->
+      pure (Map.insert sec (s with references = s.references + 1; also_from = record :: s.also_from) standings)
+    _ -> pure (Map.insert sec (s with references = s.references + 1) standings)
+
+-- OCF: once a security has ended, its ID "is no longer in use". A record dated on or before its end may
+-- still be entered late.
+requireOutstanding : ObjectKey -> SecurityUse -> Map Text Standing -> Update ()
+requireOutstanding record use standings = case (use.kind, Map.lookup use.security_id standings >>= (.ended)) of
+  (UseActs date, Some e) | date > e.date ->
+    abort (describeObject record <> " is dated " <> show date <> ", after " <> describeObject e.ended_by
+      <> " ended security " <> use.security_id <> " on " <> show e.date)
+  _ -> pure ()
+
+putStanding : Map Text Standing -> Book -> Text -> Update Book
+putStanding standings b sec = case (standingOf b standings sec, lookupLot sec b, lookupNonStock sec b) of
+  (Some s, Some lot, _) | (lot.references, lot.also_from) /= (s.references, s.also_from) -> do
+    b' <- replaceLot (lot with references = s.references; also_from = s.also_from) b
+    -- Without an event that resulted in it, the transfers that share the lot must fill it.
+    let left = if any (`notElem` s.also_from) lot.also_from then transfersInto (lot with also_from = s.also_from) else []
+    pure b' with unchecked_events = foldr Set.insert b'.unchecked_events left
+  (Some s, _, Some x) | (x.written_by, x.ended, x.references) /= (s.written_by, s.ended, s.references) ->
+    replaceNonStock (x with written_by = s.written_by; ended = s.ended; references = s.references) b
+  _ -> pure b
+
+-- OCF's docs: the rest of a partial event "will remain outstanding to the same holder". Checked when the
+-- event is written, and again when either security's stakeholder is corrected.
+checkBalanceHolder : Book -> ObjectKey -> Update ()
+checkBalanceHolder b event = case lookupRecordData event b of
+  None | Set.member event b.touched -> pure ()
+  d -> do
+    record <- optional (requireRecord event b) pure d
+    forA_ (nonStockBalanceOf record) \(source, balance) -> do
+      s <- requireNonStock source b
+      bal <- requireNonStock balance b
+      unless (bal.stakeholder_id == s.stakeholder_id)
+        (abort ("balance " <> balance <> " must stay with the source's holder"))

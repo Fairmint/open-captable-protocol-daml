@@ -1,82 +1,57 @@
--- Lazy application of a class's recorded splits to one stock state at its next event.
+-- Lots and splits: bringing a lot through its class's splits, and stating what an issuance's lot holds on a date.
 module Fairmint.OpenCapTable.Splits
   ( applySplits
-  , applyOneAt
-  , scaleAt
+  , requireCurrent
   , scaleTranches
-  , scaleBalanceTranches
-  , splitsDatedIn
-  , Outstanding(..)
-  , outstandingThrough
-  , outstandingBound
-  , showOutstanding
+  , scaleThrough
+  , lotVestingOf
+  , newLot
+  , followIssuance
   ) where
 
-import Fairmint.OpenCapTable.Numeric (maxDecimal, scaleByRatio, scaleByRatioAt, scaleByRatioWithin)
-import Fairmint.OpenCapTable.State
-import Fairmint.OpenCapTable.Types.Stock (OcfRatio)
+import DA.Optional (fromOptional)
+import qualified DA.Text as T
+import Fairmint.OpenCapTable.Numeric (maxDecimal, scaleByRatio, scaleByRatioWithin)
+import Fairmint.OpenCapTable.OCF.StockIssuance (StockIssuanceOcfData(..))
+import Fairmint.OpenCapTable.StockClassSplits
+import Fairmint.OpenCapTable.StockLot
+import Fairmint.OpenCapTable.Types.Core (Context)
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey)
+import Fairmint.OpenCapTable.Types.Stock (OcfHoldType(..), OcfRatio)
 import Fairmint.OpenCapTable.Types.Vesting (OcfVesting(..))
-import Fairmint.OpenCapTable.VestingState (runningTotals, sortTranches)
+import Fairmint.OpenCapTable.VestingState (clampSchedule, runningTotals)
 
--- | Brings a state to an event dated `d`. A split touches no stock state when it is recorded;
--- each state applies it at its next event instead. The state's `split_epoch` must equal the number
--- of the class's splits dated on or before its `last_event_date` (a stale one fails closed); then
--- every split dated after its last event and on or before `d` is applied in date order, scaling
--- the quantity, the tranches (cumulatively) and the snapshot with the shared floor function. A
--- hold's quantity is never scaled here: a split dated after a settlement hold voids it (its split
--- epoch falls behind), and a hold dated on or after a split recorded after it is settled for the
--- split in the split's window, not at an event. The result is dated max(d, last_event_date).
-applySplits : [RecordedSplit] -> Date -> StockSecurity -> Either Text StockSecurity
+-- | Brings a lot to an event dated `d`. Recording a split touches no lot; each lot applies it at its
+-- next event instead: every split dated after its last event and on or before `d`, in the class's
+-- order, scales the quantity, the tranches (cumulatively) and the snapshot with the shared floor
+-- function, and voids an open settlement hold, whose record keeps its number. The lot must be
+-- current (`requireCurrent`). The result is dated max(d, last_event_date).
+applySplits : [RecordedSplit] -> Date -> StockLot -> Either Text StockLot
 applySplits splits d s = do
-  let expected = splitsOnOrBefore splits s.last_event_date
-  if s.split_epoch /= expected
-    then Left ("stale split epoch on security " <> s.security_id <> ": " <> show s.split_epoch
-      <> ", the class has " <> show expected <> " splits dated on or before " <> show s.last_event_date)
-    else pure ()
+  requireCurrent splits s
   let newLast = max d s.last_event_date
-  scaled <- foldl (\acc sp -> acc >>= applyOne sp) (Right s) (splitsDatedIn s.last_event_date newLast splits)
+      due = splitsDatedIn s.last_event_date newLast splits
+      voided h = if h.hold_type == OcfHoldTypeRegisterSettlement then h with void = True else h
+  scaled <- foldl (\acc sp -> acc >>= applyOne sp) (Right s) due
   pure scaled with
     last_event_date = newLast
-    split_epoch = splitsOnOrBefore splits newLast
+    splits_applied = splitsThrough splits newLast
+    holds = if null due then s.holds else map voided s.holds
 
--- | The splits dated after `from` and on or before `to`, in date order.
-splitsDatedIn : Date -> Date -> [RecordedSplit] -> [RecordedSplit]
-splitsDatedIn from to = filter (\sp -> sp.date > from && sp.date <= to)
+-- | Whether a lot reflects its class's splits as they stand. A split recorded, corrected or deleted
+-- behind the lot's last event leaves it stale, and it fails closed until `UpdateCorrectLot`.
+requireCurrent : [RecordedSplit] -> StockLot -> Either Text ()
+requireCurrent splits s =
+  let expected = splitsThrough splits s.last_event_date
+      ids xs = if null xs then "none" else T.intercalate ", " (map (.split_id) xs)
+  in if s.splits_applied == expected then pure ()
+     else Left ("security " <> s.security_id <> " is stale: its quantities reflect splits " <> ids s.splits_applied
+       <> " and its class now has " <> ids expected <> " dated on or before " <> show s.last_event_date
+       <> "; correct the lot with UpdateCorrectLot")
 
--- | A quantity in the units of several splits: exactly, or at least a bound when a step exceeded a
--- Decimal. A settlement hold's cap is its origin issuance's quantity with the splits since it
--- applied in date order, floored at each as a state is, and that total may exceed a Decimal (the
--- origin has ended, or a later split brings it back) although the hold fits.
-data Outstanding = OutstandingExactly Decimal | OutstandingAtLeast Decimal
-  deriving (Eq, Show)
-
--- | Applies the splits in order without forming a value beyond a Decimal. A step that would exceed
--- one leaves the largest Decimal as a lower bound, and a later step scales the bound, which floors
--- monotonically, so the bound never exceeds the true quantity: a check that a hold is at most it
--- can only refuse a hold that fits, never allow one that does not.
-outstandingThrough : [RecordedSplit] -> Decimal -> Outstanding
-outstandingThrough splits q = foldl step (OutstandingExactly q) splits
-  where
-    step acc sp = case (acc, scaleByRatioWithin sp.ratio (outstandingBound acc)) of
-      (OutstandingExactly _, Some y) -> OutstandingExactly y
-      (_, Some y) -> OutstandingAtLeast y
-      (_, None) -> OutstandingAtLeast maxDecimal
-
--- | The outstanding quantity, or its lower bound.
-outstandingBound : Outstanding -> Decimal
-outstandingBound o = case o of
-  OutstandingExactly x -> x
-  OutstandingAtLeast x -> x
-
--- | The outstanding quantity as text, a lower bound marked "at least".
-showOutstanding : Outstanding -> Text
-showOutstanding o = case o of
-  OutstandingExactly x -> show x
-  OutstandingAtLeast x -> "at least " <> show x
-
--- | Applies one split to a state: its quantity, tranches, snapshot and acceleration. Only a positive
+-- Applies one split to a lot: its quantity, tranches and snapshot. Only a positive
 -- quantity may not floor to zero: tranches that all do leave a schedule that vests nothing.
-applyOne : RecordedSplit -> StockSecurity -> Either Text StockSecurity
+applyOne : RecordedSplit -> StockLot -> Either Text StockLot
 applyOne sp s = do
   let quantity' = scaleByRatio sp.ratio s.quantity
   if quantity' <= 0.0 && s.quantity > 0.0
@@ -85,48 +60,10 @@ applyOne sp s = do
     else pure ()
   pure s with
     quantity = quantity'
-    vesting = scaleVesting (scaleTranches sp.ratio) s.vesting
+    vesting = case s.vesting of
+      LotVestingTranches ts -> LotVestingTranches (scaleTranches sp.ratio ts)
+      other -> other
     snapshot = fmap (\snap -> snap with vested = scaleByRatio sp.ratio snap.vested) s.snapshot
-    accelerated_since_snapshot = fmap (scaleByRatio sp.ratio) s.accelerated_since_snapshot
-
--- | A quantity in a split's units at an offset: f(o + x) − f(o), where f floors the scaled value.
--- A lineage root and a piece on its own take offset 0 (f(x)); a piece that follows `o` shares of its
--- source in its event's partition (a balance after the quantity the event took) takes the scaled
--- source's shares from f(o) to f(o + x), so the pieces of one source sum to the scaled source. It
--- never forms f(o + x) itself (`scaleByRatioAt`), so a piece that fits a Decimal settles even when
--- the scaled source does not.
-scaleAt : OcfRatio -> Decimal -> Decimal -> Decimal
-scaleAt = scaleByRatioAt
-
--- | Applies one split to a state at an offset (`scaleAt`), as split unit settlement scales a state
--- whose origin issuance was scaled at that offset, so the state and its issuance agree. At offset 0
--- it is `applyOne`. Tranches and the snapshot take the same offset, so their scaled running totals
--- never exceed the scaled quantity. The accelerated shares are one total at offset 0, scaled whole
--- as `applyOne` scales a lot that never moved, like the snapshot they add to; their records floor
--- one by one, so several may sum below it (by at most 10^-10 each), which keeps the next snapshot's
--- floor and the bound on later accelerations at least as strict. Floors are superadditive, so the
--- snapshot and they still fit in the quantity.
-applyOneAt : Decimal -> RecordedSplit -> StockSecurity -> Either Text StockSecurity
-applyOneAt o sp s
-  | o == 0.0 = applyOne sp s
-  | o < 0.0 = Left ("split " <> sp.split_id <> " takes no negative offset for security " <> s.security_id)
-  | otherwise = do
-      let g = scaleAt sp.ratio o
-          quantity' = g s.quantity
-      if quantity' <= 0.0 && s.quantity > 0.0
-        then Left ("split " <> sp.split_id <> " floors security " <> s.security_id
-          <> " to zero; retire the fraction with a record dated before the split")
-        else pure ()
-      pure s with
-        quantity = quantity'
-        vesting = scaleVesting (scaleBalanceTranches sp.ratio o) s.vesting
-        snapshot = fmap (\snap -> snap with vested = g snap.vested) s.snapshot
-        accelerated_since_snapshot = fmap (scaleByRatio sp.ratio) s.accelerated_since_snapshot
-
-scaleVesting : ([OcfVesting] -> [OcfVesting]) -> StockVesting -> StockVesting
-scaleVesting scale v = case v of
-  StockVestingTranches ts -> StockVestingTranches (scale ts)
-  other -> other
 
 -- | Scales tranches cumulatively: the running totals are scaled and floored, then differenced, and
 -- tranches that floor to zero are dropped. So the scaled schedule never vests more by any date
@@ -138,20 +75,63 @@ scaleTranches r ts =
       amounts = zipWith (-) scaled (0.0 :: scaled)
   in filter (\t -> t.amount > 0.0) (zipWith (\t a -> t with amount = a) ts amounts)
 
--- | Tranches in a split's units at an offset `q`, the shares of the source that came before them in
--- its event's partition: for a balance, the shares the draw or event took. Drawn from the earliest
--- tranches, the source held B + q by each balance tranche's date (B the balance's running total
--- there), so on time the balance would hold f(B + q) − f(q) by that date. Tranches are differences
--- of those totals; zero ones are dropped. At offset 0 these are the tranches sorted by date and
--- scaled cumulatively, as an issuance's are.
--- An issuance's record may also hold negative tranches, which stay on it. A total below zero scales
--- away from the partition (it is no share of the source): −f(−B). So the scaling keeps the totals'
--- order and zero, and the schedule the lot vests by (`clampSchedule`) is the same whether it is
--- taken before the scaling, as the state's was, or after it.
-scaleBalanceTranches : OcfRatio -> Decimal -> [OcfVesting] -> [OcfVesting]
-scaleBalanceTranches r q ts =
-  let sorted = sortTranches (filter ((/= 0.0) . (.amount)) ts)
-      running = runningTotals (map (.amount) sorted)
-      totals = map (\b -> if b < 0.0 then negate (scaleByRatio r (negate b)) else scaleAt r q b) running
-      amounts = zipWith (-) totals (0.0 :: totals)
-  in filter (\t -> t.amount /= 0.0) (zipWith (\t a -> t with amount = a) sorted amounts)
+-- | A quantity through splits in order, floored at each and held at the largest Decimal, for a bound
+-- that may exceed one: a late acceleration of any size is capped at the lot's unvested shares.
+scaleThrough : [RecordedSplit] -> Decimal -> Decimal
+scaleThrough splits q = foldl (\x sp -> fromOptional maxDecimal (scaleByRatioWithin sp.ratio x)) q splits
+
+-- | How an issuance's lot vests: explicit tranches first (OCF reads `vestings` ahead of
+-- `vesting_terms_id`), else its vesting terms, else fully vested. Whenever `vestings` is present it
+-- governs, even if every tranche is zero: such a schedule vests nothing on its dates, so the lot
+-- stays unvested (tranches covering none of its quantity), never fully vested and never on its
+-- terms. OCF allows tranches that the lot cannot take: zero or negative ones, or a total that
+-- rounding (100 shares over 48 months) or an error puts above the quantity. Draws, holds and
+-- accelerations need tranches that never unvest and never exceed the lot, so the lot's are derived
+-- (`clampSchedule`) and may vest less than the record says, never more than the lot; the record
+-- stays as written, and the SDK reports the difference.
+lotVestingOf : StockIssuanceOcfData -> LotVesting
+lotVestingOf iss
+  | null iss.vestings = optional LotVestingNone LotVestingOnTerms iss.vesting_terms_id
+  | otherwise = LotVestingTranches (clampSchedule iss.quantity iss.vestings)
+
+-- | The lot an issuance creates, written by a stock event dated `eventDate` or by none (its own
+-- date). OCF reads its quantity in the units of the issuance's date, and no split lies between that
+-- and its event's (`writeOutput`), so it starts at the later of the two.
+newLot : Context -> [RecordedSplit] -> Optional ObjectKey -> Date -> StockIssuanceOcfData -> StockLot
+newLot context splits written_by eventDate iss =
+  let last_event_date = max eventDate iss.date
+  in StockLot with
+    context
+    security_id = iss.security_id
+    issuance_id = iss.id
+    written_by
+    stakeholder_id = iss.stakeholder_id
+    stock_class_id = iss.stock_class_id
+    quantity = iss.quantity
+    vesting = lotVestingOf iss
+    snapshot = None
+    last_event_date
+    splits_applied = splitsThrough splits last_event_date
+    holds = []
+    hold_events_through = None
+    settlement_history = False
+    delivery = None
+    seq = 0
+    references = 0
+    also_from = []
+    ended = None
+
+-- | What a lot takes from its issuance, on `d` (never before the issuance): its stakeholder and
+-- class, and the quantity and vesting the issuance gives through the class's splits since. The rest
+-- of the lot stays, except its snapshot, which is no part of the issuance.
+followIssuance : [RecordedSplit] -> StockIssuanceOcfData -> Date -> StockLot -> Either Text StockLot
+followIssuance splits iss d s = do
+  x <- applySplits splits d (newLot s.context splits None iss.date iss)
+  pure s with
+    stakeholder_id = iss.stakeholder_id
+    stock_class_id = iss.stock_class_id
+    quantity = x.quantity
+    vesting = x.vesting
+    snapshot = None
+    last_event_date = x.last_event_date
+    splits_applied = x.splits_applied

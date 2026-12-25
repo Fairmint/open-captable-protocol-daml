@@ -4,20 +4,18 @@ module OpenCapTable.TestDemo where
 import DA.Assert ((===))
 import qualified DA.Date as D
 import DA.Foldable (forA_)
+import DA.Optional (isNone)
 import DA.List (head, sort)
 import qualified DA.Map as Map
 import Daml.Script
 
 import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
-import Fairmint.OpenCapTable.Apply hiding (applyOperation)
 import Fairmint.OpenCapTable.CapTable
 import Fairmint.OpenCapTable.Update (UpdateOperation(..))
-import Fairmint.OpenCapTable.Ids
 import Fairmint.OpenCapTable.IssuerAuthorization
 import Fairmint.OpenCapTable.OcfRecords
 import Fairmint.OpenCapTable.OcpFactory
-import Fairmint.OpenCapTable.Restate (RestateOperation(..))
-import Fairmint.OpenCapTable.State
+import Fairmint.OpenCapTable.StockLot
 import Fairmint.OpenCapTable.Types.Conversion (OcfRatioConversionMechanism(..), OcfRoundingType(..), OcfStockClassConversionRight(..))
 import Fairmint.OpenCapTable.Types.Core (Context(..))
 import Fairmint.OpenCapTable.Types.Stock (OcfInitialSharesAuthorized(..), OcfRatio(..), OcfStockClassType(..))
@@ -282,21 +280,21 @@ grant =
 saleDate : Date
 saleDate = D.date 2025 D.Jun 2
 
--- | The secondary: Alice sells 500,000 common to Erin at 2.00 USD a share, under the IDs the
--- register derives in this book, and Erin accepts.
+-- | The secondary: Alice sells 500,000 common to Erin at 2.00 USD a share, and Erin
+-- accepts.
 data Sale = Sale with
     transfer : StockTransferOcfData
     to_erin : StockIssuanceOcfData
     kept_by_alice : StockIssuanceOcfData
     acceptance : StockAcceptanceOcfData
 
-saleIn : Env -> Sale
-saleIn env =
-  let resultingSec = derived env "S_ALICE_1" 0 DerivedRoleResultingSecurity 0
-      balanceSec = derived env "S_ALICE_1" 0 DerivedRoleBalanceSecurity 0
+sale : Sale
+sale =
+  let resultingSec = "S_ERIN_2"
+      balanceSec = "S_ALICE_2"
   in Sale with
     transfer = StockTransferOcfData with
-      id = derived env "S_ALICE_1" 0 DerivedRoleEvent 0
+      id = "TR_SECONDARY"
       date = saleDate
       quantity = 500000.0
       security_id = "S_ALICE_1"
@@ -305,17 +303,17 @@ saleIn env =
       balance_security_id = Some balanceSec
       consideration_text = Some "Secondary sale at 2.00 USD a share"
     to_erin = (founderStock resultingSec "STKH_Erin" 500000.0) with
-      id = derived env "S_ALICE_1" 0 DerivedRoleResultingIssuance 0; date = saleDate
+      id = "ISS_ERIN_2"; date = saleDate
       share_price = usd 2.0; cost_basis = Some (usd 1000000.0)
     kept_by_alice = (founderStock balanceSec "STKH_Alice" 3500000.0) with
-      id = derived env "S_ALICE_1" 0 DerivedRoleBalanceIssuance 0; date = saleDate; cost_basis = Some (usd 350.0)
+      id = "ISS_ALICE_2"; date = saleDate; cost_basis = Some (usd 350.0)
     acceptance = StockAcceptanceOcfData with
-      id = derived env resultingSec 0 DerivedRoleEvent 0; date = saleDate; security_id = resultingSec; comments = []
+      id = "ACC_ERIN_2"; date = saleDate; security_id = resultingSec; comments = []
 
-saleOps : Sale -> [ApplyOperation]
+saleOps : Sale -> [UpdateOperation]
 saleOps s =
-  [ ApplyStockTransfer with transfer = s.transfer; resulting = [s.to_erin]; balance = Some s.kept_by_alice
-  , ApplyRecord (OcfRecordDataStockAcceptance s.acceptance)
+  [ UpdateCreate with record = OcfRecordDataStockTransfer s.transfer; outputs = [s.to_erin, s.kept_by_alice]
+  , write (OcfRecordDataStockAcceptance s.acceptance)
   ]
 
 fmv : ValuationOcfData
@@ -331,11 +329,11 @@ bobFixed = person "STKH_Bob" "Robert Builder"
 -- READING THE BOOK
 -- =============================================================================
 
--- | The quantities of the active stock states, by stakeholder and class, summed.
+-- | The quantities of the open stock lots, by stakeholder and class, summed.
 holdings : Env -> Script (Map.Map (Text, Text) Decimal)
 holdings env = do
-  states <- map snd <$> statesOf env
-  pure (foldl (\m s -> Map.insertWith (+) (s.stakeholder_id, s.stock_class_id) s.quantity m) Map.empty states)
+  open <- filter (isNone . (.ended)) . map snd <$> lotsOf env
+  pure (foldl (\m s -> Map.insertWith (+) (s.stakeholder_id, s.stock_class_id) s.quantity m) Map.empty open)
 
 -- | The active records of the book, counted by type.
 recordCounts : Env -> Script (Map.Map Text Int)
@@ -380,8 +378,7 @@ expectedHoldings = Map.fromList
 expectFinishedBook : Env -> Script ()
 expectFinishedBook env = do
   recordCounts env >>= (=== expectedCounts)
-  let sale = saleIn env
-      corrected = map (\d -> if d == OcfRecordDataStakeholder (person "STKH_Bob" "Bob") then OcfRecordDataStakeholder bobFixed else d)
+  let corrected = map (\d -> if d == OcfRecordDataStakeholder (person "STKH_Bob" "Bob") then OcfRecordDataStakeholder bobFixed else d)
   expectRecords env (corrected definitions <> founders <> safe <> seriesARound <> grant)
   expectRecords env
     [ OcfRecordDataStockTransfer sale.transfer, OcfRecordDataStockIssuance sale.to_erin
@@ -397,17 +394,17 @@ expectFinishedBook env = do
   assertMsg "common within its 12M" (outstanding "SC_COMMON" <= 12000000.0)
   assertMsg "Series A within its 2M" (outstanding "SC_SERIES_A" <= 2000000.0)
   assertMsg "all stock within the issuer's 17M" (outstanding "SC_COMMON" + outstanding "SC_SERIES_A" <= 17000000.0)
-  e <- stateOf env (head sale.transfer.resulting_security_ids)
-  (e.stakeholder_id, e.quantity, e.seq, e.last_event_date) === ("STKH_Erin", 500000.0, 1, saleDate)
-  b <- stateOf env "S_BOB_1"
-  b.vesting === StockVestingOnTerms "VT_4Y1C"
-  hasState env "S_ALICE_1" >>= (=== False)
-  epochs <- map ((.stock_class_id) . snd) <$> epochsOf env
-  sort epochs === ["SC_COMMON", "SC_SERIES_A"]
+  e <- lotOf env (head sale.transfer.resulting_security_ids)
+  (e.stakeholder_id, e.quantity, e.seq, e.last_event_date) === ("STKH_Erin", 500000.0, 0, saleDate)
+  b <- lotOf env "S_BOB_1"
+  b.vesting === LotVestingOnTerms "VT_4Y1C"
+  isOpen env "S_ALICE_1" >>= (=== False)
+  classes <- map ((.stock_class_id) . snd) <$> classSplitsOf env
+  sort classes === ["SC_COMMON", "SC_SERIES_A"]
   -- IDs stay claimed by the records that hold them, also after the security is consumed.
-  applyRecordsFails env "security ID already used: S_ALICE_1"
+  writeRecordsFails env "security ID already used: S_ALICE_1"
     [OcfRecordDataStockIssuance ((founderStock "S_ALICE_1" "STKH_Alice" 1.0) with id = "ISS_AGAIN")]
-  applyRecordsFails env "ID already used: STKH_Erin" [OcfRecordDataStakeholder (stakeholderData "STKH_Erin")]
+  writeRecordsFails env "ID already used: STKH_Erin" [OcfRecordDataStakeholder (stakeholderData "STKH_Erin")]
 
 -- =============================================================================
 -- THE DEMO
@@ -419,55 +416,54 @@ test_demo_acme_book = do
   env.ctx.cap_table_id === "demo-1-0"
   recordDataOf env "ISSUER_DEMO" >>= (=== OcfRecordDataIssuer acmeIssuer)
 
-  r1 <- applyRecords env definitions
+  r1 <- writeRecords env definitions
   sort (recordIds r1.records) === sort ["PLAN_2025", "SC_COMMON", "STKH_Alice", "STKH_Bob", "LEG_STD", "VT_DEMO", "VT_4Y1C"]
-  Map.keys r1.epochs === ["SC_COMMON"]
+  Map.keys r1.class_splits === ["SC_COMMON"]
   expectRecords env definitions
 
-  r2 <- applyRecords env founders
-  sort (Map.keys r2.states) === ["S_ALICE_1", "S_BOB_1"]
-  a <- stateOf env "S_ALICE_1"
-  (a.quantity, a.vesting, a.issue_date) === (4000000.0, StockVestingNone, founderDate)
-  b <- stateOf env "S_BOB_1"
-  (b.quantity, b.vesting) === (3000000.0, StockVestingOnTerms "VT_4Y1C")
+  r2 <- writeRecords env founders
+  sort (Map.keys r2.lots) === ["S_ALICE_1", "S_BOB_1"]
+  a <- lotOf env "S_ALICE_1"
+  (a.quantity, a.vesting, a.last_event_date) === (4000000.0, LotVestingNone, founderDate)
+  b <- lotOf env "S_BOB_1"
+  (b.quantity, b.vesting) === (3000000.0, LotVestingOnTerms "VT_4Y1C")
 
-  _ <- applyRecords env safe
+  _ <- writeRecords env safe
   expectRecords env safe
 
   -- The round, with a draft agreement that is withdrawn below.
-  r3 <- applyRecords env (seriesARound <> [OcfRecordDataDocument draftDocument])
+  r3 <- writeRecords env (seriesARound <> [OcfRecordDataDocument draftDocument])
   Map.size r3.records === 9
-  sort (Map.keys r3.states) === ["S_CAROL_A", "S_ERIN_A"]
-  Map.keys r3.epochs === ["SC_SERIES_A"]
+  sort (Map.keys r3.lots) === ["S_CAROL_A", "S_ERIN_A"]
+  Map.keys r3.class_splits === ["SC_SERIES_A"]
   expectRecords env (seriesARound <> [OcfRecordDataDocument draftDocument])
 
-  r4 <- applyRecords env grant
-  r4.states === Map.empty
+  r4 <- writeRecords env grant
+  r4.lots === Map.empty
   expectRecords env grant
 
-  let sale = saleIn env
-  r5 <- applyOps env (saleOps sale)
-  sort (Map.keys r5.states) === sort (sale.transfer.resulting_security_ids <> [sale.kept_by_alice.security_id])
-  hasState env "S_ALICE_1" >>= (=== False)
+  r5 <- updateOps env (saleOps sale)
+  sort (Map.keys r5.lots) === sort (["S_ALICE_1", sale.kept_by_alice.security_id] <> sale.transfer.resulting_security_ids)
+  isOpen env "S_ALICE_1" >>= (=== False)
 
-  _ <- applyRecords env [OcfRecordDataValuation fmv]
+  _ <- writeRecords env [OcfRecordDataValuation fmv]
 
   -- Corrections: Bob's legal name, and the draft agreement withdrawn.
-  _ <- restateOps env [RestateEdit (OcfRecordDataStakeholder bobFixed), RestateDelete (ObjectKey OcfObjectTypeDocument "DOC_DRAFT")]
+  _ <- updateOps env [UpdateEdit (OcfRecordDataStakeholder bobFixed), UpdateDelete (ObjectKey OcfObjectTypeDocument "DOC_DRAFT")]
   expectNoRecord env "DOC_DRAFT"
 
   expectFinishedBook env
   -- Only the TA writes the book, and the anchor is still the one Acme created.
   inputs <- allInputs env
-  let frank = [ApplyRecord (OcfRecordDataStakeholder (person "STKH_Frank" "Frank"))]
-  submitMustFail env.issuer do exerciseCmd env.cap_table CapTable_Update with batch_id = None; inputs; operations = map UpdateCreate frank
-  submitMustFail env.outsider do exerciseCmd env.cap_table CapTable_Update with batch_id = None; inputs; operations = map UpdateCreate frank
+  let frank = [write (OcfRecordDataStakeholder (person "STKH_Frank" "Frank"))]
+  submitMustFail env.issuer do exerciseCmd env.cap_table CapTable_Update with batch_id = None; inputs; operations = frank
+  submitMustFail env.outsider do exerciseCmd env.cap_table CapTable_Update with batch_id = None; inputs; operations = frank
   Some anchor <- queryContractId env.transfer_agent env.cap_table
   anchor.status === CapTableStatusActive
 
 -- A TA migrating Acme replays its corrected OCF export into a new book in one batch, in the
 -- export's order (each stock issuance after its class, the sale after Alice's lot): the result is
--- the same book as the step-by-step one, under the new book's derived IDs.
+-- the same book as the step-by-step one.
 test_demo_acme_book_in_one_batch : Script ()
 test_demo_acme_book_in_one_batch = do
   first <- acmeEnv
@@ -476,16 +472,14 @@ test_demo_acme_book_in_one_batch = do
   let export =
         map (\d -> if d == OcfRecordDataStakeholder (person "STKH_Bob" "Bob") then OcfRecordDataStakeholder bobFixed else d) definitions
           <> founders <> safe <> seriesARound <> grant
-      ops = map ApplyRecord export <> saleOps (saleIn env) <> [ApplyRecord (OcfRecordDataValuation fmv)]
+      ops = map write export <> saleOps sale <> [write (OcfRecordDataValuation fmv)]
   length ops === 26
-  r <- applyOps env ops
+  r <- updateOps env ops
   Map.size r.records === 28
-  Map.size r.epochs === 2
-  -- Alice's lot was issued and sold within the batch: it leaves no state.
-  Map.size r.states === 5
-  forA_ (Map.toList r.states) \(sec, cid) -> do
-    cid' <- stateCidOf env sec
+  Map.size r.class_splits === 2
+  -- Five open lots, and Alice's first one, issued and sold within the batch.
+  Map.size r.lots === 6
+  forA_ (Map.toList r.lots) \(sec, cid) -> do
+    cid' <- lotCidOf env sec
     cid' === cid
   expectFinishedBook env
-  -- Derived IDs are per book: the first book's would differ.
-  assertMsg "derived IDs are per book" ((saleIn env).transfer.id /= (saleIn first).transfer.id)
