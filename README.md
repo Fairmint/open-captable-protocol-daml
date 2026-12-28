@@ -69,9 +69,11 @@ Where OCF allows a value it is stored, however unusual: a negative amount, an ev
 security, an empty comment. The SDK warns of those. The one exception is a negative quantity of
 stock, on an issuance or an event, which would let a security create shares.
 
-The register does not resolve the lists that may name any number of records: a document's related
-objects, a financing's issuances (`Financing.issuance_ids`, which name no type, so an ID that two
-issuance types share is ambiguous) and the IDs in a capitalization definition. The SDK checks them.
+A document's related objects and a financing's issuances must exist too. `Financing.issuance_ids`
+name no type, so an ID that two issuance types share is ambiguous, and either one satisfies it. An
+edit needs only what it newly names among its inputs, so a list too long for one write is written in
+part and completed by edits. The register does not resolve the IDs in a capitalization definition,
+since instruments may name each other there: the SDK checks them.
 
 ## Stock lots
 
@@ -87,7 +89,7 @@ claimed once.
 - **Quantity.** The lot holds its issuance's quantity, brought through its class's splits up to
   `last_event_date`. Only splits change it. An event that takes a part ends the lot and writes the
   rest as a balance: a new security of the same class and holder, which the event names. An event on
-  a whole lot writes no balance.
+  a whole lot writes no balance, and a balance it names anyway holds no shares.
 - **Records that leave the lot alone.** Acceptances, vesting starts and vesting events carry no
   quantity. They take any date and any stock security, open or ended. An acceleration changes the
   lot only when it vests by tranches; on a lot on vesting terms the TA states what has vested with
@@ -125,10 +127,10 @@ name it.
 | transfers into it, or leaves it as a balance                                                       | writes it: only one record may                                                                  |
 
 A balance stays with its source's stakeholder, also after a correction of either. The register does
-not add up quantities on these securities. The SDK reports what the ledger does not check: a grant
-exercised beyond its quantity, a partial event whose parts do not add up, an exercise already
-recorded with a date after an end recorded later, and transfers that name each other's source as
-their result.
+not add up quantities on these securities. It keeps the dates of the records that act on one
+(`acts`), so an end may not be dated before any of them, whichever is written first. The SDK reports
+what the ledger does not check: a grant exercised beyond its quantity, a partial event whose parts
+do not add up, and transfers that name each other's source as their result.
 
 A stock lot counts the records that only name it too (`references`). The issuance of any security
 stays while a record names, ends or wrote it: the records go first, or in the same update. An update
@@ -175,7 +177,8 @@ operation, so a correction may span several records:
   held and paid for. So a security with hold history keeps its issuance, whose date does not move
   later. Once it had a settlement hold, the issuance's quantity does not shrink and its class stays.
   Its shares are not frozen: new records transfer, cancel, repurchase or convert them as usual once
-  the hold is canceled or drawn.
+  the hold is canceled or drawn. A lot whose issuance lists share numbers takes no settlement hold,
+  because a draw cannot say which numbers it takes.
 - **An event on another security.** Editing it moves what it did from the securities it named to
   those it names now. Deleting it reopens the security it ended, and the securities it wrote are
   deleted in the same update or stay as primary ones.
