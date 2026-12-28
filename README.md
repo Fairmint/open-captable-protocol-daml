@@ -173,6 +173,10 @@ operation, so a correction may span several records:
   are deleted in the same update, unless the shares are nowhere else: every lot they came from is
   deleted too, or another event that stays results in them. A chain of events is deleted from its
   newest.
+- **A balance of a whole lot.** An event on a whole lot may name a balance that holds no shares. The
+  ledger checks that when it checks the event, but not when a later update edits only the balance's
+  issuance, since its lot counts the records that name it and does not list them. The SDK refuses an
+  edit that gives that balance shares.
 - **Holds.** Hold and settlement records are never corrected, because their numbers are what was
   held and paid for. So a security with hold history keeps its issuance, whose date does not move
   later. Once it had a settlement hold, the issuance's quantity does not shrink and its class stays.
