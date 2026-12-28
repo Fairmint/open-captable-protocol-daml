@@ -2,7 +2,7 @@
 module OpenCapTable.TestDocument where
 
 import DA.Assert ((===))
-import DA.Foldable (mapA_)
+import DA.Foldable (forA_, mapA_)
 import qualified DA.Text as T
 import Daml.Script
 
@@ -27,7 +27,7 @@ documentData id related = DocumentOcfData with
   md5 = sampleMd5
   comments = []
   related_objects = related
-  path = Some ("/docs/" <> id <> ".pdf")
+  path = Some ("docs/" <> id <> ".pdf")
   uri = None
 
 ref : OcfObjectType -> Text -> OcfObjectReference
@@ -50,11 +50,11 @@ documentRecords =
 test_document_create_edit_delete : Script ()
 test_document_create_edit_delete = do
   env <- setupEnv
-  let charter = (documentData "DOC_1" []) with path = Some "/docs/acme/charter.pdf"
+  let charter = (documentData "DOC_1" []) with path = Some "docs/acme/charter.pdf"
   r <- writeRecords env [OcfRecordDataDocument charter]
   recordIds r.records === ["DOC_1"]
   expectRecord env (OcfRecordDataDocument charter)
-  let updated = charter with path = Some "/docs/updated.pdf"; md5 = "fedcba9876543210fedcba9876543210"; comments = ["Updated version"]
+  let updated = charter with path = Some "docs/updated.pdf"; md5 = "fedcba9876543210fedcba9876543210"; comments = ["Updated version"]
   _ <- updateOps env [UpdateEdit (OcfRecordDataDocument updated)]
   expectRecord env (OcfRecordDataDocument updated)
   _ <- updateOps env [UpdateDelete (ObjectKey OcfObjectTypeDocument "DOC_1")]
@@ -88,27 +88,31 @@ test_document_validation = do
   -- A related object is of a type OCF has: the hold records are Fairmint's extension
   no base with related_objects = [issuerRef, ref OcfObjectTypeTxStockHold "HOLD-1"]
   no base with related_objects = [ref OcfObjectTypeTxStockHoldCancellation "HOLD-1"]
-  -- Each is a plain OCF string, so a present "" is valid, and so are an empty comment and an
-  -- empty related object ID (the register does not resolve related objects)
-  accept env validateDocumentOcfData OcfRecordDataDocument (base with id = "DOC_EMPTY_PATH"; path = Some ""; comments = [""])
-  accept env validateDocumentOcfData OcfRecordDataDocument (base with id = "DOC_EMPTY_URI"; path = None; uri = Some "")
-  accept env validateDocumentOcfData OcfRecordDataDocument
-    (base with id = "DOC_EMPTY_REF"; related_objects = [issuerRef, ref OcfObjectTypeStakeholder ""])
+  -- An empty comment
+  accept env validateDocumentOcfData OcfRecordDataDocument (base with id = "DOC_EMPTY_COMMENT"; comments = [""])
 
--- OCF has no referential integrity and the register never reads a document's related objects, so
--- it does not resolve them: an object not (yet) on the register, or recorded under another type, is
--- accepted (a partial export imports; the SDK checks references).
+-- OCF: the path is relative, "within an associated ZIP archive", and the URI a "uniform resource
+-- identifier", which starts with a scheme.
+test_document_locations : Script ()
+test_document_locations = do
+  env <- setupEnv
+  let at id path uri = (documentData id []) with path; uri
+      no = refuse env validateDocumentOcfData OcfRecordDataDocument
+      yes = accept env validateDocumentOcfData OcfRecordDataDocument
+  mapA_ (\p -> no (at "DOC_P" (Some p) None)) ["", "/docs/a.pdf", "\\docs\\a.pdf", "C:\\docs\\a.pdf", "c:/a.pdf"]
+  mapA_ (\u -> no (at "DOC_U" None (Some u))) ["", "not a uri", "./a.pdf", ":x", "1a:x"]
+  mapA_ (\(i, p) -> yes (at ("DOC_P" <> show i) (Some p) None))
+    (zip [1 .. 6] ["a.pdf", "./a.pdf", "../a.pdf", "Exhibit: A.pdf", "C:a.pdf", "x"])
+  -- An unescaped space in an object key is stored as given.
+  mapA_ (\(i, u) -> yes (at ("DOC_U" <> show i) None (Some u)))
+    (zip [1 .. 4] ["https://example.com/a.pdf", "s3://bucket/Stock Plan.pdf", "urn:isbn:123", "HTTP://X"])
+
+-- Every related object is on the register under its type once the write ends.
 test_document_related_object_references : Script ()
 test_document_related_object_references = do
   env <- bookWith documentRecords
   let doc id related = OcfRecordDataDocument (documentData id related)
-      unresolved =
-        [ doc "DOC_BAD_ISSUER_REF" [ref OcfObjectTypeIssuer "ISSUER_MISSING"]
-        , doc "DOC_WRONG_TYPE" [ref OcfObjectTypeStockClass "SH-1"]
-        , doc "DOC_TWO" [issuerRef, ref OcfObjectTypeStockClass "SC_SECOND"]
-        ]
-  _ <- writeRecords env unresolved
-  mapA_ (expectRecord env) unresolved
+  writeRecordsFails env "DOC_BAD_ISSUER_REF related object not found: ISSUER_MISSING" [doc "DOC_BAD_ISSUER_REF" [ref OcfObjectTypeIssuer "ISSUER_MISSING"]]
   -- The object may come later in the same batch.
   _ <- writeRecords env [doc "DOC_STOCK_CLASS_REF" [ref OcfObjectTypeStockClass "SC_DOC_REF"], OcfRecordDataStockClass (stockClass "SC_DOC_REF")]
   expectRecord env (doc "DOC_STOCK_CLASS_REF" [ref OcfObjectTypeStockClass "SC_DOC_REF"])
@@ -139,8 +143,14 @@ test_document_relates_to_any_record_type = do
     , OcfRecordDataFinancing financing
     ]
   accept env validateDocumentOcfData OcfRecordDataDocument (documentData "DOC_ANY" related)
-  -- A reference to a record not on the register is stored as written.
-  accept env validateDocumentOcfData OcfRecordDataDocument (documentData "DOC_FIN" [ref OcfObjectTypeFinancing "FINANCING_MISSING"])
+  -- OCF: "the referenced object", so it exists, with that type. It may be the document itself, or follow in the write.
+  forA_ [ref OcfObjectTypeFinancing "FINANCING_MISSING", ref OcfObjectTypeStockClass "SH-1", ref OcfObjectTypeStakeholder ""] \missing ->
+    writeRecordsFails env ("Document DOC_BAD related object not found: " <> missing.object_id)
+      [OcfRecordDataDocument (documentData "DOC_BAD" [issuerRef, missing])]
+  let circle = [ OcfRecordDataDocument (documentData "DOC_X" [ref OcfObjectTypeDocument "DOC_X", ref OcfObjectTypeDocument "DOC_Y"])
+               , OcfRecordDataDocument (documentData "DOC_Y" [ref OcfObjectTypeDocument "DOC_X"]) ]
+  _ <- writeRecords env circle
+  forA_ circle (expectRecord env)
 
 -- One update checks every reference its documents make, with no count cap.
 test_document_references_per_update : Script ()
@@ -155,8 +165,7 @@ test_document_references_per_update = do
   _ <- updateOps env [UpdateEdit (doc "DOC_BIG" 1)]
   expectRecord env (doc "DOC_BIG" 1)
 
--- OCF sets no maxItems on a document's related objects and the register resolves none of them, so it
--- caps none (a 1001-reference document trace is too large for the script service, so the validator
+-- OCF sets no maxItems on a document's related objects, so the register caps none (a 1001-reference document trace is too large for the script service, so the validator
 -- is called directly).
 test_document_references_not_capped : Script ()
 test_document_references_not_capped = do

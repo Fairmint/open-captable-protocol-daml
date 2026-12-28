@@ -1,0 +1,127 @@
+-- Stock conversions whose results, balance and class splits fall on different dates, and edits that must keep the arithmetic.
+module OpenCapTable.TestStockConversionOutputs where
+
+import DA.Assert ((===))
+import qualified DA.Date as D
+import Daml.Script
+
+import Fairmint.OpenCapTable.OcfRecords
+import Fairmint.OpenCapTable.OCF.StockCancellation (StockCancellationOcfData(..))
+import Fairmint.OpenCapTable.OCF.StockClassSplit (StockClassSplitOcfData(..))
+import Fairmint.OpenCapTable.References (stockIssuanceKey)
+import Fairmint.OpenCapTable.Types.ObjectType (ObjectKey(..), OcfObjectType(..))
+import Fairmint.OpenCapTable.Types.Stock (OcfRatio(..))
+import Fairmint.OpenCapTable.Update (UpdateOperation(..))
+import OpenCapTable.Harness
+import OpenCapTable.TestStockConversion
+
+jun : Int -> Date
+jun = D.date 2025 D.Jun
+
+oct : Date
+oct = D.date 2025 D.Oct 15
+
+splitOf : Text -> Date -> OcfRecordData
+splitOf cls d = OcfRecordDataStockClassSplit StockClassSplitOcfData with
+  id = "SPL"; date = d; stock_class_id = cls
+  split_ratio = OcfRatio with numerator = 2.0; denominator = 1.0
+  comments = []
+
+cancelAll : Text -> Date -> Decimal -> UpdateOperation
+cancelAll sec d q = UpdateCreate with
+  record = OcfRecordDataStockCancellation StockCancellationOcfData with
+    id = "CX"; date = d; security_id = sec; quantity = q; balance_security_id = None; reason_text = "Close"; comments = []
+  outputs = []
+
+-- The source is not among its own results, nor its balance.
+test_conversion_source_among_outputs : Script ()
+test_conversion_source_among_outputs = do
+  env <- conversionBook "S" 100.0
+  let c = common "ISS-C" "C" oct 100.0
+      refused = "ends security S, so it cannot result in it"
+  updateOpsFails env refused [convert (mkConversion "CV" "S" oct 100.0 ["S"] None) [] None]
+  updateOpsFails env refused [convert (mkConversion "CV" "S" oct 100.0 ["S", "C"] None) [c] None]
+  updateOpsFails env refused [convert (mkConversion "CV" "S" oct 100.0 ["C"] (Some "S")) [c] None]
+  isOpen env "S" >>= (=== True)
+
+-- The balance stays with the holder, and an edit keeps the arithmetic.
+test_conversion_balance_and_edits : Script ()
+test_conversion_balance_and_edits = do
+  env <- conversionBook "S" 100.0
+  let cv = mkConversion "CV" "S" oct 60.0 ["C"] (Some "B")
+      c = common "ISS-C" "C" oct 60.0
+      b = preferred "ISS-B" "B" oct 40.0
+      edit x = [UpdateEdit (OcfRecordDataStockConversion x)]
+  updateOpsFails env "must stay with the source's holder" [convert cv [c] (Some (b with stakeholder_id = "SH-B"))]
+  _ <- updateOps env [convert cv [c] (Some b)]
+  updateOpsFails env "must hold the remaining 10.0" (edit (cv with quantity_converted = 90.0))
+  updateOpsFails env "exceeds the 100.0" (edit (cv with quantity_converted = 500.0))
+  updateOpsFails env "must hold the remaining 40.0" [UpdateEdit (OcfRecordDataStockIssuance (b with quantity = 70.0))]
+  _ <- updateOps env (edit (cv with comments = ["Checked"]))
+  -- Deleted alone it would leave its shares twice; with the issuances it wrote, the source is open again.
+  let undo = UpdateDelete ObjectKey with object_type = OcfObjectTypeTxStockConversion; object_id = "CV"
+      gone id = UpdateDelete (stockIssuanceKey id)
+  updateOpsFails env "deletes the security's stock issuance" [undo]
+  _ <- updateOps env [undo, gone "ISS-C", gone "ISS-B"]
+  isOpen env "S" >>= (=== True)
+
+-- A whole conversion leaves nothing, so a balance it names holds no shares.
+test_conversion_whole_names_a_balance : Script ()
+test_conversion_whole_names_a_balance = do
+  env <- conversionBook "S" 100.0
+  let whole balance = convert (mkConversion "CV" "S" oct 100.0 ["C"] (Some balance)) [common "ISS-C" "C" oct 100.0] None
+  updateOpsFails env "takes the whole of security S, but names balance S-A1" [whole "S-A1"]
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((preferred "ISS-B" "B" oct 0.0) with custom_id = "PREF-B")]
+  _ <- updateOps env [whole "B"]
+  isOpen env "S" >>= (=== False)
+
+-- Left to the SDK, whose plan refuses it: two conversions name each other's source.
+test_conversion_cycle : Script ()
+test_conversion_cycle = do
+  env <- conversionBook "S" 100.0
+  _ <- writeRecords env [OcfRecordDataStockIssuance ((preferred "ISS-T" "T" issued 100.0) with custom_id = "PREF-2")]
+  _ <- updateOps env
+    [ convert (mkConversion "CV1" "S" oct 100.0 ["T"] None) [] None
+    , convert (mkConversion "CV2" "T" oct 100.0 ["S"] None) [] None ]
+  isOpen env "S" >>= (=== False)
+  isOpen env "T" >>= (=== False)
+
+-- A result may lie across a split of its own class: its quantity is in the units of its own date.
+test_conversion_result_issued_after_split : Script ()
+test_conversion_result_issued_after_split = do
+  env <- conversionBook "S" 100.0
+  _ <- writeRecords env [splitOf "CLS-A" (jun 10)]
+  -- 200 post-split shares: the split is behind the result, so it still holds 200 later.
+  _ <- updateOps env [convert (mkConversion "CV" "S" (jun 9) 100.0 ["C"] None) [common "ISS-C" "C" (jun 11) 200.0] None]
+  _ <- updateOps env [cancelAll "C" (jun 30) 200.0]
+  isOpen env "C" >>= (=== False)
+
+test_conversion_result_issued_before_split : Script ()
+test_conversion_result_issued_before_split = do
+  env <- conversionBook "S" 100.0
+  _ <- writeRecords env [splitOf "CLS-A" (jun 10)]
+  -- 100 pre-split shares: the split doubles the result, so it holds 200 later.
+  _ <- updateOps env [convert (mkConversion "CV" "S" (jun 11) 100.0 ["C"] None) [common "ISS-C" "C" (jun 9) 100.0] None]
+  updateOpsFails env "needs a balance issuance" [cancelAll "C" (jun 30) 100.0]
+  _ <- updateOps env [cancelAll "C" (jun 30) 200.0]
+  isOpen env "C" >>= (=== False)
+
+-- The balance is compared with the source, so its dates still matter, also where the schema lets the
+-- conversion list it among its results.
+test_conversion_balance_across_split : Script ()
+test_conversion_balance_across_split = do
+  env <- conversionBook "S" 100.0
+  _ <- writeRecords env [splitOf "CLS-P" (jun 10)]
+  let c = common "ISS-C" "C" (jun 9) 60.0
+      b = preferred "ISS-B" "B" (jun 11) 40.0
+  updateOpsFails env "different units" [convert (mkConversion "CV" "S" (jun 9) 60.0 ["C"] (Some "B")) [c] (Some b)]
+  updateOpsFails env "different units" [convert (mkConversion "CV" "S" (jun 9) 60.0 ["C", "B"] (Some "B")) [c] (Some b)]
+
+-- A split recorded later, between an existing conversion and its result.
+test_conversion_split_recorded_late : Script ()
+test_conversion_split_recorded_late = do
+  env <- conversionBook "S" 100.0
+  _ <- updateOps env [convert (mkConversion "CV" "S" (jun 9) 100.0 ["C"] None) [common "ISS-C" "C" (jun 11) 200.0] None]
+  _ <- updateOps env [UpdateCreate with record = splitOf "CLS-A" (jun 10); outputs = []]
+  l <- lotOf env "C"
+  l.quantity === 200.0

@@ -43,9 +43,37 @@ a result's `records` are keyed the same way. A `TX_PLAN_SECURITY_*` alias is sto
 `TX_EQUITY_COMPENSATION_*` type and shares that type's IDs. A security ID is unique across all
 instruments, as OCF refers to a security without naming its type; the two are separate namespaces.
 
-The register does not resolve a financing's references, which name no type
-(`Financing.issuance_ids`), so an ID that two issuance types share is ambiguous there: the SDK
-reports it.
+## What a write checks
+
+A record is refused if it breaks a rule of OCF, whether the schema has a keyword for it or a
+description states it in words. Each record's rules are its `validate...OcfData` function; the ones
+that need another record are in `References.daml` and run after the update's last operation, so
+records of one update may be in any order.
+
+- **IDs of other records exist**: a security's stakeholder, class, plan, vesting terms and legends,
+  a conversion right's target class, a plan's or valuation's class, an adjustment's subject, the
+  split a reissuance names. A right into a class that is not known yet uses
+  `converts_to_future_round`.
+- **A vesting start or event** names a condition of its security's vesting terms, with the trigger
+  it is for.
+- **An exercise or conversion** names a trigger of its security and, for an `ELECTIVE_IN_RANGE` one,
+  is dated in its range. A window that was extended is recorded on the issuance.
+- **Vesting terms** give each condition its own ID, name only their own conditions and have no
+  circle.
+
+An update that writes such a record needs the records it names among its inputs. The register cannot
+list records, so deleting or editing a definition does not look for the records that name it: the
+SDK does.
+
+Where OCF allows a value it is stored, however unusual: a negative amount, an event dated before its
+security, an empty comment. The SDK warns of those. The one exception is a negative quantity of
+stock, on an issuance or an event, which would let a security create shares.
+
+A document's related objects and a financing's issuances must exist too. `Financing.issuance_ids`
+name no type, so an ID that two issuance types share is ambiguous, and either one satisfies it. An
+edit needs only what it newly names among its inputs, so a list too long for one write is written in
+part and completed by edits. The register does not resolve the IDs in a capitalization definition,
+since instruments may name each other there: the SDK checks them.
 
 ## Stock lots
 
@@ -61,7 +89,7 @@ claimed once.
 - **Quantity.** The lot holds its issuance's quantity, brought through its class's splits up to
   `last_event_date`. Only splits change it. An event that takes a part ends the lot and writes the
   rest as a balance: a new security of the same class and holder, which the event names. An event on
-  a whole lot writes no balance.
+  a whole lot writes no balance, and a balance it names anyway holds no shares.
 - **Records that leave the lot alone.** Acceptances, vesting starts and vesting events carry no
   quantity. They take any date and any stock security, open or ended. An acceleration changes the
   lot only when it vests by tranches; on a lot on vesting terms the TA states what has vested with
@@ -71,9 +99,18 @@ claimed once.
   and no hold was placed or canceled after it. An acceleration written after a later-dated one takes
   that one's shares first, so the lot vests less than in date order, never more; the SDK states the
   schedule in the same update with `UpdateCorrectLot`.
-- **Shared results.** A conversion or reissuance may name a result it does not write: another
-  instrument's security, or a stock lot that another event wrote (two certificates converted into
-  one). A transfer writes every result, and its results hold exactly its quantity.
+- **Shared results.** OCF lets several events result in one security. One of them writes the lot
+  (`written_by`) and the others name it (`also_from`): two certificates transferred, reissued or
+  converted into one. A conversion or reissuance may also name another instrument's security. Only a
+  consolidation always writes its result.
+- **What transfers hold.** A transfer's results hold exactly its quantity. OCF does not say how much
+  each transfer brought to a result they share, so transfers that share results are added up
+  together: their results hold exactly the sum. When a conversion, reissuance, exercise or release
+  results in one of those lots too, they hold at least that. A balance or a consolidation's result
+  holds what its own event says, so a transfer or conversion that names one as its result brings
+  nothing to it, and the transfer's other results hold all it moves. Transfers that share a lot are
+  therefore written in one update, and an update that checks one of them again needs the others
+  among its inputs. A transfer that joins a lot later comes with the edit of the lot's issuance.
 
 ## Convertibles, warrants and equity compensation
 
@@ -90,10 +127,10 @@ name it.
 | transfers into it, or leaves it as a balance                                                       | writes it: only one record may                                                                  |
 
 A balance stays with its source's stakeholder, also after a correction of either. The register does
-not add up quantities on these securities. The SDK reports what the ledger does not check: a grant
-exercised beyond its quantity, a partial event whose parts do not add up, an exercise already
-recorded with a date after an end recorded later, and transfers that name each other's source as
-their result.
+not add up quantities on these securities. It keeps the dates of the records that act on one
+(`acts`), so an end may not be dated before any of them, whichever is written first. The SDK reports
+what the ledger does not check: a grant exercised beyond its quantity, a partial event whose parts
+do not add up, and transfers that name each other's source as their result.
 
 A stock lot counts the records that only name it too (`references`). The issuance of any security
 stays while a record names, ends or wrote it: the records go first, or in the same update. An update
@@ -134,13 +171,14 @@ operation, so a correction may span several records:
   a quantity changes on the event, on a lot it ended or on one it wrote, the event's totals are
   checked again. Deleting the event reopens each lot it ended. The issuances of the lots it wrote
   are deleted in the same update, unless the shares are nowhere else: every lot they came from is
-  deleted too, or a conversion or reissuance that stays results in them. A chain of events is
-  deleted from its newest.
+  deleted too, or another event that stays results in them. A chain of events is deleted from its
+  newest.
 - **Holds.** Hold and settlement records are never corrected, because their numbers are what was
   held and paid for. So a security with hold history keeps its issuance, whose date does not move
   later. Once it had a settlement hold, the issuance's quantity does not shrink and its class stays.
   Its shares are not frozen: new records transfer, cancel, repurchase or convert them as usual once
-  the hold is canceled or drawn.
+  the hold is canceled or drawn. A lot whose issuance lists share numbers takes no settlement hold,
+  because a draw cannot say which numbers it takes.
 - **An event on another security.** Editing it moves what it did from the securities it named to
   those it names now. Deleting it reopens the security it ended, and the securities it wrote are
   deleted in the same update or stay as primary ones.
@@ -150,8 +188,9 @@ operation, so a correction may span several records:
   so the same update corrects that event's quantity and outputs.
 
 The register cannot list records, so it cannot see what an update leaves out. The SDK checks that
-every record dated after a new split was reviewed, and that a lot shared by several events still
-holds what they put into it. See [`ocf-extension/`](ocf-extension) for how readers interpret holds.
+every record dated after a new split was reviewed, and that a lot shared by conversions or
+reissuances still holds what they put into it. See [`ocf-extension/`](ocf-extension) for how readers
+interpret holds.
 
 ## Install and use the package
 
